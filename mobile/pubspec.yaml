@@ -1,7 +1,7 @@
 name: daily_books
 description: 每日书单的 Android 远程客户端（连接用户自己电脑上的 Daily Books 后端）。
 publish_to: "none"
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   # 只写下限，避免未来 Dart 大版本升级时被卡死；CI 用 stable 通道。

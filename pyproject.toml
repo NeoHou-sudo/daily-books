@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "daily-books"
-version = "1.0.0"
+dynamic = ["version"]
 description = "每日书单：Z-Library 书单推荐、线上书库浏览与一键下载，自带后台管理"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,6 +32,9 @@ daily-books = "app.cli:main"
 [project.urls]
 Homepage = "https://github.com/NeoHou-sudo/daily-books"
 Repository = "https://github.com/NeoHou-sudo/daily-books"
+
+[tool.setuptools.dynamic]
+version = { attr = "app.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["backend"]

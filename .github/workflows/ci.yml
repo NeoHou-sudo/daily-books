@@ -32,6 +32,11 @@ jobs:
       - name: 凭证扫描（防止误提交账号密码）
         run: python scripts/check_secrets.py
 
+      - name: 版本号可读（唯一来源是 app.__version__）
+        run: |
+          python -c "import sys; sys.path.insert(0,'backend'); from app import __version__; print('版本', __version__)"
+          python -c "import importlib.metadata as m; print('包版本', m.version('daily-books'))"
+
       - name: 语法与风格检查
         run: ruff check backend
 

@@ -43,7 +43,9 @@ def _import(args: argparse.Namespace) -> int:
 
 
 def _version(_: argparse.Namespace) -> int:
-    print("daily-books 1.0.0")
+    from . import __version__
+
+    print(f"daily-books {__version__}")
     return 0
 
 

@@ -8,11 +8,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import config
+from . import __version__, config
 from .api import auth, books, catalog, download, feedback, llm, mail, pages, settings_api, zlib
 from .db import init_db
 
-app = FastAPI(title="Daily Books", version="1.0.0", docs_url="/api/docs", redoc_url=None)
+app = FastAPI(title="Daily Books", version=__version__, docs_url="/api/docs", redoc_url=None)
 
 init_db()
 
