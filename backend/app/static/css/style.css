@@ -1638,3 +1638,57 @@ input[type="checkbox"] {
     transition-duration: .001ms !important;
   }
 }
+
+/* ---- 格式优先级：可拖动排序 + 开关 ---- */
+.field-wide { grid-column: 1 / -1; }
+.format-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.format-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 10px; margin-bottom: 6px;
+  border: 1px solid #ded2bf; border-radius: 10px; background: #fffdf8;
+  transition: box-shadow .15s, opacity .15s;
+}
+.format-row.dragging { opacity: .45; box-shadow: 0 6px 18px rgba(0,0,0,.12); }
+.format-row.drop-target { border-color: #b9632b; }
+.format-handle {
+  cursor: grab; color: #b9ab96; letter-spacing: 1px;
+  font-size: 14px; user-select: none; line-height: 1;
+}
+.format-handle:active { cursor: grabbing; }
+.format-name { flex: 1; font-size: 13px; color: #25322a; }
+.format-name small { color: #8a9188; margin-left: 6px; font-size: 11px; }
+.format-row.disabled .format-name { color: #a8a094; }
+.switch { position: relative; width: 34px; height: 20px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch span {
+  position: absolute; inset: 0; background: #cfc6b8; border-radius: 999px;
+  cursor: pointer; transition: background .15s;
+}
+.switch span::before {
+  content: ""; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px;
+  background: #fffdf8; border-radius: 50%; transition: transform .15s;
+}
+.switch input:checked + span { background: #b9632b; }
+.switch input:checked + span::before { transform: translateX(14px); }
+
+/* ---- 书单里的多维标签 ---- */
+.book-tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 3px 0 5px; }
+.book-tag {
+  font-size: 10.5px; line-height: 1.5; padding: 0 7px; border-radius: 999px;
+  background: #f3ede1; color: #7a6a52; border: 1px solid #e5dbcb;
+}
+.book-tag.dim-genre { background: #f6e8dc; color: #9c4a24; border-color: #e6c8b2; }
+.book-tag.dim-tone { background: #eef1e6; color: #55613f; border-color: #d6dcc6; }
+
+/* ---- 标签级口味 ---- */
+.tag-bias { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #ded2bf; }
+.tag-bias-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.tag-bias-head strong { font-size: 13px; color: #25322a; }
+.tag-bias-head .btn { margin-left: auto; }
+.tag-bias-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag-bias-item {
+  font-size: 11.5px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid #ded2bf; background: #fffdf8; color: #4e5b51;
+}
+.tag-bias-item.up { border-color: #b9cdaa; background: #eef4e8; color: #315342; }
+.tag-bias-item.down { border-color: #e0bdb4; background: #fbeeea; color: #8c3a22; }

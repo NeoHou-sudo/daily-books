@@ -25,9 +25,14 @@ def clean_db():
 
     init_db()
     with connect() as conn:
+        # search_cache / tag_taste 是服务层懒建的表，可能还不存在，逐个容错
         for table in ("settings", "secrets", "llm_providers", "mail_accounts",
-                      "downloads", "booklists", "door_state", "catalog_books", "feedback"):
-            conn.execute(f"DELETE FROM {table}")
+                      "downloads", "booklists", "door_state", "catalog_books",
+                      "feedback", "tag_taste", "search_cache"):
+            try:
+                conn.execute(f"DELETE FROM {table}")
+            except Exception:
+                pass
     yield
 
 

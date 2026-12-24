@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS feedback (
     created_at REAL NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_key ON feedback(title_key);
+
+CREATE TABLE IF NOT EXISTS tag_taste (
+    tag_key    TEXT PRIMARY KEY,
+    alpha      REAL NOT NULL DEFAULT 1.0,
+    beta       REAL NOT NULL DEFAULT 1.0,
+    updated_at REAL NOT NULL
+);
 """
 
 

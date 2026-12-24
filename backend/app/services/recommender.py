@@ -34,6 +34,8 @@ import httpx
 from .. import config
 from ..db import connect, init_db
 from . import catalog, feedback
+from . import tags as tags_svc
+from . import taste as taste_svc
 from .taxonomy import (
     AUTHOR_HINTS,
     BAIT_TITLE,
@@ -1060,6 +1062,9 @@ def _to_book(item: dict, base: str | None = None) -> dict:
         "source_label": item.get("source_label", ""),
         "category": item.get("category", "其他"),
         "family": item.get("family", "other"),
+        "tags": item.get("tags") or [],
+        "key": item.get("key", ""),
+        "taste": item.get("taste"),
         "rating": round(float(item.get("rating") or 0), 1),
         "votes": int(item.get("votes") or 0),
         "note": item.get("note", ""),
@@ -1070,14 +1075,43 @@ def _to_book(item: dict, base: str | None = None) -> dict:
     }
 
 
-def build_candidates(count: int = 10) -> list[dict]:
-    """跑一遍完整候选流程，返回选定书目（未落库）。
+POOL_FACTOR = 3          # 候选池 = 需要本数 × 3，供「换一批」和「踩完补位」使用
+TASTE_WEIGHT = 0.8       # 口味分在最终排序里的影响力
 
-    1. 从快照构造 Z-推荐 / Z-热门候选，剔除已拥有和「不感兴趣」的书；
-    2. 按口味权重（书库占比 × 反馈偏置）算出各家族配额，找出个性化供给不足的家族；
-    3. 对不足的家族做定向搜索补候选（按 keyword+day 缓存，失败静默跳过）；
-    4. 豆瓣只补缺口，且受 30% 上限约束、永不占 webnovel 的坑；
-    5. 按家族配额选书，轮换只降序不降质（有 60% 分数下限）。
+
+def _annotate(items: list[dict], taste: dict, prior: dict, seed: str) -> list[dict]:
+    """给候选打多维标签，并按口味模型重新算分。
+
+    最终分 = 原分 × (0.5 + taste)。taste 是 0~1 的 Thompson 采样值，
+    所以 0.5 相当于不改变原分；喜欢的标签会把书往上顶，不喜欢的往下压，
+    而且每次采样结果不同，「换一批」才能真换出新东西。
+    """
+    rng = random.Random(seed)
+    for item in items:
+        tag_list = tags_svc.tag_book(
+            str(item.get("title") or ""),
+            str(item.get("author") or ""),
+            str(item.get("category") or ""),
+        )
+        item["tags"] = [{"dim": d, "tag": t, "w": w} for d, t, w in tag_list]
+        sampled = taste_svc.score_tags(tag_list, taste, prior, rng)
+        item["taste"] = round(sampled, 3)
+        base = float(item.get("score") or 0)
+        item["base_score"] = round(base, 3)
+        item["score"] = round(base * (0.5 + TASTE_WEIGHT * sampled), 3)
+    return items
+
+
+def _library_prior(library: list[dict]) -> dict[str, float]:
+    return taste_svc.library_prior(library, tags_svc.tag_book)
+
+
+def build_with_pool(count: int = 10) -> tuple[list[dict], list[dict]]:
+    """返回 (今日书单, 候选池)。
+
+    候选池是「比书单多好几倍」的已打分候选，用来支撑：
+    - 点「不感兴趣」后自动补一本上来
+    - 点「换一批」直接换一批不同的
     """
     want = max(COUNT_MIN, min(COUNT_MAX, int(count or COUNT_MIN)))
     day = _today()
@@ -1100,7 +1134,6 @@ def build_candidates(count: int = 10) -> list[dict]:
     )
     personalized: list[dict] = [*zhot, *zrec]
 
-    # 个性化供给不足的家族 -> 定向搜索补充
     quota = allocate_family_quota(want, weights, bias)
     supplied = Counter(item.get("family") or "other" for item in personalized)
     gaps = sorted(
@@ -1119,17 +1152,36 @@ def build_candidates(count: int = 10) -> list[dict]:
         )
         if extra:
             personalized.extend(extra)
-            log.info("定向搜索补入 %d 本候选（%s）", len(extra), "、".join(keywords))
 
     douban = build_douban_candidates(
         load_douban_pool(), owned, datetime.now().year, excluded=excluded
     )
+
+    # 口味建模：标签 + Thompson 采样打分
+    taste = taste_svc.load_taste()
+    prior = _library_prior(library)
+    _annotate(personalized, taste, prior, seed=f"{day}|p")
+    _annotate(douban, taste, prior, seed=f"{day}|d")
+
     history_data = load_history(day)
     chosen = choose_books(personalized, douban, history_data, day, want, weights, bias)
-    if len(chosen) < want:
-        log.warning("候选不足：想要 %d 本，实际选出 %d 本", want, len(chosen))
+
+    # 候选池：所有候选按最终分排序，书单里的书排除在外
+    chosen_keys = {item["key"] for item in chosen}
+    pool_source = sorted([*personalized, *douban],
+                         key=lambda x: -float(x.get("score") or 0))
+    pool = [item for item in pool_source if item["key"] not in chosen_keys]
+
     base = catalog.zlib_base()
-    return [_to_book(item, base) for item in chosen]
+    return [_to_book(i, base) for i in chosen], [_to_book(i, base) for i in pool[:want * POOL_FACTOR]]
+
+
+def build_candidates(count: int = 10) -> list[dict]:
+    """跑一遍完整候选流程，返回选定书目（未落库）。"""
+    books, _pool = build_with_pool(count)
+    if len(books) < max(COUNT_MIN, int(count or COUNT_MIN)):
+        log.warning("候选不足：想要 %d 本，实际选出 %d 本", count, len(books))
+    return books
 
 
 def generate(count: int | None = None) -> dict:
@@ -1141,16 +1193,20 @@ def generate(count: int | None = None) -> dict:
     if count is None:
         count = int(config.load_settings().get("book_count") or 10)
     want = max(COUNT_MIN, min(COUNT_MAX, int(count)))
-    books = enrich_why(build_candidates(want))
+    books, pool = build_with_pool(want)
+    books = enrich_why(books)
     day = _today()
-    save_booklist(day, books)
+    save_booklist(day, books, pool)
     return {"day": day, "count": len(books), "books": books}
 
 
-def save_booklist(day: str, books: list[dict]) -> None:
-    """把当天书单写进 booklists 表（同一天重跑就覆盖）。"""
+def save_booklist(day: str, books: list[dict], pool: list[dict] | None = None) -> None:
+    """把当天书单（和候选池）写进 booklists 表；同一天重跑就覆盖。"""
     init_db()
-    payload = json.dumps({"day": day, "count": len(books), "books": books}, ensure_ascii=False)
+    payload = json.dumps(
+        {"day": day, "count": len(books), "books": books, "pool": pool or []},
+        ensure_ascii=False,
+    )
     with connect() as conn:
         conn.execute(
             "INSERT INTO booklists(day, count, payload, created_at) VALUES(?, ?, ?, ?) "
@@ -1193,6 +1249,72 @@ def today_booklist(count: int | None = None) -> dict:
     if cached and cached.get("books"):
         return cached
     return generate(want)
+
+
+def reshuffle(count: int | None = None) -> dict:
+    """换一批：从候选池里换一组没出现过的书。
+
+    已点「喜欢」的书会保留在书单里（用户明确表达过喜好），其余从池子里
+    随机取——随机而不是取 top，是为了让口味模型能探索到新的方向。
+    """
+    day = _today()
+    data = get_booklist(day)
+    if not data or not data.get("pool"):
+        return generate(count)
+
+    want = max(COUNT_MIN, min(COUNT_MAX, int(count or data.get("count") or 10)))
+    pool: list[dict] = data.get("pool") or []
+    liked = {row["title_key"] for row in feedback.list_feedback()
+             if row.get("verdict") == "like"}
+
+    kept = [b for b in data["books"] if b.get("key") and b.get("key") in liked]
+    kept_keys = {b.get("key") for b in kept}
+    candidates = [b for b in pool if b.get("key") not in kept_keys]
+    random.shuffle(candidates)
+
+    picked = (kept + candidates)[:want]
+    if not picked:
+        return {"day": day, "count": 0, "books": []}
+    picked = enrich_why(picked)
+    save_booklist(day, picked, pool)
+    return {"day": day, "count": len(picked), "books": picked}
+
+
+def refill(day: str | None = None) -> dict:
+    """补位：书单里被点「不感兴趣」的书，从候选池补回来。
+
+    这是「踩完就不够数了」的直接解法：踩掉一本立刻有一本顶上来。
+    """
+    day = day or _today()
+    data = get_booklist(day)
+    if not data:
+        return generate(None)
+
+    pool: list[dict] = data.get("pool") or []
+    disliked = feedback.disliked_keys()
+    books = [b for b in (data.get("books") or []) if b.get("key") not in disliked]
+    want = max(COUNT_MIN, min(COUNT_MAX, int(data.get("count") or len(books) or 10)))
+
+    if len(books) >= want or not pool:
+        save_booklist(day, books, pool)
+        return {"day": day, "count": len(books), "books": books}
+
+    used = {b.get("key") for b in books}
+    added: list[dict] = []
+    for candidate in pool:
+        if len(books) + len(added) >= want:
+            break
+        key = candidate.get("key")
+        if not key or key in used or key in disliked:
+            continue
+        used.add(key)
+        added.append(candidate)
+
+    if added:
+        added = enrich_why(added)
+        books = books + added
+    save_booklist(day, books, pool)
+    return {"day": day, "count": len(books), "books": books, "refilled": len(added)}
 
 
 def history(limit: int = 14) -> list[dict]:

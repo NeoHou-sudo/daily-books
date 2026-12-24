@@ -113,26 +113,51 @@ def core_key(title: str) -> str:
     return text
 
 
-def pick_best(cards: list[dict], prefer: str = "epub") -> dict | None:
-    """挑「最符合」的版本：优先指定格式，再按评分，再优先中文。"""
+def format_priority() -> list[str]:
+    """从设置里读格式优先级；读不到就用内置默认值。"""
+    from .. import config
+
+    settings = config.load_settings()
+    order = settings.get("format_priority") or FORMAT_ORDER
+    disabled = {str(x).lower().lstrip(".") for x in (settings.get("format_disabled") or [])}
+    clean = [str(x).lower().lstrip(".") for x in order if str(x).strip()]
+    clean = [x for x in clean if x not in disabled]
+    return clean or [x for x in FORMAT_ORDER if x not in disabled] or list(FORMAT_ORDER)
+
+
+def pick_best(cards: list[dict], prefer: str | None = None,
+              order: list[str] | None = None) -> dict | None:
+    """挑「最符合」的版本。
+
+    规则：按格式优先级（可在后台调）先筛格式，再在最高优先级的格式里
+    按评分、中文优先排序。`prefer` 是显式指定的首选格式，会临时提到最前。
+    """
     usable = [c for c in cards if c.get("title") and c.get("href")]
     if not usable:
         return None
 
+    order = list(order or format_priority())
+    if prefer:
+        prefer = prefer.lower().lstrip(".")
+        order = [prefer] + [x for x in order if x != prefer]
+    if not order:
+        order = list(FORMAT_ORDER)
+
+    rank = {ext: len(order) - idx for idx, ext in enumerate(order)}
+
     def score(card: dict) -> float:
-        ext = card.get("extension") or ""
-        try:
-            fmt_rank = len(FORMAT_ORDER) - FORMAT_ORDER.index(ext) if ext in FORMAT_ORDER else 0
-        except ValueError:
-            fmt_rank = 0
-        bonus = 100.0 if ext == prefer else fmt_rank * 8.0
+        ext = (card.get("extension") or "").lower()
+        fmt_score = rank.get(ext, 0) * 8.0
         rating = min(float(card.get("rating") or 0), 5.0) * 10.0
         lang = 6.0 if card.get("language") in ("chinese", "zh", "中文") else 0.0
-        return bonus + rating + lang
+        return fmt_score + rating + lang
 
-    preferred = [c for c in usable if (c.get("extension") or "") == prefer]
-    pool = preferred or usable
-    return max(pool, key=score)
+    # 只在优先级最高的那一种格式里挑；那种格式没有结果才退到全部
+    for ext in order:
+        bucket = [c for c in usable if (c.get("extension") or "").lower() == ext]
+        if bucket:
+            return max(bucket, key=score)
+    return max(usable, key=score)
 
 
 def tidy_filename(name: str) -> str:

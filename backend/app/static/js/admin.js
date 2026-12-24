@@ -747,8 +747,7 @@
       state.settings = settings || {};
       const count = $('#set-book-count');
       if (count) count.value = settings && settings.book_count !== undefined && settings.book_count !== null ? String(settings.book_count) : '10';
-      const ext = $('#set-ext');
-      if (ext) ext.value = (settings && settings.download_ext) || 'epub';
+      renderFormatList(settings);
       const theme = $('#set-theme');
       if (theme) theme.value = (settings && settings.theme) || 'warm';
       const enabled = $('#set-llm-enabled');
@@ -784,7 +783,7 @@
     }
     const payload = {
       book_count: Math.floor(count),
-      download_ext: $('#set-ext') ? $('#set-ext').value : 'epub',
+      ...readFormatConfig(),
       theme: $('#set-theme') ? $('#set-theme').value : 'warm',
       llm_enabled: $('#set-llm-enabled') ? $('#set-llm-enabled').checked : false,
       llm_provider_id: $('#set-llm-provider') ? $('#set-llm-provider').value : ''
@@ -865,6 +864,100 @@
     host.innerHTML = items.map(feedbackRow).join('');
   }
 
+  // ---------------------------------------------------------------- 格式优先级
+  const DEFAULT_FORMATS = ['epub', 'azw3', 'mobi', 'pdf', 'fb2', 'rtf', 'docx', 'txt'];
+  const FORMAT_NOTES = { epub: '推荐', pdf: '排版稳定', azw3: 'Kindle 优化', mobi: '老 Kindle' };
+
+  function renderFormatList(settings) {
+    const host = $('#format-list');
+    if (!host) return;
+    const order = (settings && settings.format_priority) || DEFAULT_FORMATS;
+    const disabled = new Set((settings && settings.format_disabled) || []);
+    host.innerHTML = order.map(function (ext) {
+      const off = disabled.has(ext);
+      const note = FORMAT_NOTES[ext] ? '<small>' + FORMAT_NOTES[ext] + '</small>' : '';
+      return '<li class="format-row' + (off ? ' disabled' : '') + '" draggable="true" data-ext="' + ext + '">' +
+        '<span class="format-handle" aria-hidden="true">⋮⋮</span>' +
+        '<span class="format-name">' + ext.toUpperCase() + note + '</span>' +
+        '<label class="switch"><input type="checkbox" data-toggle="' + ext + '"' +
+        (off ? '' : ' checked') + '><span></span></label>' +
+        '</li>';
+    }).join('');
+  }
+
+  function bindFormatList() {
+    const host = $('#format-list');
+    if (!host || host.dataset.bound) return;
+    host.dataset.bound = '1';
+    let dragEl = null;
+    host.addEventListener('dragstart', function (e) {
+      const row = e.target.closest('.format-row');
+      if (!row) return;
+      dragEl = row;
+      row.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', row.dataset.ext);
+    });
+    host.addEventListener('dragend', function () {
+      if (dragEl) dragEl.classList.remove('dragging');
+      Array.prototype.forEach.call(host.querySelectorAll('.drop-target'),
+        function (n) { n.classList.remove('drop-target'); });
+      dragEl = null;
+    });
+    host.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      const row = e.target.closest('.format-row');
+      if (!row || row === dragEl) return;
+      Array.prototype.forEach.call(host.querySelectorAll('.drop-target'),
+        function (n) { n.classList.remove('drop-target'); });
+      row.classList.add('drop-target');
+    });
+    host.addEventListener('drop', function (e) {
+      e.preventDefault();
+      const row = e.target.closest('.format-row');
+      if (!row || !dragEl || row === dragEl) return;
+      const rect = row.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      row.parentNode.insertBefore(dragEl, after ? row.nextSibling : row);
+      row.classList.remove('drop-target');
+    });
+    host.addEventListener('change', function (e) {
+      const cb = e.target.closest('input[data-toggle]');
+      if (!cb) return;
+      cb.closest('.format-row').classList.toggle('disabled', !cb.checked);
+    });
+  }
+
+  function readFormatConfig() {
+    const host = $('#format-list');
+    if (!host) return { format_priority: DEFAULT_FORMATS, format_disabled: [] };
+    const rows = Array.prototype.slice.call(host.querySelectorAll('.format-row'));
+    const priority = rows.map(function (r) { return r.dataset.ext; });
+    const disabled = rows.filter(function (r) {
+      const cb = r.querySelector('input[data-toggle]');
+      return cb && !cb.checked;
+    }).map(function (r) { return r.dataset.ext; });
+    return { format_priority: priority, format_disabled: disabled };
+  }
+
+  function renderTagBias(tagBias) {
+    const box = $('#tag-bias-box');
+    const host = $('#tag-bias-list');
+    if (!box || !host) return;
+    const entries = Object.keys(tagBias || {}).map(function (k) {
+      return [k, tagBias[k]];
+    }).sort(function (a, b) { return Math.abs(b[1] - 0.5) - Math.abs(a[1] - 0.5); });
+    if (!entries.length) { box.hidden = true; host.innerHTML = ''; return; }
+    box.hidden = false;
+    host.innerHTML = entries.slice(0, 24).map(function (pair) {
+      const key = pair[0], score = pair[1];
+      const label = key.split(':').slice(1).join(':') || key;
+      const cls = score >= 0.5 ? 'up' : 'down';
+      const pct = Math.round(score * 100);
+      return '<span class="tag-bias-item ' + cls + '">' + label + ' ' + pct + '%</span>';
+    }).join('');
+  }
+
   async function loadFeedback() {
     const host = $('#feedback-list');
     let total = 0;
@@ -883,6 +976,7 @@
       disliked = bias.disliked || 0;
       renderBias(bias.family_bias || {}, disliked);
     } catch (error) {
+      renderTagBias(data && data.tag_bias);
       const biasHost = $('#feedback-bias');
       if (biasHost) biasHost.innerHTML = '<p class="hint">偏置读取失败：' + esc(error.message) + '</p>';
     }
@@ -945,6 +1039,20 @@
 
     const settingsForm = $('#settings-form');
     if (settingsForm) settingsForm.addEventListener('submit', onSaveSettings);
+    bindFormatList();
+    const resetBtn = $('#reset-taste');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', async function () {
+        if (!window.confirm('清空所有标签级口味学习结果？反馈记录本身会保留。')) return;
+        try {
+          await adminApi('/api/feedback/reset', { method: 'POST' });
+          toast('口味已重置');
+          await loadFeedback();
+        } catch (error) {
+          toast('重置失败：' + error.message, 'error');
+        }
+      });
+    }
 
     const feedbackList = $('#feedback-list');
     if (feedbackList) feedbackList.addEventListener('click', onFeedbackAction);

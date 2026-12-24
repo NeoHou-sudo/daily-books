@@ -28,6 +28,14 @@ def refresh(payload: BookRefreshPayload | None = None) -> dict:
     return {"ok": True, "day": data["day"], "count": data["count"], "books": data["books"]}
 
 
+@router.post("/reshuffle")
+def reshuffle(payload: BookRefreshPayload | None = None) -> dict:
+    """换一批：从候选池里换一组没出现过的书（已点赞的会保留）。"""
+    count = payload.count if payload else None
+    data = recommender.reshuffle(count)
+    return {"ok": True, "day": data["day"], "count": data["count"], "books": data["books"]}
+
+
 @router.get("/history")
 def history(limit: int = Query(default=14, ge=1, le=120)) -> list[dict]:
     """最近若干天的书单，新的在前。"""

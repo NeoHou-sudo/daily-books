@@ -243,16 +243,11 @@
             <input id="set-book-count" type="number" min="1" max="50" required>
             <em class="field-hint">1–50 本，每天重新计算书单时使用</em>
           </label>
-          <label class="field"><span>默认下载格式</span>
-            <select id="set-ext">
-              <option value="epub">EPUB</option>
-              <option value="pdf">PDF</option>
-              <option value="mobi">MOBI</option>
-              <option value="azw3">AZW3</option>
-              <option value="fb2">FB2</option>
-              <option value="">不限（评分最高）</option>
-            </select>
-          </label>
+          <div class="field field-wide">
+            <span>下载格式优先级</span>
+            <ul class="format-list" id="format-list"></ul>
+            <em class="field-hint">按住左侧 ⋮⋮ 拖动调整顺序；右侧开关可临时停用某种格式。排在前面的优先。</em>
+          </div>
           <label class="field"><span>主题</span>
             <select id="set-theme">
               <option value="warm">暖纸</option>
@@ -280,6 +275,15 @@
         </div>
         <p class="hint">在今日书单里点「喜欢 / 不感兴趣」会出现在这里；喜欢会抬高同类权重，不感兴趣会让同类降权，并屏蔽那一本。</p>
         <div class="bias-list" id="feedback-bias"></div>
+
+        <div class="tag-bias" id="tag-bias-box" hidden>
+          <div class="tag-bias-head">
+            <strong>标签级口味</strong>
+            <span class="hint">越靠上越偏好；这是点赞踩在 6 个维度上学出来的</span>
+            <button class="btn btn-sm" type="button" id="reset-taste">重置口味</button>
+          </div>
+          <div class="tag-bias-list" id="tag-bias-list"></div>
+        </div>
         <div id="feedback-list" class="acct-list">
           <p class="hint">读取中…</p>
         </div>

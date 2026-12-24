@@ -66,7 +66,9 @@ def harden(path: Path) -> None:
 DEFAULTS: dict = {
     "book_count": 10,
     "zlib_base": "",           # 空 = 自动用 door 发现的最新入口
-    "download_ext": "epub",
+    # 下载时优先挑哪种格式，从高到低。第一项就是"首选格式"。
+    "format_priority": ["epub", "azw3", "mobi", "pdf", "fb2", "rtf", "docx", "txt"],
+    "format_disabled": [],     # 后台关掉的格式，顺序仍保留但不再参与挑选
     "theme": "warm",
     "llm_enabled": False,
     "llm_provider_id": "",

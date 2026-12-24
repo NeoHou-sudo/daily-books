@@ -337,6 +337,13 @@
         ? '<p class="meta meta-dim">' + esc(book.meta) + '</p>'
         : '';
       const why = book.why ? '<p class="why">' + esc(book.why) + '</p>' : '';
+      const tagBits = (Array.isArray(book.tags) ? book.tags : []).map(function (t) {
+        const label = t && t.tag ? String(t.tag) : '';
+        if (!label) return '';
+        const dim = t && t.dim ? String(t.dim) : '';
+        return '<span class="book-tag' + (dim ? ' dim-' + esc(dim) : '') + '">' + esc(label) + '</span>';
+      }).filter(Boolean);
+      const tagLine = tagBits.length ? '<div class="book-tags">' + tagBits.join('') + '</div>' : '';
 
       const buyLinks = (Array.isArray(book.buy_links) ? book.buy_links : []).filter(link => link && link.url);
       const buyBits = [];
@@ -362,7 +369,7 @@
         '<div class="titleline"><h2 class="book-title">' + titleHtml + '</h2>' +
         (source ? '<span class="badge badge-source">' + esc(source) + '</span>' : '') +
         '<span class="status" role="status"></span></div>' +
-        metaLine + metaExtra + why + buy +
+        metaLine + tagLine + metaExtra + why + buy +
         '</div>' +
         '<div class="feedback" aria-label="口味反馈">' +
         '<button class="fb-btn" type="button" data-verdict="like" data-title="' + esc(title) +
@@ -782,6 +789,9 @@
     const action = $('#pick-download');
     if (action) action.addEventListener('click', startDownload);
 
+    const shuffle = $('#pick-shuffle');
+    if (shuffle) shuffle.addEventListener('click', onShuffle);
+
     loadTheme();
     loadQuota();
     loadTags();
@@ -808,6 +818,24 @@
     markNav,
     goLogin
   };
+
+  async function onShuffle() {
+    const btn = $('#pick-shuffle');
+    if (!btn || btn.disabled) return;
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '换一批中…';
+    try {
+      const data = await api('/api/books/reshuffle', { method: 'POST', body: {} });
+      renderBooks(data);
+      toast('已从候选池换一批');
+  } catch (error) {
+      toast('换一批失败：' + error.message, 'error');
+  } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+  }
+  }
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {

@@ -23,10 +23,10 @@ def test_book_count_bounds(auth_client):
 
 
 def test_partial_update_keeps_other_fields(auth_client):
-    auth_client.put("/api/settings", json={"book_count": 4, "download_ext": "pdf"})
+    auth_client.put("/api/settings", json={"book_count": 4, "format_priority": ["pdf", "epub"]})
     body = auth_client.put("/api/settings", json={"theme": "dark"}).json()["settings"]
     assert body["book_count"] == 4
-    assert body["download_ext"] == "pdf"
+    assert body["format_priority"][0] == "pdf"
     assert body["theme"] == "dark"
 
 

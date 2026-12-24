@@ -119,7 +119,8 @@ def start_download(payload: DownloadPayload) -> dict:
         _current = job_id
         _trim_locked()
 
-    prefer = str(config.load_settings().get("download_ext") or "epub")
+    priority = config.load_settings().get("format_priority") or []
+    prefer = str(priority[0]) if priority else "epub"
     threading.Thread(target=_run, args=(job_id, titles, prefer),
                      name=f"download-{job_id}", daemon=True).start()
     return {"ok": True, "job_id": job_id, "total": len(titles), "remaining": remaining}
