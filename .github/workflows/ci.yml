@@ -32,10 +32,14 @@ jobs:
       - name: 凭证扫描（防止误提交账号密码）
         run: python scripts/check_secrets.py
 
-      - name: 版本号可读（唯一来源是 app.__version__）
+      - name: Version is readable from a single source
+        # Windows runner 的控制台是 cp1252，输出中文会 UnicodeEncodeError，
+        # 所以这一步只用英文，并显式指定 UTF-8 兜底。
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
-          python -c "import sys; sys.path.insert(0,'backend'); from app import __version__; print('版本', __version__)"
-          python -c "import importlib.metadata as m; print('包版本', m.version('daily-books'))"
+          python -c "import sys; sys.path.insert(0,'backend'); from app import __version__; print('app.__version__ =', __version__)"
+          python -c "import importlib.metadata as m; print('package version =', m.version('daily-books'))"
 
       - name: 语法与风格检查
         run: ruff check backend
