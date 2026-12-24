@@ -1008,7 +1008,8 @@ def enrich_why(books: list[dict]) -> list[dict]:
             raise RuntimeError("没有可用的大模型 provider")
         reasons = _llm_reasons(books, chat)
     except Exception as exc:  # noqa: BLE001 - LLM 不可用不能让书单失败
-        log.info("推荐理由改用模板文案：%s", exc)
+        # 用 warning 而不是 info：回退是静默降级，出问题时要能在日志里看见
+        log.warning("推荐理由改用模板文案：%s: %s", type(exc).__name__, exc)
         reasons = {}
 
     for book in books:
@@ -1178,13 +1179,18 @@ def get_booklist(day: str) -> dict | None:
 
 
 def today_booklist(count: int | None = None) -> dict:
-    """取当天书单：已有记录且本数一致直接返回缓存，否则重新计算。"""
+    """取当天书单。
+
+    只要当天已有书单就直接返回缓存，**不因为本数设置变了就同步重算**——
+    生成一次要抓豆瓣 + 定向搜索，可能要几十秒，把首页卡住是不可接受的。
+    想按新本数重算请调 `generate()`（前台「重新生成」按钮走这个）。
+    """
     want = count
     if want is None:
         want = int(config.load_settings().get("book_count") or 10)
     want = max(COUNT_MIN, min(COUNT_MAX, int(want)))
     cached = get_booklist(_today())
-    if cached and cached.get("count") == want and cached.get("books"):
+    if cached and cached.get("books"):
         return cached
     return generate(want)
 

@@ -13,7 +13,10 @@ import httpx
 
 from ..db import get_secret, has_secret
 
-TIMEOUT = 60.0
+# 实测 sensenova 首次请求可能超过 60 秒（DNS/TLS 冷启动），
+# 所以超时放宽到 120 秒，并且失败后重试一次。
+TIMEOUT = 120.0
+RETRIES = 1
 
 
 class LLMNotConfigured(RuntimeError):
@@ -70,9 +73,16 @@ def chat(messages: list[dict[str, str]], temperature: float = 0.7,
     if not api_key:
         raise LLMNotConfigured(f"「{provider['name']}」没有配置 API Key")
 
-    if provider["kind"] == "anthropic":
-        return _call_anthropic(provider, api_key, messages, temperature)
-    return _call_openai(provider, api_key, messages, temperature)
+    call = (_call_anthropic if provider["kind"] == "anthropic" else _call_openai)
+    last_error: LLMError | None = None
+    for attempt in range(RETRIES + 1):
+        try:
+            return call(provider, api_key, messages, temperature)
+        except LLMError as exc:
+            last_error = exc
+            if attempt < RETRIES:
+                time.sleep(1.5)  # 首次请求常见的是冷启动超时，重试通常就过了
+    raise last_error or LLMError("大模型调用失败")
 
 
 def _call_openai(provider: dict, api_key: str, messages: list[dict], temperature: float) -> str:

@@ -167,9 +167,16 @@ def zlib_logout() -> dict:
 
 
 @router.get("/quota")
-def zlib_quota() -> dict:
-    """今日下载额度；未配置账号或读不到时 `ok=False` 并带中文原因。"""
-    payload = _quota(force=True)
+def zlib_quota(refresh: bool = False) -> dict:
+    """今日下载额度；未配置账号或读不到时 `ok=False` 并带中文原因。
+
+    默认读内存缓存：真读额度要起浏览器，Z-Library 上实测要 38 秒，
+    每次打开后台都等这么久是不可接受的。`?refresh=1` 才强制真读。
+    首次（进程刚起、缓存为空）且已配置账号时，才真读一次。
+    """
+    with _quota_lock:
+        has_cache = bool(_quota_cache)
+    payload = _quota(force=refresh or not has_cache)
     if not payload.get("ok"):
         message = str(payload.get("error") or "读取今日下载额度失败")
         return JSONResponse(

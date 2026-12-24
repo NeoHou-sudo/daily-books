@@ -236,15 +236,7 @@
       toast('Z-Library 状态读取失败：' + error.message, 'error');
     }
 
-    if (configured) {
-      try {
-        const quota = await adminApi('/api/zlib/quota');
-        setText('#zlib-quota', quotaText(quota));
-      } catch (error) {
-        /* 状态里的额度可能是缓存，读不到就保留 */
-      }
-    }
-
+    // 书库统计先渲染：它很快，不该被后面的额度请求挡住。
     try {
       const stats = await adminApi('/api/catalog/stats');
       setText('#catalog-total', fmtNum(stats.total) + ' 本');
@@ -252,6 +244,16 @@
     } catch (error) {
       setText('#catalog-total', '—');
       setText('#catalog-last', '最近导入：—');
+    }
+
+    // 额度最后刷新：后端默认走缓存（秒回），只有缓存为空时才会真读一次。
+    if (configured) {
+      try {
+        const quota = await adminApi('/api/zlib/quota');
+        setText('#zlib-quota', quotaText(quota));
+      } catch (error) {
+        /* 状态里的额度可能是缓存，读不到就保留 */
+      }
     }
   }
 
