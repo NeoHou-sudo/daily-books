@@ -49,9 +49,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: |
-          pip install -e .
+      - name: 安装（pyproject 在仓库根目录）
+        run: pip install -e .
+        env:
+          DAILY_BOOKS_HOME: ${{ runner.temp }}/dbsmoke
+
+      - name: 导入应用并检查路由
+        run: |
           python -c "from app.main import app; print('FastAPI app 导入成功', len(app.routes), '条路由')"
+          python -m app.cli version
         working-directory: backend
         env:
           DAILY_BOOKS_HOME: ${{ runner.temp }}/dbsmoke
