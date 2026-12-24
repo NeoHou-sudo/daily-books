@@ -1,6 +1,6 @@
 # API 契约（v1）
 
-所有接口挂在 `/api` 下，返回 JSON。除 `/api/auth/*` 和 `/api/public/*` 外都要求会话 Cookie
+所有接口挂在 `/api` 下，返回 JSON。除 `/api/auth/*` 外都要求会话 Cookie
 `db_session`（登录后由服务端 `Set-Cookie`）。未登录返回 `401 {"ok": false, "error": "未登录"}`。
 
 统一错误形状：`{"ok": false, "error": "<中文说明>"}`，HTTP 状态码见各接口。
@@ -12,7 +12,7 @@
 | 方法 | 路径 | 入参 | 返回 |
 |---|---|---|---|
 | GET | `/api/auth/status` | — | `{ok, initialised: bool, logged_in: bool}` |
-| POST | `/api/auth/setup` | `{password}` | 首次设置管理密码；`409` 表示已初始化 |
+| POST | `/api/auth/setup` | `{password}` | 首次设置管理密码；`409` 表示已初始化；仅接受本机（127.0.0.1/::1）请求，否则 `403` |
 | POST | `/api/auth/login` | `{password}` | `{ok}`，成功时下发 Cookie；`401` 密码错 |
 | POST | `/api/auth/logout` | — | `{ok}` |
 | GET | `/api/auth/me` | — | `{ok, logged_in}` |
@@ -35,7 +35,7 @@
 | POST | `/api/zlib/login` | `{email, password}` | 登录并验证；`{ok, email, address, quota}` |
 | DELETE | `/api/zlib/login` | — | 清除已保存账号 `{ok}` |
 | GET | `/api/zlib/quota` | — | `{ok, used, limit, remaining, reset_text, checked_at}` |
-| POST | `/api/zlib/address/refresh` | `{method?: "auto"\|"eapi"\|"mirror"}` | `{ok, address, source, candidates: []}` |
+| POST | `/api/zlib/address/refresh` | `{method?: "auto"\|"eapi"\|"mirror"\|"mail"}` | `{ok, address, source, candidates: []}` |
 
 `address_source` ∈ `config | eapi | mirror | seed | mail`。
 
@@ -43,7 +43,7 @@
 
 | 方法 | 路径 | 入参 | 返回 |
 |---|---|---|---|
-| GET | `/api/mail/accounts` | — | **裸数组** `[{id, name, email, smtp_host, smtp_port, imap_host, imap_port, has_password}]` |
+| GET | `/api/mail/accounts` | — | **裸数组** `[{id, name, email, smtp_host, smtp_port, imap_host, imap_port, has_password, use_ssl}]` |
 | POST | `/api/mail/accounts` | `{name, email, smtp_host, smtp_port, imap_host, imap_port, password, use_ssl}` | `{ok, id}`；`password` 空串表示保留原密码 |
 | DELETE | `/api/mail/accounts/{id}` | — | `{ok}` |
 | POST | `/api/mail/test` | `{id}` | `{ok, smtp: bool, imap: bool, error}` |
@@ -125,7 +125,7 @@
 |---|---|---|---|
 | POST | `/api/download` | `{titles: ["书名", ...]}`，**最多 10 本** | `{ok, job_id, total, remaining}`；额度不足 `409`；已有任务 `409` |
 | GET | `/api/download/{job_id}` | — | `{ok, job_id, state, total, finished, results: [DownloadResult]}` |
-| GET | `/api/download/history` | `?limit=50` | `[{title, ok, file, ext, rating, size, error, created_at}]` |
+| GET | `/api/download/history` | `?limit=50` | `{ok, items: [{title, ok, file, ext, rating, size, error, created_at}]}` |
 
 `state` ∈ `running | done | failed`。
 `DownloadResult`：`{ok, title, file, ext, rating, size, error, seconds}`。

@@ -19,9 +19,7 @@ class LoginPayload(BaseModel):
 class SettingsPayload(BaseModel):
     book_count: int | None = Field(default=None, ge=1, le=50)
     zlib_base: str | None = None
-    zlib_language: str | None = None
     download_ext: str | None = None
-    prefer_rating: bool | None = None
     theme: str | None = None
     llm_enabled: bool | None = None
     llm_provider_id: str | None = None

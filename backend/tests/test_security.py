@@ -43,6 +43,6 @@ def test_session_expired():
 
 def test_mask_keeps_only_edges():
     # 占位符，不是真密钥
-    assert security.mask("placeholder-key-for-test") == "plac******test"
+    assert security.mask("placeholder-key-for-test") == "pla********est"
     assert security.mask("") == ""
     assert security.mask("abc") == "***"

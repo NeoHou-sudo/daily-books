@@ -1,7 +1,9 @@
 """管理密码与会话。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Cookie, HTTPException, Response
+import threading
+
+from fastapi import APIRouter, Cookie, HTTPException, Request, Response
 
 from .. import security
 from ..db import get_setting, set_setting
@@ -9,6 +11,11 @@ from ..schemas import LoginPayload, SetupPayload
 from .deps import COOKIE_NAME, session_valid
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+# 初始化期间串行化：检查「是否已初始化」与写入密码必须是一个原子动作，
+# 否则两个并发请求都能通过检查（TOCTOU），局域网里谁先到谁拿到后台。
+_setup_lock = threading.Lock()
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 _COOKIE_MAX_AGE = 7 * 86400
 
@@ -30,12 +37,21 @@ def auth_status(db_session: str | None = Cookie(default=None)) -> dict:
 
 
 @router.post("/setup")
-def setup(payload: SetupPayload, response: Response) -> dict:
-    if get_setting("admin_password_hash", ""):
-        raise HTTPException(409, "后台已经初始化过了，请直接登录")
+def setup(payload: SetupPayload, request: Request, response: Response) -> dict:
+    # 只允许本机完成首次初始化：服务可能监听 0.0.0.0 给手机用，
+    # 那样同网段任何人（或穿透后的任何人）都能抢在主人之前设密码接管后台。
+    client = (request.client.host if request.client else "") or ""
+    if client not in _LOCAL_HOSTS:
+        raise HTTPException(
+            403,
+            "只能在运行服务的本机上完成首次初始化。请在电脑上打开 http://127.0.0.1:8000/admin 设置密码。",
+        )
     if len(payload.password) < 6:
         raise HTTPException(400, "密码至少 6 位")
-    set_setting("admin_password_hash", security.hash_password(payload.password))
+    with _setup_lock:
+        if get_setting("admin_password_hash", ""):
+            raise HTTPException(409, "后台已经初始化过了，请直接登录")
+        set_setting("admin_password_hash", security.hash_password(payload.password))
     _issue(response)
     return {"ok": True}
 

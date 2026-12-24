@@ -1,6 +1,7 @@
 """批量下载任务：一次一个任务，后台线程顺序下载，前端轮询进度。"""
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 import time
@@ -14,6 +15,8 @@ from .deps import require_session
 
 router = APIRouter(prefix="/api/download", tags=["download"],
                    dependencies=[Depends(require_session)])
+
+log = logging.getLogger(__name__)
 
 MAX_TITLES = 10
 MAX_JOBS = 20
@@ -79,8 +82,8 @@ def _record(result: dict, job_id: str) -> None:
                  float(result.get("rating") or 0), int(result.get("size") or 0),
                  result.get("error") or "", time.time()),
             )
-    except Exception:
-        pass  # 记录失败不影响下载本身
+    except Exception:  # noqa: BLE001 - 记录失败不该让下载失败，但必须留下日志
+        log.exception("下载历史写入失败：%s", result.get("title") or "")
 
 
 @router.post("")
@@ -94,16 +97,22 @@ def start_download(payload: DownloadPayload) -> dict:
     if len(titles) > MAX_TITLES:
         raise HTTPException(400, f"一次最多下载 {MAX_TITLES} 本，本次给了 {len(titles)} 本")
 
-    quota = zlib_client.read_quota()
-    if not quota.get("ok"):
-        raise HTTPException(503, f"读取下载额度失败：{quota.get('error') or '未知错误'}")
-    remaining = int(quota.get("remaining") or 0)
-    if remaining < len(titles):
-        raise HTTPException(409, f"剩余下载额度不足：剩余 {remaining}，本次要下 {len(titles)}")
-
+    # 先在锁外快速挡掉「已有任务」，避免在忙时还去读额度（读额度要起浏览器）
     with _lock:
         if _current is not None:
             raise HTTPException(409, "已有下载任务在进行中，请等它结束")
+
+    # 一次只允许一个任务：额度读取 -> 校验 -> 创建任务整段都持有 _lock，
+    # 否则两个并发请求可能都读到同一个 remaining 并各自建任务（TOCTOU）。
+    with _lock:
+        if _current is not None:
+            raise HTTPException(409, "已有下载任务在进行中，请等它结束")
+        quota = zlib_client.read_quota()
+        if not quota.get("ok"):
+            raise HTTPException(503, f"读取下载额度失败：{quota.get('error') or '未知错误'}")
+        remaining = int(quota.get("remaining") or 0)
+        if remaining < len(titles):
+            raise HTTPException(409, f"剩余下载额度不足：剩余 {remaining}，本次要下 {len(titles)}")
         job_id = secrets.token_hex(8)
         _jobs[job_id] = {"state": "running", "total": len(titles), "finished": 0,
                          "results": [], "error": "", "created_at": time.time()}

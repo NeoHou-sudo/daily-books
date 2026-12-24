@@ -36,7 +36,9 @@ def client(clean_db):
     from app.main import app
     from fastapi.testclient import TestClient
 
-    with TestClient(app) as c:
+    # 模拟「用户在本机浏览器操作」：/api/auth/setup 只允许本机来源，
+    # 而 TestClient 默认的 client.host 是 testclient，会被 403 挡住。
+    with TestClient(app, client=("127.0.0.1", 54321)) as c:
         yield c
 
 

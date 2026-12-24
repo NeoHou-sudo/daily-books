@@ -53,6 +53,8 @@ def stats() -> dict:
 
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 线上书库快照一般几百 KB，20MB 足够
+MAX_LIBRARY_ITEMS = 100_000  # 防止 20MB 的 JSON 里塞几十万条把内存和 CPU 吃满
+_READ_CHUNK = 256 * 1024
 
 
 @router.post("/import/upload")
@@ -60,18 +62,28 @@ async def import_upload(file: UploadFile = File(...)) -> dict:
     """上传 Z-Library 线上书库快照 JSON（multipart，字段名 `file`）。
 
     后台「导入线上书库」用这个：用户不需要把文件放到服务端磁盘上。
+    分块读取、边读边计数，超限立刻 413，不把超大文件整个读进内存。
     """
-    raw = await file.read()
-    if not raw:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"文件太大（上限 {MAX_UPLOAD_BYTES // 1024 // 1024}MB）")
+        chunks.append(chunk)
+    if not chunks:
         raise HTTPException(400, "上传的文件是空的")
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"文件太大（上限 {MAX_UPLOAD_BYTES // 1024 // 1024}MB）")
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(b"".join(chunks).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(400, "不是合法的 JSON 文件") from exc
     if not isinstance(data, dict) or not isinstance(data.get("library"), list):
         raise HTTPException(400, "快照格式不对：顶层需要 library 数组")
+    if len(data["library"]) > MAX_LIBRARY_ITEMS:
+        raise HTTPException(400, f"书库条目太多（上限 {MAX_LIBRARY_ITEMS} 条）")
     result = catalog.import_snapshot(
         data["library"],
         data.get("downloads") or [],

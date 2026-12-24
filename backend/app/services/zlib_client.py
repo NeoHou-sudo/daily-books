@@ -288,16 +288,23 @@ class ZlibSession:
         self._page = self._ctx.new_page()
 
     def _teardown(self) -> None:
-        for obj in (self._ctx, self._browser, self._pw):
+        for closer in (self._ctx, self._browser):
             try:
-                if obj is not None:
-                    obj.close()
+                if closer is not None:
+                    closer.close()
             except Exception:
                 pass
+        # Playwright 实例用 stop()，没有 close()。调用 close() 会抛 AttributeError
+        # 被吞掉，事件循环留在运行态，下一次 start() 直接报 asyncio loop 错误，
+        # 整个会话就此永久报废。
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
         self._pw = self._browser = self._ctx = self._page = None
 
     def close(self) -> None:
-        self.run(lambda page: None, timeout=5) if self._page is not None else None
         self._teardown()
 
 

@@ -45,6 +45,16 @@ async def http_error(request: Request, exc: HTTPException):
     )
 
 
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    """兜底：任何未处理异常都返回统一 JSON 形状，不把堆栈吐给前端。"""
+    import logging
+
+    logging.getLogger("app").exception("未处理异常：%s %s", request.method, request.url.path)
+    return JSONResponse({"ok": False, "error": "服务器内部错误", "detail": "服务器内部错误"},
+                        status_code=500)
+
+
 @app.exception_handler(404)
 async def not_found(request: Request, exc):  # noqa: ANN001
     if request.url.path.startswith(("/api/", "/static/")):

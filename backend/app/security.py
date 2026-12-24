@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import os
 import secrets as pysecrets
 import time
 
@@ -99,13 +98,13 @@ def check_session(value: str, secret: str) -> bool:
         return False
 
 
-def mask(secret: str | None, keep: int = 4) -> str:
-    """给前端看的脱敏串：abcd****wxyz。"""
+def mask(secret: str | None, keep: int = 3) -> str:
+    """给前端看的脱敏串：abc********xyz。只保留前后 3 位，短密钥整串打码。"""
     if not secret:
         return ""
-    if len(secret) <= keep * 2:
+    if len(secret) <= keep * 2 + 6:
         return "*" * len(secret)
-    return f"{secret[:keep]}{'*' * 6}{secret[-keep:]}"
+    return f"{secret[:keep]}{'*' * 8}{secret[-keep:]}"
 
 
 def ensure_bootstrap_secret() -> str:
@@ -118,6 +117,3 @@ def ensure_bootstrap_secret() -> str:
         set_setting("session_secret", value)
     return value
 
-
-def random_env_hint() -> str:
-    return os.environ.get("DAILY_BOOKS_ADMIN_PASSWORD", "")

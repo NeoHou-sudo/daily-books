@@ -32,4 +32,5 @@ def test_partial_update_keeps_other_fields(auth_client):
 
 def test_unknown_field_is_ignored(auth_client):
     body = auth_client.put("/api/settings", json={"admin_password_hash": "hack"}).json()
-    assert body["settings"]["admin_password_hash"] != "hack"
+    # 机密键既不能被写入，也不该出现在响应里
+    assert "admin_password_hash" not in body["settings"]

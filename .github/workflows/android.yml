@@ -8,7 +8,7 @@ name: Build Android APK
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # release 事件下要把 APK 挂到 Release 资产上
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -53,10 +53,20 @@ jobs:
         working-directory: mobile
         run: flutter build apk --release
 
-      - name: 上传 APK
+      - name: 上传 APK（workflow 产物）
         uses: actions/upload-artifact@v4
         with:
           name: daily-books-apk
           path: mobile/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: 发版时把 APK 挂到 Release
+        # 只有 release 事件才上传资产；push/main 只留 artifact。
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$TAG" mobile/build/app/outputs/flutter-apk/app-release.apk \
+            --repo "$GITHUB_REPOSITORY" --clobber

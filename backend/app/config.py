@@ -66,11 +66,7 @@ def harden(path: Path) -> None:
 DEFAULTS: dict = {
     "book_count": 10,
     "zlib_base": "",           # 空 = 自动用 door 发现的最新入口
-    "zlib_language": "chinese",
     "download_ext": "epub",
-    "prefer_rating": True,
-    "admin_password_hash": "",  # 首次启动时设置
-    "session_secret": "",
     "theme": "warm",
     "llm_enabled": False,
     "llm_provider_id": "",
@@ -78,8 +74,12 @@ DEFAULTS: dict = {
 }
 
 
+# 这些键是机密，绝不该出现在任何给前端的响应里。
+SECRET_SETTING_KEYS = frozenset({"admin_password_hash", "session_secret"})
+
+
 def load_settings() -> dict:
-    """读 settings 表（数据库不可用时退回默认值）。"""
+    """读 settings 表（数据库不可用时退回默认值）。不含任何机密键。"""
     try:
         from .db import get_setting
 
@@ -87,9 +87,11 @@ def load_settings() -> dict:
         stored = get_setting("app", {})
         if isinstance(stored, dict):
             merged.update(stored)
+        for key in SECRET_SETTING_KEYS:
+            merged.pop(key, None)
         return merged
     except Exception:
-        return dict(DEFAULTS)
+        return {k: v for k, v in DEFAULTS.items() if k not in SECRET_SETTING_KEYS}
 
 
 def save_settings(values: dict) -> dict:

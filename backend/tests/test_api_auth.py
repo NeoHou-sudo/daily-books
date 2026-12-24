@@ -19,8 +19,8 @@ def test_protected_endpoint_requires_login(client):
 def test_setup_then_login(client):
     assert client.post("/api/auth/setup", json={"password": "abc123"}).status_code == 200
     assert client.get("/api/auth/status").json()["initialised"] is True
-    # 已经初始化过，再 setup 应 409
-    assert client.post("/api/auth/setup", json={"password": "other"}).status_code == 409
+    # 已经初始化过，再 setup 应 409（密码长度合法时才会走到「已初始化」判断）
+    assert client.post("/api/auth/setup", json={"password": "another-pass"}).status_code == 409
     # setup 成功后自动登录，可以访问受保护接口
     assert client.get("/api/settings").status_code == 200
 
