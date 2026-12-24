@@ -128,7 +128,7 @@ def update(tags: list[tuple[str, str, float]], liked: bool) -> int:
 
 
 def bias(taste: dict[str, tuple[float, float]] | None = None,
-         min_samples: float = 1.5) -> dict[str, float]:
+         min_samples: float = 0.3) -> dict[str, float]:
     """每个标签相对先验的偏好程度（>1 喜欢，<1 不喜欢），用于后台展示。"""
     taste = taste if taste is not None else load_taste()
     out: dict[str, float] = {}

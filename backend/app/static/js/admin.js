@@ -975,8 +975,8 @@
       const bias = await adminApi('/api/feedback/bias');
       disliked = bias.disliked || 0;
       renderBias(bias.family_bias || {}, disliked);
+      renderTagBias(bias.tag_bias || {});
     } catch (error) {
-      renderTagBias(data && data.tag_bias);
       const biasHost = $('#feedback-bias');
       if (biasHost) biasHost.innerHTML = '<p class="hint">偏置读取失败：' + esc(error.message) + '</p>';
     }

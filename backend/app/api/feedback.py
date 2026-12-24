@@ -21,6 +21,28 @@ class FeedbackPayload(BaseModel):
     title_key: str = ""
 
 
+def _lookup_book(title: str) -> tuple[str, str]:
+    """从线上书库查这本书的分类和作者；查不到就返回空串。"""
+    from ..db import connect
+    from ..services.taxonomy import core_key
+
+    key = core_key(title)
+    if not key:
+        return "", ""
+    try:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT category, author FROM catalog_books "
+                "WHERE title = ? OR title LIKE ? LIMIT 1",
+                (title, f"%{title}%"),
+            ).fetchone()
+    except Exception:
+        return "", ""
+    if row is None:
+        return "", ""
+    return str(row["category"] or ""), str(row["author"] or "")
+
+
 @router.get("")
 def list_feedback() -> dict:
     return {"ok": True, "items": feedback_service.list_feedback()}
@@ -35,8 +57,11 @@ def create_feedback(payload: FeedbackPayload) -> dict:
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    # 多维口味学习：这本书命中的每个标签都按权重加减
-    tag_list = tags_service.tag_book(payload.title, category=payload.family)
+    # 多维口味学习：这本书命中的每个标签都按权重加减。
+    # category 要查书库里的真实分类，不能用 family（family 是英文族名，
+    # 拿去当分类会让题材兜底失效）。
+    category, author = _lookup_book(payload.title)
+    tag_list = tags_service.tag_book(payload.title, author=author, category=category)
     taste_service.update(tag_list, payload.verdict == "like")
     result["tags_updated"] = len(tag_list)
 
