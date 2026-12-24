@@ -227,6 +227,35 @@ python scripts/check_secrets.py # 凭证扫描
 
 接口契约见 [docs/API.md](docs/API.md)，改动接口请同步更新它。
 
+### 发版流程
+
+版本号只在 **`backend/app/__init__.py` 的 `__version__`** 定义一处，
+`pyproject.toml` 用 `dynamic = ["version"]` 从那里读，别处不要写死。
+
+每次功能改动都要走完这四步：
+
+```bash
+# 1. 升版本号（唯一一处）
+#    改 backend/app/__init__.py 的 __version__
+#    同步 mobile/pubspec.yaml 和设置页显示的版本
+
+# 2. 在 CHANGELOG.md 顶部加一节，写清新增 / 修复 / 性能
+
+# 3. 跑完本地检查
+pytest -q
+ruff check backend
+python scripts/check_secrets.py
+
+# 4. 提交、打 tag、发版（release 会触发 Android 构建并自动上传 APK）
+git commit -am "feat: ..."
+git push origin main
+git tag -a v1.1.0 -m "..."
+git push origin v1.1.0
+gh release create v1.1.0 --notes-file /tmp/notes.md --verify-tag
+```
+
+CI 里的「Version is readable from a single source」这一步会在版本号读不出来时失败。
+
 ---
 
 ## 常见问题
