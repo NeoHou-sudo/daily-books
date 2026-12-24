@@ -44,6 +44,12 @@ app = ["static/**/*", "templates/**/*"]
 line-length = 100
 target-version = "py310"
 
+[tool.ruff.lint]
+# 只开真问题：语法/未定义名/未使用导入 + import 排序。
+# 不做纯风格挑刺，避免为了过 lint 去改可读的代码。
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E501"]
+
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
 pythonpath = ["backend"]

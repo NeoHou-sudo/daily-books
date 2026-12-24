@@ -33,9 +33,8 @@ def clean_db():
 
 @pytest.fixture()
 def client(clean_db):
-    from fastapi.testclient import TestClient
-
     from app.main import app
+    from fastapi.testclient import TestClient
 
     with TestClient(app) as c:
         yield c

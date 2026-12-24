@@ -19,6 +19,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Windows 控制台默认是 cp1252/cp936，直接打印中文会抛 UnicodeEncodeError。
+# CI 的 windows-latest 上实测会因此让整个检查挂掉，所以这里强制 UTF-8。
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 # 允许出现的占位邮箱
 SAFE_EMAIL_DOMAINS = {"example.com", "example.org", "test.local", "localhost"}
 # 公开的官方地址（不是任何人的私有账号）

@@ -22,7 +22,7 @@ from datetime import datetime
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
-from email.utils import formatdate, make_msgid, parsedate_to_datetime, parseaddr
+from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
 
 from ..db import set_door_state
 

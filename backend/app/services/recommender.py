@@ -36,9 +36,8 @@ from ..db import connect, init_db
 from . import catalog, feedback
 from .taxonomy import (
     AUTHOR_HINTS,
-    BIG_BOX,
     BAIT_TITLE,
-    category_title,
+    BIG_BOX,
     COLLECTION_AUTHORS,
     DOUBAN_FAMILY,
     FAMILY_TO_CATEGORY,
@@ -47,6 +46,7 @@ from .taxonomy import (
     HOT_QUERIES,
     HOT_RELAXED,
     INTEREST_WEIGHTS,
+    category_title,
     clean_author,
     clean_text,
     core_key,

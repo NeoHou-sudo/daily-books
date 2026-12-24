@@ -1,9 +1,9 @@
 """管理密码与会话。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from fastapi import APIRouter, Cookie, HTTPException, Response
 
-from .. import config, security
+from .. import security
 from ..db import get_setting, set_setting
 from ..schemas import LoginPayload, SetupPayload
 from .deps import COOKIE_NAME, session_valid

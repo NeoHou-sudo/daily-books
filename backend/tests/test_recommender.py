@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import pytest
-
-from app.services import feedback, recommender as r
+from app.services import feedback
+from app.services import recommender as r
 from app.services.taxonomy import family_of, primary_category
 
 LIBRARY = [
