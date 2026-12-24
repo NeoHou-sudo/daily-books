@@ -1,0 +1,215 @@
+# 每日书单 Daily Books
+
+> 按你的阅读口味，每天挑几本书；点标签逛自己的线上书库；勾选一键下载到本地。
+
+一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
+前台是网页和安卓 App。**Windows / macOS / Linux 原生运行，安卓装 APK。**
+
+<p align="center">
+  <img src="docs/screenshots/booklist.png" width="820" alt="今日书单">
+</p>
+
+---
+
+## 它能干什么
+
+| 功能 | 说明 |
+|---|---|
+| **每日书单** | 按你的 Z-Library 书库、下载历史、Z-Recommend 推荐和豆瓣榜单，每天算出一批新书 |
+| **自定义本数** | 后台可设每天推荐几本（1–50），来源配额按你的口味权重自动缩放 |
+| **口味反馈** | 书单上点 👍 / 🚫，不喜欢的书永不再推，整个方向自动降权 |
+| **线上书库目录** | 点标签就能浏览自己线上书库的分类目录，支持搜索和分页 |
+| **一键下载** | 勾选 / 全选 / 反选后一次下载，自动挑**评分最高的 epub**，存到本地下载目录 |
+| **后台管理** | 网页后台：登录 Z-Library、绑邮箱、配大模型、改进度、看历史 |
+| **自动找入口** | Z-Library 域名老变，内置入口探测；配合 Magic Email 可用邮箱自动取新地址 |
+| **大模型接入** | 支持任意 OpenAI 兼容接口（DeepSeek / Kimi / 通义 / Ollama…）和 Anthropic，用来生成推荐理由 |
+| **安卓客户端** | Flutter 原生 App，手机上浏览书单、勾选下载、看目录 |
+
+---
+
+## 快速开始
+
+### 方式一：一键脚本（推荐）
+
+**macOS / Linux**
+```bash
+git clone https://github.com/NeoHou-sudo/daily-books.git
+cd daily-books
+bash scripts/start.sh
+```
+macOS 也可以直接双击 `scripts/启动.command`。
+
+**Windows**
+```bat
+git clone https://github.com/NeoHou-sudo/daily-books.git
+cd daily-books
+scripts\start.bat
+```
+
+脚本会自动建虚拟环境、装依赖、装浏览器内核（首次约 150MB），然后启动服务。
+
+### 方式二：手动
+
+```bash
+python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
+pip install -e .
+python -m playwright install chromium
+daily-books serve --port 8000
+```
+
+### 打开后台
+
+浏览器访问 **http://127.0.0.1:8000/admin**，第一次会让你设一个管理密码，然后：
+
+1. **#zlib** → 填 Z-Library 邮箱密码登录（会验证一次并读取今日额度）
+2. **#zlib** → 「导入线上书库」上传你的书库快照 JSON，目录和推荐才有数据
+3. **#settings** → 设置每天推荐几本
+4. 回到 **/** 看今天的书单，勾选后点「下载选中」
+
+---
+
+## 书库快照怎么来
+
+推荐和目录都基于你的 Z-Library 线上书库元数据（只有书名、作者、年份、评分，**不含任何下载链接和密码**）。
+仓库里不带任何个人数据，需要你自己导入：
+
+- 用旧版 `legacy/reading/refresh_zlib.py` 生成 `zlib_online.json`，然后在后台「导入线上书库」上传
+- 或者自己写脚本抓取，只要 JSON 里有 `library` 数组（每项至少含 `title`）即可
+
+导入后，`GET /api/catalog/tags` 会按分类聚合成标签，前台点标签就能浏览。
+
+---
+
+## 口味反馈：让书单越用越准
+
+推荐跑偏的常见原因是「个性化候选池枯竭」——推荐源里的书你都有了，算法只好拿大众榜单凑数，
+结果就不对味了。这个项目用两层机制解决：
+
+1. **配额按口味权重分配**：男频网文 46% / 悬疑 14% / 心理 13% / 历史 12% / 文学 11% / 其他 8%，
+   不再是写死的「热门 2 + 推荐 5 + 豆瓣 3」。豆瓣这类无个性化来源最多占 30%，且只能补缺口。
+2. **反馈闭环**：书单上点 🚫 的书永不再推，并给它所属方向降权（最低 0.5 倍）；
+   点 👍 则加权（最高 1.8 倍）。权重是乘数，几条反馈不会把某个方向彻底打死。
+
+后台 **#settings → 口味反馈** 能看到自己标记过什么、当前权重被改成了多少，可随时撤销。
+
+---
+
+## 安卓客户端
+
+`mobile/` 是 Flutter 工程，是**远程客户端**：连你电脑上跑的后端，浏览书单、勾选下载、看目录。
+**下载发生在后端那台机器**（因为登录 Z-Library 和下载都需要真实浏览器内核，手机上没有）。
+
+- 装 APK：到本仓库的 **Releases** 页面下载 `app-release.apk`
+- 自己构建：装好 Flutter 后 `cd mobile && flutter pub get && flutter build apk --release`
+- 或者用 GitHub Actions：推送到 main 后到 Actions 里下载 artifact（`.github/workflows/android.yml`）
+
+首次打开 App 填入后端地址，例如 `http://192.168.1.10:8000`，再输管理密码即可。
+
+> 想让手机在外网访问，建议用 Tailscale / Cloudflare Tunnel 之类的内网穿透，**不要**把服务直接暴露到公网。
+> 服务默认只监听 `127.0.0.1`；需要局域网访问时用 `daily-books serve --host 0.0.0.0`。
+
+---
+
+## 后台功能一览
+
+| 分区 | 能做什么 |
+|---|---|
+| **#zlib** | 登录/退出 Z-Library、看今日剩余额度、刷新入口地址、导入线上书库、看目录统计 |
+| **#mail** | 添加邮箱（SMTP+IMAP）、测试连通性、发 Magic Email 自动获取最新 Z-Library 入口 |
+| **#llm** | 添加大模型（OpenAI 兼容 / Anthropic）、测试连通性、启用停用 |
+| **#settings** | 每日推荐本数、默认下载格式、是否启用大模型写推荐理由、口味反馈管理 |
+
+### Magic Email 是怎么取入口的
+
+Z-Library 官方提供 `blackbox@z-library.so`：给它发任意邮件，几分钟内会收到一封带**你专属入口地址**的回信。
+本项目用你绑定的邮箱发信，再用 IMAP 轮询收件箱，把回信里的入口地址提取出来并设为当前入口。
+这是官方认可的渠道，比猜镜像域名可靠。
+
+---
+
+## 数据与隐私
+
+- **管理密码**用 PBKDF2-HMAC-SHA256（24 万轮）加盐哈希存储，不存明文。
+- **Z-Library 密码、邮箱密码、大模型 API Key** 用 Fernet（AES-128-CBC + HMAC）加密后落库，
+  主密钥在数据目录的 `secret.key`（权限 600），首次启动自动生成。
+- 前端**永远拿不到明文**密钥，列表里只显示 `sk-1******cdef` 这种脱敏串。
+- 服务默认只监听 `127.0.0.1`。
+- 仓库自带凭证扫描器 `scripts/check_secrets.py`，CI 每次提交都会跑；运行数据（数据库、书库快照、
+  下载历史）全部在 `.gitignore` 里。
+
+数据目录位置：
+
+| 系统 | 路径 |
+|---|---|
+| Windows | `%APPDATA%\DailyBooks` |
+| macOS | `~/Library/Application Support/DailyBooks` |
+| Linux | `~/.local/share/daily-books` |
+
+可用 `DAILY_BOOKS_HOME` 环境变量改；下载目录用 `DAILY_BOOKS_DOWNLOADS` 改（默认 `~/Downloads`）。
+
+---
+
+## 项目结构
+
+```
+daily-books/
+├── backend/app/
+│   ├── main.py            FastAPI 入口
+│   ├── cli.py             命令行：serve / import / version
+│   ├── config.py          跨平台数据目录与设置
+│   ├── db.py              SQLite（设置/密钥/反馈/目录/下载记录）
+│   ├── security.py        加密、密码哈希、会话
+│   ├── schemas.py         请求模型
+│   ├── api/               接口层（auth/settings/zlib/mail/llm/books/catalog/download/feedback/pages）
+│   ├── services/          业务层（zlib_client/zlib_door/magic_email/recommender/catalog/taxonomy/llm/feedback）
+│   └── static/            网页前端（书单 / 目录 / 后台）
+├── backend/tests/         pytest 用例
+├── mobile/                Flutter 安卓客户端
+├── legacy/                旧版实现（已脱敏，仅作参考）
+├── archive/               旧版页面留档
+├── docs/API.md            接口契约
+└── scripts/               一键启动脚本、凭证扫描器
+```
+
+技术栈：Python 3.10+ / FastAPI / SQLite / Playwright / Flutter。
+除 Playwright 需要浏览器内核外，没有别的系统依赖。
+
+---
+
+## 开发
+
+```bash
+pip install -e ".[dev]"
+pytest -q                      # 后端测试
+ruff check backend             # 风格检查
+python scripts/check_secrets.py # 凭证扫描
+```
+
+接口契约见 [docs/API.md](docs/API.md)，改动接口请同步更新它。
+
+---
+
+## 常见问题
+
+**Q：提示找不到浏览器 / 下载失败说「返回网页而非文件」**
+A：先跑 `python -m playwright install chromium`。如果本机已有 Edge/Chrome，可用
+`DAILY_BOOKS_BROWSER=/path/to/chrome` 指定。
+
+**Q：额度显示 0，书单只剩几本**
+A：这是设计如此。页面只显示与「今日剩余下载额度」相同数量的推荐，额度用完就收起其余候选。
+
+**Q：登录 Z-Library 失败**
+A：先到后台 #zlib 点「刷新入口地址」，或在 #mail 用 Magic Email 取最新入口。域名经常变。
+
+**Q：手机连不上电脑**
+A：后端要用 `--host 0.0.0.0` 启动，手机和电脑在同一局域网，并在 App 里填电脑的局域网 IP。
+Windows 记得放行防火墙。
+
+---
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
+
+书单里的书籍信息来自 Z-Library、豆瓣等公开渠道，仅供个人选书参考。
+请遵守你所在地区的版权法规，支持正版购买。

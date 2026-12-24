@@ -1,0 +1,142 @@
+# API 契约（v1）
+
+所有接口挂在 `/api` 下，返回 JSON。除 `/api/auth/*` 和 `/api/public/*` 外都要求会话 Cookie
+`db_session`（登录后由服务端 `Set-Cookie`）。未登录返回 `401 {"ok": false, "error": "未登录"}`。
+
+统一错误形状：`{"ok": false, "error": "<中文说明>"}`，HTTP 状态码见各接口。
+
+---
+
+## 认证
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/auth/status` | — | `{ok, initialised: bool, logged_in: bool}` |
+| POST | `/api/auth/setup` | `{password}` | 首次设置管理密码；`409` 表示已初始化 |
+| POST | `/api/auth/login` | `{password}` | `{ok}`，成功时下发 Cookie；`401` 密码错 |
+| POST | `/api/auth/logout` | — | `{ok}` |
+| GET | `/api/auth/me` | — | `{ok, logged_in}` |
+
+## 设置
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/settings` | 返回全部非机密设置 |
+| PUT | `/api/settings` | 合并写入，白名单字段见 `config.DEFAULTS` |
+
+关键字段：`book_count`（每日推荐本数，1–50）、`zlib_base`、`download_ext`、
+`prefer_rating`、`catalog_page_size`、`llm_enabled`、`llm_provider_id`。
+
+## Z-Library 账号与入口
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/zlib/status` | — | `{ok, configured, email, address, address_source, quota}` |
+| POST | `/api/zlib/login` | `{email, password}` | 登录并验证；`{ok, email, address, quota}` |
+| DELETE | `/api/zlib/login` | — | 清除已保存账号 `{ok}` |
+| GET | `/api/zlib/quota` | — | `{ok, used, limit, remaining, reset_text, checked_at}` |
+| POST | `/api/zlib/address/refresh` | `{method?: "auto"\|"eapi"\|"mirror"}` | `{ok, address, source, candidates: []}` |
+
+`address_source` ∈ `config | eapi | mirror | seed | mail`。
+
+## 邮箱（SMTP 发信 + IMAP 收信 → Magic Email 取入口）
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/mail/accounts` | — | **裸数组** `[{id, name, email, smtp_host, smtp_port, imap_host, imap_port, has_password}]` |
+| POST | `/api/mail/accounts` | `{name, email, smtp_host, smtp_port, imap_host, imap_port, password, use_ssl}` | `{ok, id}`；`password` 空串表示保留原密码 |
+| DELETE | `/api/mail/accounts/{id}` | — | `{ok}` |
+| POST | `/api/mail/test` | `{id}` | `{ok, smtp: bool, imap: bool, error}` |
+| POST | `/api/mail/magic` | `{id, wait_seconds?: 180}` | 发 Magic Email 给 `blackbox@z-library.so` 并轮询回信，返回 `{ok, address, elapsed, message}`；超时 `504` |
+
+回信正文里的 Z-Library 个人入口用正则从邮件纯文本/HTML 中提取，并写入 door_state
+（`set_door_state("mail_address", {...})`），随后 `/api/zlib/address/refresh` 会优先使用它。
+
+## 大模型
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/llm/providers` | — | `{ok, providers: [{id, name, kind, base_url, model, enabled, has_key, key_mask}]}` |
+| POST | `/api/llm/providers` | `{name, kind, base_url, model, api_key, enabled}` | `{ok, id}`；`api_key` 空串保留原值 |
+| PUT | `/api/llm/providers/{id}` | 同 POST | `{ok, id}`；`api_key` 空串保留原密钥，也可用于启用/停用 |
+| POST | `/api/llm/providers/{id}/enabled` | `?enabled=true\|false` | `{ok, id, enabled}` |
+| DELETE | `/api/llm/providers/{id}` | — | `{ok}` |
+| POST | `/api/llm/providers/{id}/test` | — | `{ok, model, reply, elapsed}`；失败 `400` 带 `error` |
+
+`kind` ∈ `openai`（OpenAI 兼容：DeepSeek / Kimi / 通义 / 本地 Ollama 均可）| `anthropic`。
+
+## 书单
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/books/today` | `?count=` 覆盖默认本数 | `{ok, day, count, books: [Book]}` |
+| POST | `/api/books/refresh` | `{count?}` | 重新计算并落库 `{ok, day, count, books: [Book]}` |
+| GET | `/api/books/history` | `?limit=14` | `[{day, count, books}]` |
+
+`Book` 结构：
+```json
+{
+  "title": "明亮的夜晚",
+  "author": "崔恩荣",
+  "source": "douban",
+  "source_label": "豆瓣热榜",
+  "category": "经典文学",
+  "rating": 9.0,
+  "votes": 84303,
+  "note": "豆瓣标签·小说；★9.0（84303人评价）",
+  "why": "LLM 生成的一句话推荐理由（未启用 LLM 时为空串）",
+  "zlib_url": "https://z-lib.by/s/...?",
+  "buy_links": [{"name": "豆瓣", "url": "..."}],
+  "meta": "崔恩荣 / 叶蕾 / 台海出版社 / 2023-8"
+}
+```
+
+## 口味反馈（喜欢 / 不感兴趣）
+
+推荐算法会读取反馈来调整各方向的权重，并把「不感兴趣」的书永久剔除。
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/feedback` | — | `{ok, items: [{title_key, title, verdict, family, created_at}]}` |
+| POST | `/api/feedback` | `{title, verdict: "like"\|"dislike", family?, title_key?}` | `{ok, title_key, verdict}`；同一本书重复提交会覆盖 |
+| DELETE | `/api/feedback/{title_key}` | — | `{ok}` |
+| GET | `/api/feedback/bias` | — | `{ok, family_bias: {family: 乘数}, disliked: N}` |
+
+`family_bias` 是乘数（范围 0.5–1.8），推荐模块把它乘到 `INTEREST_WEIGHTS` 上再分配配额。
+
+## 线上书库目录（前台点标签浏览）
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| GET | `/api/catalog/tags` | — | **裸数组** `[{tag, count}]`，按数量降序，含「全部」 |
+| GET | `/api/catalog` | `?tag=&q=&page=1&page_size=24` | `{ok, total, page, page_size, pages, books: [CatalogBook]}` |
+| POST | `/api/catalog/import` | `{library: [...], downloads?: [...]}` | 导入 Z-Library 线上书库快照 `{ok, imported, skipped}` |
+| POST | `/api/catalog/import/upload` | `multipart/form-data`，字段 `file`（JSON 快照） | `{ok, imported, skipped}` |
+| GET | `/api/catalog/stats` | — | `{ok, total, by_category: {}, last_import_at}` |
+
+`CatalogBook`：`{title, author, category, year, publisher, language, extension, rating, filesize, book_id, zlib_url}`。
+
+数据来源：后台导入的 Z-Library 线上书库元数据（`catalog_books` 表，`origin=library`）。
+按 `category`（沿用 `RULES` 分类规则）聚合出标签。
+
+## 下载
+
+| 方法 | 路径 | 入参 | 返回 |
+|---|---|---|---|
+| POST | `/api/download` | `{titles: ["书名", ...]}`，**最多 10 本** | `{ok, job_id, total, remaining}`；额度不足 `409`；已有任务 `409` |
+| GET | `/api/download/{job_id}` | — | `{ok, job_id, state, total, finished, results: [DownloadResult]}` |
+| GET | `/api/download/history` | `?limit=50` | `[{title, ok, file, ext, rating, size, error, created_at}]` |
+
+`state` ∈ `running | done | failed`。
+`DownloadResult`：`{ok, title, file, ext, rating, size, error, seconds}`。
+
+---
+
+## 前端页面路由（服务端直出，非 JSON）
+
+| 路径 | 说明 |
+|---|---|
+| `/` | 今日书单（前台，可勾选下载、点标签看目录） |
+| `/catalog` | 线上书库目录页 |
+| `/admin` | 后台（单页，Hash 路由：#zlib / #mail / #llm / #settings） |
+| `/healthz` | `{ok: true}` 供启动探活 |

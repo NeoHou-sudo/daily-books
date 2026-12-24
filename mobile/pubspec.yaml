@@ -1,0 +1,23 @@
+name: daily_books
+description: 每日书单的 Android 远程客户端（连接用户自己电脑上的 Daily Books 后端）。
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  # 只写下限，避免未来 Dart 大版本升级时被卡死；CI 用 stable 通道。
+  sdk: ">=3.4.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # 只依赖纯 Dart / 原生配置极少的包，方便直接 flutter build apk。
+  http: ^1.2.0
+  shared_preferences: ^2.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

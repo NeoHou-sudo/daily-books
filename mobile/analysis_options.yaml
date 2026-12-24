@@ -1,0 +1,14 @@
+# 静态检查配置：语法/类型问题交给 flutter analyze，规则集用官方 flutter_lints。
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+
+linter:
+  rules:
+    # 中文文案里大量使用单引号字符串，统一风格即可。
+    prefer_single_quotes: true
+    # 这个项目是纯客户端，避免误用 print 调试。
+    avoid_print: true

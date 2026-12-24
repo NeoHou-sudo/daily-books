@@ -1,0 +1,142 @@
+"""批量下载任务：一次一个任务，后台线程顺序下载，前端轮询进度。"""
+from __future__ import annotations
+
+import secrets
+import threading
+import time
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from ..db import connect
+from ..schemas import DownloadPayload
+from ..services import zlib_client
+from .deps import require_session
+
+router = APIRouter(prefix="/api/download", tags=["download"],
+                   dependencies=[Depends(require_session)])
+
+MAX_TITLES = 10
+MAX_JOBS = 20
+
+_jobs: dict[str, dict] = {}
+_current: str | None = None
+_lock = threading.Lock()
+
+
+def _trim_locked() -> None:
+    for job_id in list(_jobs):
+        if len(_jobs) <= MAX_JOBS:
+            break
+        if job_id == _current:
+            continue
+        del _jobs[job_id]
+
+
+def _run(job_id: str, titles: list[str], prefer: str) -> None:
+    global _current
+    client = zlib_client.get_client()
+    ok_count = 0
+    try:
+        for title in titles:
+            try:
+                result = client.download_best(title, prefer=prefer)
+            except Exception as exc:  # noqa: BLE001 - 单本失败不影响整批
+                result = {"ok": False, "title": title,
+                          "error": f"{type(exc).__name__}: {exc}"}
+            if result.get("ok"):
+                ok_count += 1
+            with _lock:
+                job = _jobs.get(job_id)
+                if job is None:
+                    return
+                job["results"].append(result)
+                job["finished"] = len(job["results"])
+            _record(result, job_id)
+        with _lock:
+            job = _jobs.get(job_id)
+            if job is not None:
+                job["state"] = "done"
+    except Exception as exc:  # noqa: BLE001
+        with _lock:
+            job = _jobs.get(job_id)
+            if job is not None:
+                job["state"] = "failed"
+                job["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        with _lock:
+            if _current == job_id:
+                _current = None
+
+
+def _record(result: dict, job_id: str) -> None:
+    try:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO downloads(job_id, title, ok, file, ext, rating, size, error, "
+                "created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (job_id, result.get("title") or "", 1 if result.get("ok") else 0,
+                 result.get("file") or "", result.get("ext") or "",
+                 float(result.get("rating") or 0), int(result.get("size") or 0),
+                 result.get("error") or "", time.time()),
+            )
+    except Exception:
+        pass  # 记录失败不影响下载本身
+
+
+@router.post("")
+def start_download(payload: DownloadPayload) -> dict:
+    global _current
+    from .. import config
+
+    titles = [t.strip() for t in payload.titles if t and t.strip()]
+    if not titles:
+        raise HTTPException(400, "没有有效的书名")
+    if len(titles) > MAX_TITLES:
+        raise HTTPException(400, f"一次最多下载 {MAX_TITLES} 本，本次给了 {len(titles)} 本")
+
+    quota = zlib_client.read_quota()
+    if not quota.get("ok"):
+        raise HTTPException(503, f"读取下载额度失败：{quota.get('error') or '未知错误'}")
+    remaining = int(quota.get("remaining") or 0)
+    if remaining < len(titles):
+        raise HTTPException(409, f"剩余下载额度不足：剩余 {remaining}，本次要下 {len(titles)}")
+
+    with _lock:
+        if _current is not None:
+            raise HTTPException(409, "已有下载任务在进行中，请等它结束")
+        job_id = secrets.token_hex(8)
+        _jobs[job_id] = {"state": "running", "total": len(titles), "finished": 0,
+                         "results": [], "error": "", "created_at": time.time()}
+        _current = job_id
+        _trim_locked()
+
+    prefer = str(config.load_settings().get("download_ext") or "epub")
+    threading.Thread(target=_run, args=(job_id, titles, prefer),
+                     name=f"download-{job_id}", daemon=True).start()
+    return {"ok": True, "job_id": job_id, "total": len(titles), "remaining": remaining}
+
+
+@router.get("/history")
+def history(limit: int = 50) -> dict:
+    limit = max(1, min(limit, 200))
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT title, ok, file, ext, rating, size, error, created_at "
+            "FROM downloads ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+    for row in rows:
+        row["ok"] = bool(row["ok"])
+    return {"ok": True, "items": rows}
+
+
+@router.get("/{job_id}")
+def job_status(job_id: str) -> dict:
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "未知任务")
+        payload = {
+            "ok": True, "job_id": job_id, "state": job["state"],
+            "total": job["total"], "finished": job["finished"],
+            "results": list(job["results"]), "error": job["error"],
+        }
+    return payload

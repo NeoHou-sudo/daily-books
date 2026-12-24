@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="warm">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>书库目录 · Daily Books</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/" aria-label="每日书单首页">
+      <span class="brand-mark" aria-hidden="true">书</span>
+      <span class="brand-text">每日书单</span>
+    </a>
+    <nav class="nav" aria-label="主导航">
+      <a class="nav-link" href="/" data-nav="today">今日书单</a>
+      <a class="nav-link" href="/catalog" data-nav="catalog">书库目录</a>
+      <a class="nav-link" href="/admin" data-nav="admin">后台</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="page">
+  <p class="eyebrow">线上书库</p>
+  <h1>书库目录</h1>
+  <p class="sub">从后台导入的 Z-Library 线上书库，按分类浏览；点书名可以到 Z-Library 打开。</p>
+
+  <section class="tags-block" aria-label="分类标签">
+    <div class="tags-head">
+      <span class="tags-label">分类</span>
+      <span class="tags-hint">点标签切换</span>
+    </div>
+    <div class="tagbar" id="tags" role="list">
+      <span class="tags-empty">正在读取标签…</span>
+    </div>
+  </section>
+
+  <form class="searchbar" id="search-form" role="search">
+    <input type="search" id="search-input" placeholder="搜书名或作者…" aria-label="搜索书名或作者" autocomplete="off">
+    <button class="btn btn-primary" type="submit">搜索</button>
+    <button class="btn btn-ghost" type="button" id="search-clear" hidden>清除</button>
+  </form>
+
+  <p class="result-meta" id="result-meta"></p>
+  <section id="catalog-results" aria-live="polite"></section>
+
+  <nav class="pager" id="pager" aria-label="分页" hidden>
+    <button class="btn btn-sm" id="prev-page" type="button">上一页</button>
+    <span class="pager-info" id="pager-info">第 1 / 1 页</span>
+    <button class="btn btn-sm" id="next-page" type="button">下一页</button>
+  </nav>
+
+  <p class="foot">目录来自后台导入的线上书库快照；下载请回到今日书单勾选。</p>
+</main>
+
+<noscript><p class="noscript">需要开启 JavaScript 才能浏览和搜索目录。</p></noscript>
+<script src="/static/js/app.js"></script>
+<script src="/static/js/catalog.js"></script>
+</body>
+</html>

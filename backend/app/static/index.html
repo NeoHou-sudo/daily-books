@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="warm">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>今日书单 · Daily Books</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/" aria-label="每日书单首页">
+      <span class="brand-mark" aria-hidden="true">书</span>
+      <span class="brand-text">每日书单</span>
+    </a>
+    <nav class="nav" aria-label="主导航">
+      <a class="nav-link" href="/" data-nav="today">今日书单</a>
+      <a class="nav-link" href="/catalog" data-nav="catalog">书库目录</a>
+      <a class="nav-link" href="/admin" data-nav="admin">后台</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="page">
+  <p class="eyebrow">每日书单 · 线上书库版</p>
+  <h1 id="day-title">今天</h1>
+  <p class="sub" id="day-sub">正在读取今天的书单…</p>
+  <p class="quota-note" id="quota-note" role="status">正在读取 Z-Library 剩余下载额度…</p>
+
+  <section class="tags-block" aria-labelledby="tags-label">
+    <div class="tags-head">
+      <span class="tags-label" id="tags-label">线上书库</span>
+      <span class="tags-hint">点标签查看目录</span>
+    </div>
+    <div class="tagbar" id="tags" role="list">
+      <span class="tags-empty">正在读取标签…</span>
+    </div>
+  </section>
+
+  <section class="pickbar" aria-label="批量下载">
+    <div class="pickbar-row">
+      <label class="check"><input id="pick-all" type="checkbox"><span>全选</span></label>
+      <button class="btn btn-sm" id="pick-invert" type="button">反选</button>
+      <span class="pick-count" id="pick-count" aria-live="polite">已选 0 本</span>
+      <button class="btn btn-primary" id="pick-download" type="button" disabled>下载选中</button>
+    </div>
+    <p class="pick-summary" id="pick-summary" role="status" aria-live="polite"></p>
+    <p class="pickbar-note">每下载一本会消耗 1 次 Z-Library 每日下载额度，自动挑选评分最高的版本，文件保存到本机下载目录。</p>
+  </section>
+
+  <section id="list-area" aria-live="polite">
+    <div class="card loading"><span class="spinner" aria-hidden="true"></span>正在读取今天的书单…</div>
+  </section>
+
+  <p class="foot">书单每天更新一次，数据来自 Z-Library 线上书库与公开榜单，仅供选书与正规购买参考。</p>
+</main>
+
+<noscript><p class="noscript">需要开启 JavaScript 才能勾选和下载书单。</p></noscript>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

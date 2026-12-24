@@ -1,0 +1,46 @@
+# ---- 运行数据（绝不可提交） ----
+data/
+*.db
+*.sqlite
+*.sqlite3
+secret.key
+*.key
+.env
+.env.*
+
+# ---- 用户隐私：Z-Library 账号快照 / 下载历史 / 豆瓣缓存 ----
+# 这些文件含有个人阅读画像与书库列表，只允许通过后台导入，不进仓库。
+zlib_online.json
+douban_pool.json
+pick_history.json
+library.json
+**/credentials*.json
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# ---- Node / Flutter ----
+node_modules/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+mobile/build/
+mobile/.gradle/
+mobile/android/local.properties
+*.iml
+.packages
+
+# ---- 编辑器 / 系统 ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

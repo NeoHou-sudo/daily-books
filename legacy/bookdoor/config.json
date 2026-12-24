@@ -1,0 +1,26 @@
+{
+  "port": 8765,
+  "seed_gateways": [
+    "z-lib.by",
+    "z-library.biz",
+    "libb.la",
+    "z-library.hn",
+    "z-library.la",
+    "z-library.qa",
+    "z-library.website",
+    "zlib.bz",
+    "z-lib.gd",
+    "z-lib.gl",
+    "article.sk",
+    "articles.sk",
+    "zlib.re",
+    "zlib.tw",
+    "z-library.sk",
+    "z-library.im",
+    "z-lib.sk",
+    "z-lib.fm",
+    "1lib.sk",
+    "z-library.gy",
+    "proxy.zlibraryproxies.workers.dev"
+  ]
+}

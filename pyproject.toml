@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "daily-books"
+version = "1.0.0"
+description = "每日书单：Z-Library 书单推荐、线上书库浏览与一键下载，自带后台管理"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "NeoHou" }]
+keywords = ["z-library", "ebooks", "recommendation", "douban", "epub"]
+
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "pydantic>=2.6",
+    "jinja2>=3.1",
+    "httpx>=0.26",
+    "cryptography>=42",
+    "python-multipart>=0.0.9",
+    "playwright>=1.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.4"]
+
+[project.scripts]
+daily-books = "app.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/NeoHou-sudo/daily-books"
+Repository = "https://github.com/NeoHou-sudo/daily-books"
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+app = ["static/**/*", "templates/**/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]

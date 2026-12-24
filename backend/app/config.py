@@ -1,0 +1,114 @@
+"""运行路径与配置读写。
+
+跨平台数据目录（不依赖 platformdirs，只用标准库）：
+- Windows: %APPDATA%\\DailyBooks
+- macOS:   ~/Library/Application Support/DailyBooks
+- Linux:   $XDG_DATA_HOME/daily-books 或 ~/.local/share/daily-books
+
+可用环境变量 DAILY_BOOKS_HOME 覆盖（测试和便携模式用）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+APP_NAME = "DailyBooks"
+APP_DIR_NAME = "daily-books"
+
+
+def data_home() -> Path:
+    """返回数据目录（已创建）。"""
+    override = os.environ.get("DAILY_BOOKS_HOME")
+    if override:
+        path = Path(override).expanduser()
+    elif sys.platform == "win32":
+        base = os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")
+        path = Path(base) / APP_NAME
+    elif sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / APP_NAME
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+        path = Path(base) / APP_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def db_path() -> Path:
+    return data_home() / "daily-books.db"
+
+
+def key_path() -> Path:
+    return data_home() / "secret.key"
+
+
+def download_dir() -> Path:
+    """默认下载目录：~/Downloads，可用 DAILY_BOOKS_DOWNLOADS 覆盖。"""
+    override = os.environ.get("DAILY_BOOKS_DOWNLOADS")
+    path = Path(override).expanduser() if override else Path.home() / "Downloads"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def static_dir() -> Path:
+    return Path(__file__).resolve().parent / "static"
+
+
+def harden(path: Path) -> None:
+    """尽量把文件权限收到 600（Windows 上 chmod 基本无效，忽略即可）。"""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+DEFAULTS: dict = {
+    "book_count": 10,
+    "zlib_base": "",           # 空 = 自动用 door 发现的最新入口
+    "zlib_language": "chinese",
+    "download_ext": "epub",
+    "prefer_rating": True,
+    "admin_password_hash": "",  # 首次启动时设置
+    "session_secret": "",
+    "theme": "warm",
+    "llm_enabled": False,
+    "llm_provider_id": "",
+    "catalog_page_size": 24,
+}
+
+
+def load_settings() -> dict:
+    """读 settings 表（数据库不可用时退回默认值）。"""
+    try:
+        from .db import get_setting
+
+        merged = dict(DEFAULTS)
+        stored = get_setting("app", {})
+        if isinstance(stored, dict):
+            merged.update(stored)
+        return merged
+    except Exception:
+        return dict(DEFAULTS)
+
+
+def save_settings(values: dict) -> dict:
+    """合并写入 settings；返回写入后的完整设置。"""
+    from .db import set_setting
+
+    merged = load_settings()
+    merged.update({k: v for k, v in values.items() if k in DEFAULTS})
+    set_setting("app", merged)
+    return merged
+
+
+def read_json(path: Path, fallback=None):
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except Exception:
+        return fallback
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")

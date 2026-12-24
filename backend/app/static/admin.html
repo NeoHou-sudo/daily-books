@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="warm">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>后台 · Daily Books</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/" aria-label="每日书单首页">
+      <span class="brand-mark" aria-hidden="true">书</span>
+      <span class="brand-text">每日书单</span>
+    </a>
+    <nav class="nav" aria-label="主导航">
+      <a class="nav-link" href="/" data-nav="today">今日书单</a>
+      <a class="nav-link" href="/catalog" data-nav="catalog">书库目录</a>
+      <a class="nav-link" href="/admin" data-nav="admin">后台</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="page page-admin">
+  <!-- 登录 / 首次设置密码 -->
+  <div id="gate" class="gate" hidden>
+    <div class="card gate-card">
+      <p class="eyebrow">后台</p>
+      <h1 id="gate-title">设置管理密码</h1>
+      <p class="sub" id="gate-sub">第一次使用，请先设置一个管理密码。</p>
+
+      <form id="setup-form" hidden>
+        <label class="field"><span>管理密码</span>
+          <input id="setup-password" type="password" autocomplete="new-password" minlength="6" required placeholder="至少 6 位">
+        </label>
+        <label class="field"><span>再输一次</span>
+          <input id="setup-password2" type="password" autocomplete="new-password" minlength="6" required placeholder="再输一次">
+        </label>
+        <div class="row-actions">
+          <button class="btn btn-primary" type="submit">设置并进入</button>
+          <span class="hint" id="setup-result"></span>
+        </div>
+      </form>
+
+      <form id="login-form" hidden>
+        <label class="field"><span>管理密码</span>
+          <input id="login-password" type="password" autocomplete="current-password" required placeholder="输入管理密码">
+        </label>
+        <div class="row-actions">
+          <button class="btn btn-primary" type="submit">登录</button>
+          <span class="hint" id="login-result"></span>
+        </div>
+      </form>
+
+      <p class="hint gate-foot"><a href="/">← 回到今日书单</a></p>
+    </div>
+  </div>
+
+  <!-- 已登录 -->
+  <div id="app" hidden>
+    <header class="admin-head">
+      <div>
+        <p class="eyebrow">后台</p>
+        <h1>管理设置</h1>
+        <p class="sub">在这里连接 Z-Library、邮箱和大模型，并调整每日推荐。</p>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="logout" type="button">退出后台</button>
+    </header>
+
+    <nav class="tabs" aria-label="后台分区">
+      <a class="tab" href="#zlib" data-tab="zlib">Z-Library</a>
+      <a class="tab" href="#mail" data-tab="mail">邮箱</a>
+      <a class="tab" href="#llm" data-tab="llm">大模型</a>
+      <a class="tab" href="#settings" data-tab="settings">设置</a>
+    </nav>
+
+    <!-- Z-Library -->
+    <section class="panel" id="panel-zlib" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>Z-Library 账号</h2>
+          <span class="badge" id="zlib-badge">读取中…</span>
+        </div>
+        <dl class="kv">
+          <div><dt>邮箱</dt><dd id="zlib-email">—</dd></div>
+          <div><dt>入口地址</dt><dd id="zlib-address">—</dd></div>
+          <div><dt>入口来源</dt><dd id="zlib-source">—</dd></div>
+          <div><dt>今日额度</dt><dd id="zlib-quota">—</dd></div>
+        </dl>
+        <div class="row-actions">
+          <select class="inline-select" id="zlib-refresh-method" aria-label="入口探测方式">
+            <option value="auto">自动探测</option>
+            <option value="eapi">eapi</option>
+            <option value="mirror">镜像站</option>
+            <option value="mail">邮箱回信</option>
+          </select>
+          <button class="btn" id="zlib-refresh" type="button">刷新入口地址</button>
+          <button class="btn btn-danger-ghost" id="zlib-logout" type="button">退出登录</button>
+          <span class="hint" id="zlib-refresh-result"></span>
+        </div>
+      </div>
+
+      <form class="card form" id="zlib-form">
+        <h2>登录 Z-Library</h2>
+        <p class="hint">邮箱和密码只保存在本机的加密存储里，不会上传到别处。</p>
+        <div class="field-grid">
+          <label class="field"><span>邮箱</span>
+            <input id="zlib-email-input" type="email" autocomplete="username" required placeholder="you@example.com">
+          </label>
+          <label class="field"><span>密码</span>
+            <input id="zlib-password-input" type="password" autocomplete="current-password" required placeholder="Z-Library 密码">
+          </label>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-primary" id="zlib-submit" type="submit">登录并验证</button>
+          <span class="hint" id="zlib-form-result"></span>
+        </div>
+      </form>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>线上书库</h2>
+          <span class="badge" id="catalog-total">—</span>
+        </div>
+        <p class="hint">导入 Z-Library 快照 JSON（含 library / downloads / zrecommend 的文件）。导入后前台的标签和书库目录才会有内容。</p>
+        <p class="hint" id="catalog-last">最近导入：—</p>
+        <div class="row-actions upload-row">
+          <input type="file" id="catalog-file" accept=".json,application/json" aria-label="选择线上书库快照 JSON">
+          <button class="btn btn-primary btn-sm" id="catalog-upload" type="button">导入线上书库</button>
+          <span class="hint" id="catalog-upload-result"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 邮箱 -->
+    <section class="panel" id="panel-mail" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>邮箱账号</h2>
+          <button class="btn btn-sm" id="mail-add-toggle" type="button">新增账号</button>
+        </div>
+        <p class="hint">用 SMTP 发信、IMAP 收信。给 Z-Library 发 Magic Email 后，回信里会带上个人入口地址。</p>
+        <div id="mail-list" class="acct-list">
+          <p class="hint">读取中…</p>
+        </div>
+        <div class="magic" id="magic-progress" hidden>
+          <div class="magic-head"><span>等待 Z-Library 回信</span><span id="magic-time">0 / 180 秒</span></div>
+          <div class="progress"><div class="progress-bar" id="magic-bar"></div></div>
+          <p class="hint">最多等 3 分钟。期间可以继续做别的事，但请不要关闭这个页面。</p>
+        </div>
+      </div>
+
+      <form class="card form" id="mail-form" hidden>
+        <h2>新增邮箱账号</h2>
+        <p class="hint">密码或授权码只保存在本机加密存储里。</p>
+        <div class="field-grid">
+          <label class="field"><span>名称</span>
+            <input id="mail-name" required maxlength="80" placeholder="比如：主邮箱">
+          </label>
+          <label class="field"><span>邮箱地址</span>
+            <input id="mail-email" type="email" required placeholder="you@example.com">
+          </label>
+          <label class="field"><span>SMTP 服务器</span>
+            <input id="mail-smtp-host" required placeholder="smtp.example.com">
+          </label>
+          <label class="field"><span>SMTP 端口</span>
+            <input id="mail-smtp-port" type="number" min="1" max="65535" value="465">
+          </label>
+          <label class="field"><span>IMAP 服务器</span>
+            <input id="mail-imap-host" required placeholder="imap.example.com">
+          </label>
+          <label class="field"><span>IMAP 端口</span>
+            <input id="mail-imap-port" type="number" min="1" max="65535" value="993">
+          </label>
+          <label class="field"><span>密码 / 授权码</span>
+            <input id="mail-password" type="password" autocomplete="new-password" placeholder="留空表示保留原密码">
+          </label>
+          <label class="field field-check"><input id="mail-ssl" type="checkbox" checked><span>使用 SSL</span></label>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-primary" type="submit">保存账号</button>
+          <button class="btn btn-ghost" id="mail-cancel" type="button">取消</button>
+          <span class="hint" id="mail-form-result"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- 大模型 -->
+    <section class="panel" id="panel-llm" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>大模型</h2>
+          <button class="btn btn-sm" id="llm-add-toggle" type="button">新增 provider</button>
+        </div>
+        <p class="hint">用于给书单生成一句推荐理由。不启用时书单里的推荐理由为空。</p>
+        <div id="llm-list" class="acct-list">
+          <p class="hint">读取中…</p>
+        </div>
+      </div>
+
+      <form class="card form" id="llm-form" hidden>
+        <h2>新增大模型 provider</h2>
+        <p class="hint">OpenAI 兼容接口填 DeepSeek / Kimi / 通义 / 本地 Ollama 都可以；Anthropic 走官方协议。</p>
+        <div class="field-grid">
+          <label class="field"><span>名称</span>
+            <input id="llm-name" required maxlength="80" placeholder="比如：DeepSeek">
+          </label>
+          <label class="field"><span>协议</span>
+            <select id="llm-kind">
+              <option value="openai">OpenAI 兼容</option>
+              <option value="anthropic">Anthropic</option>
+            </select>
+          </label>
+          <label class="field"><span>base_url</span>
+            <input id="llm-base-url" required placeholder="https://api.deepseek.com/v1">
+          </label>
+          <label class="field"><span>model</span>
+            <input id="llm-model" required placeholder="deepseek-chat">
+          </label>
+          <label class="field"><span>api_key</span>
+            <input id="llm-api-key" type="password" autocomplete="new-password" placeholder="留空表示保留原密钥">
+          </label>
+          <label class="field field-check"><input id="llm-enabled" type="checkbox" checked><span>保存后启用</span></label>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-primary" type="submit">保存 provider</button>
+          <button class="btn btn-ghost" id="llm-cancel" type="button">取消</button>
+          <span class="hint" id="llm-form-result"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- 设置 -->
+    <section class="panel" id="panel-settings" hidden>
+      <form class="card form" id="settings-form">
+        <h2>推荐与下载</h2>
+        <div class="field-grid">
+          <label class="field"><span>每日推荐本数</span>
+            <input id="set-book-count" type="number" min="1" max="50" required>
+            <em class="field-hint">1–50 本，每天重新计算书单时使用</em>
+          </label>
+          <label class="field"><span>默认下载格式</span>
+            <select id="set-ext">
+              <option value="epub">EPUB</option>
+              <option value="pdf">PDF</option>
+              <option value="mobi">MOBI</option>
+              <option value="azw3">AZW3</option>
+              <option value="fb2">FB2</option>
+              <option value="">不限（评分最高）</option>
+            </select>
+          </label>
+          <label class="field"><span>主题</span>
+            <select id="set-theme">
+              <option value="warm">暖纸</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </label>
+          <label class="field"><span>使用的大模型</span>
+            <select id="set-llm-provider">
+              <option value="">不指定</option>
+            </select>
+          </label>
+          <label class="field field-check"><input id="set-llm-enabled" type="checkbox"><span>启用大模型写推荐理由</span></label>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-primary" type="submit">保存设置</button>
+          <span class="hint" id="settings-result"></span>
+        </div>
+      </form>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>口味反馈</h2>
+          <span class="badge" id="feedback-count">—</span>
+        </div>
+        <p class="hint">在今日书单里点「喜欢 / 不感兴趣」会出现在这里；喜欢会抬高同类权重，不感兴趣会让同类降权，并屏蔽那一本。</p>
+        <div class="bias-list" id="feedback-bias"></div>
+        <div id="feedback-list" class="acct-list">
+          <p class="hint">读取中…</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>数据与账号</h2>
+        <dl class="kv">
+          <div><dt>线上书库</dt><dd id="stat-total">—</dd></div>
+          <div><dt>最近导入</dt><dd id="stat-import">—</dd></div>
+        </dl>
+        <div class="row-actions">
+          <button class="btn btn-ghost" id="logout-2" type="button">退出后台</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<noscript><p class="noscript">需要开启 JavaScript 才能使用后台。</p></noscript>
+<script src="/static/js/app.js"></script>
+<script src="/static/js/admin.js"></script>
+</body>
+</html>

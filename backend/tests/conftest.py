@@ -1,0 +1,49 @@
+"""测试夹具：每个测试用独立的临时数据目录，绝不碰真实数据。"""
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_home():
+    """整个测试会话使用临时 DAILY_BOOKS_HOME。"""
+    tmp = tempfile.mkdtemp(prefix="daily-books-test-")
+    os.environ["DAILY_BOOKS_HOME"] = tmp
+    os.environ["DAILY_BOOKS_DOWNLOADS"] = str(Path(tmp) / "downloads")
+    yield Path(tmp)
+    # 不主动删除，方便失败时排查；系统临时目录会自己清理
+
+
+@pytest.fixture()
+def clean_db():
+    """清空数据表，保证用例之间互不影响。"""
+    from app.db import connect, init_db
+
+    init_db()
+    with connect() as conn:
+        for table in ("settings", "secrets", "llm_providers", "mail_accounts",
+                      "downloads", "booklists", "door_state", "catalog_books", "feedback"):
+            conn.execute(f"DELETE FROM {table}")
+    yield
+
+
+@pytest.fixture()
+def client(clean_db):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app) as c:
+        yield c
+
+
+@pytest.fixture()
+def auth_client(client):
+    """已登录的管理员客户端。"""
+    client.post("/api/auth/setup", json={"password": "test-password-123"})
+    client.post("/api/auth/login", json={"password": "test-password-123"})
+    return client
