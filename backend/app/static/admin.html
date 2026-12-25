@@ -268,7 +268,7 @@
               <option value="">不指定</option>
             </select>
           </label>
-          <label class="field field-check"><input id="set-llm-enabled" type="checkbox"><span>启用大模型写推荐理由</span></label>
+          <label class="field field-check"><input id="set-llm-enabled" type="checkbox"><span>启用大模型写推荐理由</span><em class="field-hint">书单立刻秒出（模板理由）；大模型在后台生成后自动替换，失败不影响书单</em></label>
           <label class="field field-check"><input id="set-auto-refill" type="checkbox"><span>点「不感兴趣」后自动补一本</span>
             <em class="field-hint">关掉后书单会变少，需要手动点「换一批」补齐</em>
           </label>
@@ -278,6 +278,16 @@
           <span class="hint" id="settings-result"></span>
         </div>
       </form>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>安卓离线数据</h2>
+        </div>
+        <p class="hint">安卓端完全本地离线运行。导出这份 JSON 传到手机，在 App「设置 → 本机数据 → 导入桌面数据」选择即可。只包含书库/候选/口味/历史书单，<strong>不含任何账号、密码或密钥</strong>。</p>
+        <div class="row-actions">
+          <a class="btn btn-primary btn-sm" href="/api/export/bundle" download="daily-books-bundle.json">导出安卓离线数据（JSON）</a>
+        </div>
+      </div>
 
       <div class="card">
         <div class="card-head">

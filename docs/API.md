@@ -70,7 +70,7 @@
 | 方法 | 路径 | 入参 | 返回 |
 |---|---|---|---|
 | GET | `/api/books/today` | `?count=` 覆盖默认本数 | `{ok, day, count, books: [Book]}` |
-| POST | `/api/books/refresh` | `{count?}` | 重新计算并落库 `{ok, day, count, books: [Book]}` |
+| POST | `/api/books/refresh` | `{count?}` | 重新计算并落库 `{ok, day, count, books: [Book]}`；**纯本地毫秒级**，不发网络、不等大模型 |
 | GET | `/api/books/history` | `?limit=14` | `[{day, count, books}]` |
 
 `Book` 结构：
@@ -140,3 +140,25 @@
 | `/catalog` | 线上书库目录页 |
 | `/admin` | 后台（单页，Hash 路由：#zlib / #mail / #llm / #settings） |
 | `/healthz` | `{ok: true}` 供启动探活 |
+
+## 离线导出（v2.0.0）
+
+安卓端 v2 是完全本地的离线引擎，用这个接口把桌面端数据同步到手机：
+
+| 方法 | 路径 | 请求 | 返回 |
+|---|---|---|---|
+| GET | `/api/export/bundle` | — | `{ok, format: "daily-books-bundle-v1", version, exported_at, settings, catalog, snapshot, douban_pool, feedback, tag_taste, booklists, search_cache}` |
+
+- 需要登录会话（同其他管理接口）。
+- 只包含推荐/目录数据：书库元数据、候选快照、豆瓣候选池、反馈、口味分布、历史书单、搜索缓存与安全设置。
+- **绝不包含** Z-Library 账号密码、大模型 Key、会话密钥、下载目录等敏感信息。
+- 纯本地读取，不发网络请求；实测 127 本书 + 136 个豆瓣候选约 11 ms。
+
+## 热路径语义（v2.0.0）
+
+- `POST /api/books/refresh`、`GET /api/books/today`、`POST /api/books/reshuffle`、
+  反馈接口都**不再**发起任何外部网络请求或同步大模型调用。
+- 启用大模型时，推荐理由由后台线程生成并写回当天书单（`why_source` 从 `template` 变为 `llm`）；
+  失败静默保留模板文案。
+- 搜索/豆瓣抓取改为显式刷新：`daily-books warm [--douban]`（CLI）。搜索缓存跨天有效 7 天。
+

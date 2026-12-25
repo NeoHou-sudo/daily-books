@@ -3,7 +3,8 @@
 > 按你的阅读口味，每天挑几本书；点标签逛自己的线上书库；勾选一键下载到本地。
 
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
-前台是网页和安卓 App。**Windows / macOS / Linux 原生运行，安卓装 APK。**
+前台是网页和安卓 App。**Windows / macOS / Linux 原生运行，安卓装 APK 后完全本地离线运行。**
+书单生成本地毫秒级完成（详见 [性能报告](docs/PERFORMANCE.md)）。
 
 <p align="center">
   <img src="docs/screenshots/booklist.png" width="820" alt="今日书单">
@@ -15,7 +16,7 @@
 
 | 功能 | 说明 |
 |---|---|
-| **每日书单** | 按你的 Z-Library 书库、下载历史、Z-Recommend 推荐和豆瓣榜单，每天算出一批新书 |
+| **每日书单** | 按你的 Z-Library 书库、下载历史、Z-Recommend 推荐和豆瓣榜单，每天算出一批新书；**热路径纯本地计算，约 0.1 秒** |
 | **自定义本数** | 后台可设每天推荐几本（1–50），来源配额按你的口味权重自动缩放 |
 | **多维标签** | 一本书打 6 个维度、5–10 个标签（题材/基调/节奏/时代/受众/主题），不是单一分类 |
 | **口味反馈** | 点 👍 / 🚫，**每本书命中的每个标签**都按权重加减，踩掉立刻从候选池补一本上来 |
@@ -25,7 +26,7 @@
 | **后台管理** | 网页后台：登录 Z-Library、绑邮箱、配大模型、改进度、看历史 |
 | **自动找入口** | Z-Library 域名老变，内置入口探测；配合 Magic Email 可用邮箱自动取新地址 |
 | **大模型接入** | 支持任意 OpenAI 兼容接口（DeepSeek / Kimi / 通义 / Ollama…）和 Anthropic，用来生成推荐理由 |
-| **安卓客户端** | Flutter 原生 App，手机上浏览书单、勾选下载、看目录 |
+| **安卓客户端** | Flutter 原生 App，**纯 Dart 本地引擎，完全离线运行、不依赖任何服务器**（推荐/标签/口味/书库/换一批都在手机本机） |
 
 ---
 
@@ -134,19 +135,36 @@ Beta 分布零依赖、可解释、能直接对应到「这个标签你偏好了
 
 ---
 
-## 安卓客户端
+## 安卓客户端（完全本地、不需要服务器）
 
-`mobile/` 是 Flutter 工程，是**远程客户端**：连你电脑上跑的后端，浏览书单、勾选下载、看目录。
-**下载发生在后端那台机器**（因为登录 Z-Library 和下载都需要真实浏览器内核，手机上没有）。
+`mobile/` 是 Flutter 工程，**v2 起是离线本地版**：推荐引擎用纯 Dart 重写并打包进 APK，
+所有计算在本机完成，不连接电脑、不需要任何后端服务。
 
-- 装 APK：到本仓库的 **Releases** 页面下载 `app-release.apk`
-- 自己构建：装好 Flutter 后 `cd mobile && flutter pub get && flutter build apk --release`
-- 或者用 GitHub Actions：推送到 main 后到 Actions 里下载 artifact（`.github/workflows/android.yml`）
+- **装 APK**：到本仓库的 **Releases** 页面下载 `app-release.apk`
+- **自己构建**：装好 Flutter 后 `cd mobile && flutter pub get && flutter test && flutter build apk --release`
+- **或者用 GitHub Actions**：推送到 main 后到 Actions 里下载 artifact（`.github/workflows/android.yml`）
 
-首次打开 App 填入后端地址，例如 `http://192.168.1.10:8000`，再输管理密码即可。
+### 数据怎么到手机上
 
-> 想让手机在外网访问，建议用 Tailscale / Cloudflare Tunnel 之类的内网穿透，**不要**把服务直接暴露到公网。
-> 服务默认只监听 `127.0.0.1`；需要局域网访问时用 `daily-books serve --host 0.0.0.0`。
+书库、豆瓣候选、口味反馈、历史书单在电脑端已经有一份。在电脑后台 **#设置 → 安卓离线数据 → 导出安卓离线数据（JSON）**，
+或直接打开 `http://127.0.0.1:8000/api/export/bundle` 保存 `daily-books-bundle.json`。
+把文件传到手机，在 App **设置 → 本机数据 → 导入桌面数据** 选择即可（纯本地解析，127 本书约 30 ms）。
+也可以复制 JSON 后用「从剪贴板粘贴 JSON」。**导出包不含任何账号、密码或密钥。**
+
+### 手机上能做什么
+
+- 每日书单：本机毫秒级生成（首次无缓存也只要几十毫秒）
+- 多维标签 + 口味反馈：点「喜欢 / 不感兴趣」，踩掉自动补位（可关）；口味模型与本机持久化
+- 换一批：从候选池换一组
+- 书库目录：分类标签 + 格式筛选（EPUB/PDF/…）+ 搜索 + 分页
+- 设置：每日本数、探索比例、导入数据、重置口味
+- 下载：点击书目里的 **打开下载页** / 下载选中，会调用系统浏览器打开 Z-Library 页面，
+  由浏览器完成下载。**不需要服务器**（Z-Library 的登录/下载令牌有 JS 挑战与反爬，
+  纯 HTTP 在手机上无法完成；浏览器是唯一可靠路径）。
+
+本机数据保存在 App 私有目录 `daily_books_state.json`。核心引擎代码在
+`mobile/lib/core/`（taxonomy / tags / taste / engine），纯 Dart、零 Flutter 依赖，
+可用 `flutter test` 验证（`mobile/test/engine_test.dart`）。
 
 ---
 
@@ -204,9 +222,10 @@ daily-books/
 │   ├── services/          业务层（zlib_client/zlib_door/magic_email/recommender/catalog/taxonomy/llm/feedback）
 │   └── static/            网页前端（书单 / 目录 / 后台）
 ├── backend/tests/         pytest 用例
-├── mobile/                Flutter 安卓客户端
+├── mobile/                Flutter 安卓客户端（纯 Dart 本地引擎，离线运行）
 ├── legacy/                旧版实现（已脱敏，仅作参考）
 ├── docs/API.md            接口契约
+├── docs/PERFORMANCE.md    性能报告（156s → 0.1s 的诊断与实测）
 └── scripts/               一键启动脚本、凭证扫描器
 ```
 
@@ -225,6 +244,17 @@ python scripts/check_secrets.py # 凭证扫描
 ```
 
 接口契约见 [docs/API.md](docs/API.md)，改动接口请同步更新它。
+
+### 性能与验证
+
+```bash
+.venv/bin/python scripts/bench.py                          # 服务层基准
+.venv/bin/python scripts/bench.py --http --password ...    # 本机 HTTP 接口基准
+.venv/bin/python -m pytest backend/tests/ -q               # 后端测试
+cd mobile && flutter test                                  # 本地引擎测试（纯 Dart 逻辑）
+```
+
+详见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 
 ### 发版流程
 

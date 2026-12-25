@@ -1,19 +1,30 @@
-import 'package:flutter/material.dart';
+import 'dart:io';
 
-import 'api/api_client.dart';
-import 'api/models.dart';
-import 'api/session_store.dart';
-import 'screens/connect_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'core/engine.dart';
+import 'core/store.dart';
+import 'local/local_client.dart';
 import 'screens/home_shell.dart';
 import 'theme/app_theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const DailyBooksApp());
+
+  // 完全本地运行：数据存在 App 私有目录，不需要后端、不需要网络。
+  final Directory dir = await getApplicationSupportDirectory();
+  final File stateFile = File('${dir.path}/daily_books_state.json');
+  final LocalEngine engine = LocalEngine(FileStateStore(stateFile));
+  final LocalClient client = LocalClient(engine);
+
+  runApp(DailyBooksApp(client: client));
 }
 
 class DailyBooksApp extends StatelessWidget {
-  const DailyBooksApp({super.key});
+  const DailyBooksApp({super.key, required this.client});
+
+  final LocalClient client;
 
   @override
   Widget build(BuildContext context) {
@@ -21,148 +32,7 @@ class DailyBooksApp extends StatelessWidget {
       title: '每日书单',
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
-      home: const StartupGate(),
-    );
-  }
-}
-
-/// 启动时读取本地保存的后端地址和 Cookie：
-/// - 没有地址或未登录 → 连接页
-/// - 已登录 → 主框架
-/// - 后端连不上 → 连接页并提示原因
-class StartupGate extends StatefulWidget {
-  const StartupGate({super.key});
-
-  @override
-  State<StartupGate> createState() => _StartupGateState();
-}
-
-class _StartupResult {
-  const _StartupResult({
-    this.client,
-    this.needsConnect = false,
-    this.message = '',
-    this.baseUrl = '',
-  });
-
-  final ApiClient? client;
-  final bool needsConnect;
-  final String message;
-  final String baseUrl;
-}
-
-class _StartupGateState extends State<StartupGate> {
-  final SessionStore _store = SessionStore();
-  late Future<_StartupResult> _future;
-
-  @override
-  void initState() {
-    super.initState();
-    _future = _bootstrap();
-  }
-
-  Future<_StartupResult> _bootstrap() async {
-    final String? baseUrl = await _store.loadBaseUrl();
-    if (baseUrl == null || baseUrl.isEmpty) {
-      return const _StartupResult(needsConnect: true);
-    }
-    final String? cookie = await _store.loadCookie();
-    final ApiClient client = ApiClient(
-      baseUrl: baseUrl,
-      store: _store,
-      cookie: cookie,
-    );
-    try {
-      final AuthStatus status = await client.authStatus();
-      if (status.loggedIn) {
-        return _StartupResult(client: client);
-      }
-      return _StartupResult(
-        client: client,
-        needsConnect: true,
-        baseUrl: baseUrl,
-      );
-    } on ApiException catch (error) {
-      return _StartupResult(
-        client: client,
-        needsConnect: true,
-        baseUrl: baseUrl,
-        message: error.message,
-      );
-    }
-  }
-
-  void _restart() {
-    setState(() {
-      _future = _bootstrap();
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<_StartupResult>(
-      future: _future,
-      builder: (BuildContext context, AsyncSnapshot<_StartupResult> snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
-          return const _SplashScreen();
-        }
-        if (snapshot.hasError) {
-          return ConnectScreen(
-            store: _store,
-            onConnected: (_) => _restart(),
-            message: '启动失败：${snapshot.error}',
-          );
-        }
-        final _StartupResult? result = snapshot.data;
-        if (result == null) {
-          return ConnectScreen(
-            store: _store,
-            onConnected: (_) => _restart(),
-          );
-        }
-        if (result.client != null && !result.needsConnect) {
-          return HomeShell(
-            client: result.client!,
-            store: _store,
-            onLoggedOut: _restart,
-          );
-        }
-        return ConnectScreen(
-          store: _store,
-          initialBaseUrl: result.baseUrl,
-          message: result.message,
-          onConnected: (_) => _restart(),
-        );
-      },
-    );
-  }
-}
-
-class _SplashScreen extends StatelessWidget {
-  const _SplashScreen();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Scaffold(
-      body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(Icons.auto_stories, size: 48, color: kPrimary),
-            SizedBox(height: 16),
-            SizedBox(
-              width: 24,
-              height: 24,
-              child: CircularProgressIndicator(
-                strokeWidth: 2.5,
-                color: kPrimary,
-              ),
-            ),
-            SizedBox(height: 12),
-            Text('正在连接后端…', style: TextStyle(color: kMuted)),
-          ],
-        ),
-      ),
+      home: HomeShell(client: client),
     );
   }
 }

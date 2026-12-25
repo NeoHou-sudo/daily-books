@@ -9,14 +9,26 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, config
-from .api import auth, books, catalog, download, feedback, llm, mail, pages, settings_api, zlib
+from .api import (
+    auth,
+    books,
+    catalog,
+    download,
+    export,
+    feedback,
+    llm,
+    mail,
+    pages,
+    settings_api,
+    zlib,
+)
 from .db import init_db
 
 app = FastAPI(title="Daily Books", version=__version__, docs_url="/api/docs", redoc_url=None)
 
 init_db()
 
-for module in (auth, settings_api, zlib, mail, llm, books, catalog, download, feedback, pages):
+for module in (auth, settings_api, zlib, mail, llm, books, catalog, download, export, feedback, pages):
     app.include_router(module.router)
 
 _static = config.static_dir()

@@ -3,6 +3,55 @@
 版本号只在 `backend/app/__init__.py` 的 `__version__` 定义一处，
 `pyproject.toml` 通过 `dynamic = ["version"]` 从这里读。
 
+## v2.0.0 — 2026-12-25
+
+**性能 100 倍提升 + 安卓端完全本地离线运行。**
+
+### 性能：书单生成 156 秒 → 约 0.1 秒（实测 1200×+）
+
+根因：推荐算法本身只要几十毫秒；慢的是热路径里同步等大模型（155.9 s）、
+缓存未命中时起 Playwright 搜索（约 40 s/词）、以及热路径里抓豆瓣。
+
+- **热路径 100% 本地**：`generate()` / `today_booklist()` / `reshuffle()` / 反馈
+  不再发任何网络请求；`build_with_pool(..., allow_network=False)` 默认只读缓存。
+- **大模型推荐语后台异步**：书单立即返回模板文案（`why_source: "template"`）；
+  `schedule_llm_reasons()` 后台线程生成后写回，只替换 `why`，不覆盖用户换批/反馈。
+- **搜索缓存跨天复用 7 天**；热路径只读缓存，显式预热用 `daily-books warm [--douban]`。
+- **豆瓣候选只读本地**：`load_douban_pool(allow_fetch=False)` 默认离线；解析结果按
+  文件 mtime 做进程内 memo；`ratings.attach_many` 整批只加载一次候选池。
+- **延迟导入 httpx**：离线路径不再付 ~0.8 s 的 httpx/httpcore 导入成本。
+- **SQLite `synchronous=NORMAL`**（WAL 下安全，写入更快）。
+- **实测**：`POST /api/books/refresh` 88–125 ms（原先 156–274 s），
+  `GET /api/books/today` 4.7 ms，`GET /api/catalog` 3.7 ms，
+  `GET /api/export/bundle` 11.6 ms，后端全量测试 124 s → 10.7 s。
+  详见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)，可用 `scripts/bench.py` 复现。
+
+### 安卓端：纯 Dart 本地引擎，完全离线
+
+`mobile/` 不再连接后端，APK 内自带完整推荐引擎：
+
+- `lib/core/taxonomy.dart` / `tags.dart` / `taste.dart` / `engine.dart`：
+  纯 Dart 移植的分类规则、6 维标签、Beta Thompson Sampling、综合分、探索位配额、
+  历史轮换、换一批、自动补位、目录标签/格式筛选/搜索。零 Flutter 依赖。
+- `lib/core/store.dart`：本机 JSON 状态（原子写入 App 私有目录）。
+- `lib/local/local_client.dart`：按 `BooksGateway` 接入界面，页面完全不感知后端。
+- 新增依赖：`path_provider`、`file_selector`、`url_launcher`、`test`（dev）。
+- App 启动直接进入主界面，不再需要连接地址/密码；设置页可导入/粘贴桌面数据、
+  调本数/探索比例、查看与重置口味。
+- 书单卡片显示多维标签、综合分，并支持「喜欢 / 不感兴趣」；书库页支持格式筛选。
+- **下载**：离线模式点击打开 Z-Library 页面，由系统浏览器完成下载（无需服务器）。
+- **数据同步**：新增 `GET /api/export/bundle`，后台 #设置 有「导出安卓离线数据（JSON）」
+  按钮；导出包不含任何账号密码/密钥（有测试覆盖）。安卓端导入 127 本书约 34 ms。
+- **纯 Dart 引擎实测**：generate(20) 54–83 ms、today 0 ms、点踩补位 11–19 ms、
+  换一批 7–13 ms、目录检索 1 ms。
+- 新增 `mobile/test/engine_test.dart`，CI 在构建 APK 前运行 `flutter test`。
+
+### 其它
+
+- `docs/PERFORMANCE.md`、`scripts/bench.py`。
+- 后台 #设置 的启用大模型提示更新为「异步后台生成，书单秒出」。
+- `daily-books warm`：显式预热 Z-Library 搜索缓存（可同时 `--douban` 刷新豆瓣池）。
+
 ## v1.4.1 — 2026-12-25
 
 ### 修复

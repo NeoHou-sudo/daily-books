@@ -72,6 +72,9 @@ class BookCard extends StatelessWidget {
     required this.state,
     required this.onToggle,
     this.detail = '',
+    this.verdict = '',
+    this.onLike,
+    this.onDislike,
   });
 
   final Book book;
@@ -80,6 +83,9 @@ class BookCard extends StatelessWidget {
   final BookDownloadState state;
   final VoidCallback onToggle;
   final String detail;
+  final String verdict;
+  final VoidCallback? onLike;
+  final VoidCallback? onDislike;
 
   @override
   Widget build(BuildContext context) {
@@ -169,11 +175,61 @@ class BookCard extends StatelessWidget {
                           InfoPill(text: book.category),
                         if (book.ratingText.isNotEmpty)
                           InfoPill(text: '★ ${book.ratingText}'),
+                        if (book.composite != null && book.composite! > 0)
+                          InfoPill(text: '综合 ${book.composite!.toStringAsFixed(1)}'),
                         if (book.votes > 0)
                           InfoPill(text: '${book.votes} 人评价'),
                         StatusBadge(state: state, detail: detail),
                       ],
                     ),
+                    if (book.tags.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: book.tags.take(6).map((Map<String, dynamic> t) {
+                          final String tag = '${t['tag'] ?? ''}';
+                          if (tag.isEmpty) return const SizedBox.shrink();
+                          return Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: kPaper,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: kLine),
+                            ),
+                            child: Text(tag, style: const TextStyle(fontSize: 10.5, color: kMuted)),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                    if (onLike != null || onDislike != null) ...<Widget>[
+                      const SizedBox(height: 2),
+                      Row(
+                        children: <Widget>[
+                          TextButton.icon(
+                            onPressed: onLike,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 4),
+                              minimumSize: const Size(0, 30),
+                              foregroundColor: verdict == 'like' ? kPrimary : kMuted,
+                            ),
+                            icon: Icon(verdict == 'like' ? Icons.thumb_up_alt : Icons.thumb_up_alt_outlined, size: 15),
+                            label: Text(verdict == 'like' ? '已喜欢' : '喜欢', style: const TextStyle(fontSize: 12)),
+                          ),
+                          const SizedBox(width: 4),
+                          TextButton.icon(
+                            onPressed: onDislike,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 4),
+                              minimumSize: const Size(0, 30),
+                              foregroundColor: verdict == 'dislike' ? kDanger : kMuted,
+                            ),
+                            icon: Icon(verdict == 'dislike' ? Icons.thumb_down_alt : Icons.thumb_down_alt_outlined, size: 15),
+                            label: const Text('不感兴趣', style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),

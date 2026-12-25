@@ -71,6 +71,49 @@ def _enrich(args: argparse.Namespace) -> int:
     return 0
 
 
+def _warm(args: argparse.Namespace) -> int:
+    """显式预热候选缓存（会起 Playwright 抓 Z-Library 搜索，慢）——不在书单热路径里。
+
+    书单生成现在完全离线、毫秒级；想让候选更多样，偶尔跑一次这个命令补充搜索缓存。
+    """
+    from collections import Counter
+
+    from . import config
+    from .db import init_db
+    from .services import catalog, feedback
+    from .services import recommender as r
+
+    init_db()
+    if args.douban:
+        pool = r.refresh_douban_pool()
+        print(f"豆瓣候选池已刷新：{len(pool)} 条")
+    settings = config.load_settings()
+    want = max(r.COUNT_MIN, min(r.COUNT_MAX, int(settings.get("book_count") or 10)))
+    explore = float(settings.get("explore_ratio", 0.2) or 0.2)
+    library = catalog.library_rows()
+    downloads = catalog.download_rows()
+    owned = r.owned_keys(library, downloads)
+    excluded = feedback.disliked_keys()
+    weights = r.family_weights(feedback.family_bias())
+    quota = r.allocate_family_quota(want, weights, feedback.family_bias(), explore=explore)
+    snap = catalog.snapshot()
+    zrec, zhot = r.build_online_candidates(
+        library, snap.get("zrecommend") or [], snap.get("zlib_hot_queries") or {},
+        downloads, owned, excluded=excluded,
+    )
+    supplied = Counter(item.get("family") or "other" for item in [*zrec, *zhot])
+    gaps = [family for family in quota if supplied[family] < quota[family]]
+    keywords = r.search_keywords(
+        [str(row.get("title") or "") for row in library],
+        liked_authors=feedback.liked_authors(),
+        wanted_families=gaps,
+    )
+    print(f"候选缺口方向：{gaps or '无'}；准备预热搜索词：{keywords[:args.limit]}")
+    result = r.warm_search_cache(keywords, limit=args.limit)
+    print(f"搜索缓存预热完成：新搜 {result['searched']} 个词，已有缓存 {result['cached']} 个词")
+    return 0
+
+
 def _version(_: argparse.Namespace) -> int:
     from . import __version__
 
@@ -95,6 +138,11 @@ def main(argv: list[str] | None = None) -> int:
     p_enrich = sub.add_parser("enrich", help="用豆瓣搜索给没有评分的书补分（慢）")
     p_enrich.add_argument("--limit", type=int, default=8, help="最多检查几本，默认 8")
     p_enrich.set_defaults(func=_enrich)
+
+    p_warm = sub.add_parser("warm", help="显式预热搜索缓存（慢，起浏览器；书单生成本身不需要）")
+    p_warm.add_argument("--limit", type=int, default=6, help="最多搜几个词，默认 6")
+    p_warm.add_argument("--douban", action="store_true", help="同时刷新豆瓣候选池")
+    p_warm.set_defaults(func=_warm)
 
     p_ver = sub.add_parser("version", help="显示版本")
     p_ver.set_defaults(func=_version)

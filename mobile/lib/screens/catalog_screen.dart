@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../api/api_client.dart';
+import '../api/gateway.dart';
 import '../api/models.dart';
 import '../theme/app_theme.dart';
 import '../widgets/book_card.dart';
@@ -15,7 +17,7 @@ class CatalogScreen extends StatefulWidget {
     required this.onSessionLost,
   });
 
-  final ApiClient client;
+  final BooksGateway client;
   final VoidCallback onSessionLost;
 
   @override
@@ -29,6 +31,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
   final TextEditingController _searchController = TextEditingController();
 
   List<TagCount> _tags = const <TagCount>[];
+  final List<Map<String, dynamic>> _formats = <Map<String, dynamic>>[];
+  String _format = '';
   List<CatalogBook> _books = const <CatalogBook>[];
   String _tag = _allTag;
   String _query = '';
@@ -42,6 +46,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   void initState() {
     super.initState();
     _loadTags();
+    _loadFormats();
     _loadBooks();
   }
 
@@ -49,6 +54,43 @@ class _CatalogScreenState extends State<CatalogScreen> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadFormats() async {
+    final List<Map<String, dynamic>> items = <Map<String, dynamic>>[];
+    if (widget.client.isLocal) {
+      final dynamic dynamicClient = widget.client;
+      try {
+        final List<Map<String, dynamic>> raw = (dynamicClient.localFormats as List<dynamic>)
+            .map((dynamic e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        items.addAll(raw);
+      } catch (_) {
+        // 忽略：格式筛选拿不到不影响书单
+      }
+    } else {
+      // 远程模式没有单独的格式接口，直接给常见格式（服务端会忽略不存在的格式）
+      items.addAll(<Map<String, dynamic>>[
+        <String, dynamic>{'ext': 'epub'}, <String, dynamic>{'ext': 'pdf'},
+        <String, dynamic>{'ext': 'azw3'}, <String, dynamic>{'ext': 'txt'},
+        <String, dynamic>{'ext': ''},
+      ]);
+    }
+    if (!mounted) return;
+    setState(() {
+      _formats
+        ..clear()
+        ..addAll(items);
+    });
+  }
+
+  void _selectFormat(String format) {
+    if (_format == format) return;
+    setState(() {
+      _format = format;
+      _page = 1;
+    });
+    _loadBooks();
   }
 
   Future<void> _loadTags() async {
@@ -86,6 +128,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         query: _query,
         page: _page,
         pageSize: _pageSize,
+        format: _format,
       );
       if (!mounted) return;
       setState(() {
@@ -176,6 +219,18 @@ class _CatalogScreenState extends State<CatalogScreen> {
             if (book.zlibUrl.isNotEmpty)
               TextButton(
                 onPressed: () async {
+                  final Uri? uri = Uri.tryParse(book.zlibUrl);
+                  if (uri != null) {
+                    try {
+                      await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    } catch (_) {}
+                  }
+                },
+                child: const Text('打开下载页'),
+              ),
+            if (book.zlibUrl.isNotEmpty)
+              TextButton(
+                onPressed: () async {
                   await Clipboard.setData(
                     ClipboardData(text: book.zlibUrl),
                   );
@@ -240,6 +295,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         children: <Widget>[
           _buildSearchBar(),
           _buildTagBar(),
+          _buildFormatBar(),
           _buildCountBar(),
           Expanded(child: _buildContent()),
           _buildPager(),
@@ -289,6 +345,32 @@ class _CatalogScreenState extends State<CatalogScreen> {
             onTap: () => _selectTag(tag.tag),
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildFormatBar() {
+    if (_formats.isEmpty) return const SizedBox(height: 6);
+    return SizedBox(
+      height: 42,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        children: _formats.map((Map<String, dynamic> item) {
+          final String ext = '${item['ext'] ?? ''}';
+          final bool active = ext == _format;
+          final String label = ext.isEmpty ? '全部格式' : ext.toUpperCase();
+          return Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: ChoiceChip(
+              label: Text(label, style: const TextStyle(fontSize: 12)),
+              selected: active,
+              onSelected: (_) => _selectFormat(ext),
+              visualDensity: VisualDensity.compact,
+              selectedColor: kPrimary.withValues(alpha: 0.18),
+            ),
+          );
+        }).toList(),
       ),
     );
   }

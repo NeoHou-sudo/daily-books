@@ -49,6 +49,10 @@ jobs:
         continue-on-error: true
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
+      - name: 本地引擎测试（纯 Dart，离线）
+        working-directory: mobile
+        run: flutter test
+
       - name: 构建 Release APK
         working-directory: mobile
         run: flutter build apk --release

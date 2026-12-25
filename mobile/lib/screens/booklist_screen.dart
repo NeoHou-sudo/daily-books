@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../api/api_client.dart';
+import '../api/gateway.dart';
 import '../api/models.dart';
 import '../theme/app_theme.dart';
 import '../widgets/book_card.dart';
@@ -16,7 +18,7 @@ class BookListScreen extends StatefulWidget {
     required this.onSessionLost,
   });
 
-  final ApiClient client;
+  final BooksGateway client;
   final VoidCallback onSessionLost;
 
   @override
@@ -27,6 +29,7 @@ class _BookListScreenState extends State<BookListScreen> {
   List<Book> _books = const <Book>[];
   final Set<String> _selected = <String>{};
   final Map<String, DownloadResult> _results = <String, DownloadResult>{};
+  final Map<String, String> _verdicts = <String, String>{};
 
   Quota? _quota;
   bool _loading = true;
@@ -60,10 +63,12 @@ class _BookListScreenState extends State<BookListScreen> {
     try {
       final List<Book> books = await widget.client.todayBooks();
       Quota? quota;
-      try {
-        quota = await widget.client.quota();
-      } on ApiException {
-        // 额度拿不到不影响看书单。
+      if (!widget.client.isLocal) {
+        try {
+          quota = await widget.client.quota();
+        } on ApiException {
+          // 额度拿不到不影响看书单。
+        }
       }
       if (!mounted) return;
       setState(() {
@@ -139,8 +144,47 @@ class _BookListScreenState extends State<BookListScreen> {
     }
   }
 
+  Future<void> _feedback(Book book, String verdict) async {
+    try {
+      await widget.client.feedback(book.title, verdict);
+      if (!mounted) return;
+      setState(() => _verdicts[book.title] = verdict);
+      _showSnack(verdict == 'like' ? '已记录：喜欢，口味模型已更新' : '已记录：不感兴趣');
+      if (verdict == 'dislike') {
+        await _load(); // 被踩的书会从书单移除，并按设置自动补位
+      }
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      _showSnack(error.message);
+    }
+  }
+
+  Future<void> _openInBrowser() async {
+    if (_selected.isEmpty) return;
+    final List<Book> picked = _books.where((Book b) => _selected.contains(b.title)).toList();
+    int opened = 0;
+    for (final Book book in picked) {
+      final Uri? uri = Uri.tryParse(book.zlibUrl);
+      if (uri == null) continue;
+      try {
+        final bool ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+        if (ok) opened++;
+      } catch (_) {
+        // 没有浏览器时继续尝试下一本
+      }
+    }
+    if (!mounted) return;
+    _showSnack(opened > 0
+        ? '已用浏览器打开 $opened 个 Z-Library 页面，请在浏览器里完成下载。'
+        : '无法打开浏览器。请确认系统有可用浏览器。');
+  }
+
   Future<void> _startDownload() async {
     if (_selected.isEmpty || _jobState == 'running') return;
+    if (widget.client.isLocal) {
+      await _openInBrowser();
+      return;
+    }
     setState(() => _error = '');
     try {
       final DownloadStart start =
@@ -216,6 +260,7 @@ class _BookListScreenState extends State<BookListScreen> {
   }
 
   Future<void> _refreshQuota() async {
+    if (widget.client.isLocal) return;
     try {
       final Quota quota = await widget.client.quota();
       if (!mounted) return;
@@ -276,7 +321,7 @@ class _BookListScreenState extends State<BookListScreen> {
       ),
       body: Column(
         children: <Widget>[
-          if (_quota != null)
+          if (_quota != null && !widget.client.isLocal)
             QuotaBar(
               used: _quota!.used,
               limit: _quota!.limit,
@@ -330,7 +375,7 @@ class _BookListScreenState extends State<BookListScreen> {
           ),
           const SizedBox(height: 6),
           const Text(
-            '文件由后端下载到它自己的下载目录，App 只显示进度。',
+            '离线模式：下载会打开浏览器，由 Z-Library 网页完成。',
             style: TextStyle(fontSize: 11, color: kMuted),
           ),
         ],
@@ -412,6 +457,9 @@ class _BookListScreenState extends State<BookListScreen> {
             state: _stateFor(book),
             detail: _detailFor(book),
             onToggle: () => _toggle(book),
+            verdict: _verdicts[book.title] ?? '',
+            onLike: () => _feedback(book, 'like'),
+            onDislike: () => _feedback(book, 'dislike'),
           );
         },
       ),

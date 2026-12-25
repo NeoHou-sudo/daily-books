@@ -119,6 +119,8 @@ def connect() -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL")
+        # NORMAL 在 WAL 下仍安全（掉电最多丢最后一个事务），写入快很多、磁盘 IO 更少
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         yield conn
         conn.commit()

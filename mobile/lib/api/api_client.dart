@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'gateway.dart';
 import 'models.dart';
 import 'session_store.dart';
 
@@ -25,7 +26,7 @@ class ApiException implements Exception {
 /// - 登录成功后把 `Set-Cookie` 里的 `db_session` 存进 [SessionStore]，
 ///   之后每个请求自动带上 `Cookie` 头。
 /// - 统一解析错误：优先用后端的中文 `error`/`detail`，网络异常给出明确提示。
-class ApiClient {
+class ApiClient implements BooksGateway {
   ApiClient({
     required String baseUrl,
     required this.store,
@@ -33,8 +34,12 @@ class ApiClient {
   })  : baseUrl = normalizeBaseUrl(baseUrl),
         _cookie = cookie;
 
+  @override
   final String baseUrl;
   final SessionStore store;
+
+  @override
+  bool get isLocal => false;
 
   String? _cookie;
 
@@ -303,11 +308,13 @@ class ApiClient {
         .toList(growable: false);
   }
 
+  @override
   Future<CatalogPage> catalog({
     String tag = '',
     String query = '',
     int page = 1,
     int pageSize = 24,
+    String format = '',
   }) async {
     final Map<String, String> params = <String, String>{
       'page': '$page',
@@ -321,9 +328,23 @@ class ApiClient {
     if (cleanQuery.isNotEmpty) {
       params['q'] = cleanQuery;
     }
+    final String cleanFormat = format.trim();
+    if (cleanFormat.isNotEmpty) {
+      params['format'] = cleanFormat;
+    }
     final Map<String, dynamic> data =
         await _getMap('/api/catalog', query: params);
     return CatalogPage.fromJson(data);
+  }
+
+  @override
+  Future<Map<String, dynamic>> feedback(String title, String verdict) async {
+    final dynamic data = await _send(
+      'POST',
+      '/api/feedback',
+      body: <String, dynamic>{'title': title, 'verdict': verdict},
+    );
+    return data is Map<String, dynamic> ? data : const <String, dynamic>{};
   }
 
   // ------------------------------------------------------------------ 设置

@@ -1,26 +1,18 @@
 import 'package:flutter/material.dart';
 
-import '../api/api_client.dart';
-import '../api/session_store.dart';
+import '../api/gateway.dart';
 import '../theme/app_theme.dart';
 import 'booklist_screen.dart';
 import 'catalog_screen.dart';
 import 'settings_screen.dart';
 
-/// 登录后的主框架：底部三个标签（今日书单 / 线上书库 / 设置）。
+/// 主框架：底部三个标签（今日书单 / 线上书库 / 设置）。
 ///
 /// 页面按需创建并保留状态，切换标签不会重复请求。
 class HomeShell extends StatefulWidget {
-  const HomeShell({
-    super.key,
-    required this.client,
-    required this.store,
-    required this.onLoggedOut,
-  });
+  const HomeShell({super.key, required this.client});
 
-  final ApiClient client;
-  final SessionStore store;
-  final VoidCallback onLoggedOut;
+  final BooksGateway client;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -38,22 +30,12 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildPage(int index) {
     if (index == 1) {
-      return CatalogScreen(
-        client: widget.client,
-        onSessionLost: widget.onLoggedOut,
-      );
+      return CatalogScreen(client: widget.client, onSessionLost: () {});
     }
     if (index == 2) {
-      return SettingsScreen(
-        client: widget.client,
-        store: widget.store,
-        onLoggedOut: widget.onLoggedOut,
-      );
+      return SettingsScreen(client: widget.client, onLoggedOut: () {});
     }
-    return BookListScreen(
-      client: widget.client,
-      onSessionLost: widget.onLoggedOut,
-    );
+    return BookListScreen(client: widget.client, onSessionLost: () {});
   }
 
   void _select(int index) {

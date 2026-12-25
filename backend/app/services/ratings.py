@@ -16,8 +16,6 @@ import json
 import re
 import time
 
-import httpx
-
 from ..db import connect, init_db
 from .taxonomy import clean_text, core_key
 
@@ -130,6 +128,13 @@ def _cache_put(source: str, title: str, payload: dict) -> None:
 
 
 # ------------------------------------------------------------------ 豆瓣（本地池）
+
+
+def _load_pool_cached() -> list[dict]:
+    """加载豆瓣候选池（recommender 里带 mtime memo，读一次即可）。"""
+    from .recommender import load_douban_pool
+
+    return load_douban_pool()
 
 
 def _douban_from_pool(title: str, pool: list[dict] | None = None) -> dict | None:
@@ -310,6 +315,8 @@ def _fetch_remote(source: str, title: str) -> dict | None:
 
     url = _search_url(source, title)
     try:
+        import httpx  # 延迟导入：只用本地数据时不加载 HTTP 客户端
+
         with httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
             resp = client.get(url, headers={"User-Agent": UA, "Accept-Language": "zh-CN"})
         if resp.status_code >= 400:
@@ -418,24 +425,31 @@ def summarise(items: list[dict]) -> str:
 
 
 def attach_many(books: list[dict], deadline: float | None = None,
-                max_remote: int = 5) -> list[dict]:
+                max_remote: int = 5, allow_remote: bool = True) -> list[dict]:
     """给一批书补评分。
 
     只对「本地查不到任何分数」的书去抓外站，而且整批共享一个时间预算，
     避免书单生成被拖到几十秒。有豆瓣或 Z-Library 分数的书直接跳过外站。
+    `allow_remote=False` 时完全不发网络请求（书单生成热路径用这个）。
     """
     if deadline is None:
         deadline = time.monotonic() + RATINGS_TIMEOUT
     remote_used = 0
+    # 候选池只加载一次（以前每本书都读一次 44KB JSON，20 本就多花 1 秒多）
+    try:
+        pool: list[dict] | None = _load_pool_cached()
+    except Exception:
+        pool = []
     for book in books or []:
         try:
             raw_rating = float(book.get("rating") or 0)
             scale = float(book.get("rating_scale") or 5)
-            douban = _douban_from_pool(str(book.get("title") or ""))
+            douban = _douban_from_pool(str(book.get("title") or ""), pool)
             # 本地已有的分数按它自己的制式判断
             has_local = bool(douban) or normalise(raw_rating, scale) > 0
             want_remote = (
-                not has_local
+                allow_remote
+                and not has_local
                 and remote_used < max_remote
                 and time.monotonic() < deadline
             )

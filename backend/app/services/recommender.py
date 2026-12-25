@@ -22,14 +22,13 @@ import logging
 import math
 import random
 import re
+import threading
 import time
 import urllib.parse
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from html import unescape
 from typing import Callable
-
-import httpx
 
 from .. import config
 from ..db import connect, init_db
@@ -90,6 +89,8 @@ SEARCH_GENRES: dict[str, tuple[str, ...]] = {
 }
 # 每次生成最多搜几个词：Z-Library 搜索要起浏览器，一次约 5 秒，必须限量。
 SEARCH_MAX_QUERIES = 6
+# 搜索结果缓存可跨天复用（不要求同一天）：书架变化很慢，7 天内都算有效。
+SEARCH_CACHE_DAYS = 7
 # 搜索结果的评分门槛（与中文热门搜索一致）。
 SEARCH_MIN_RATING = 4.5
 # 语言：搜索结果里空语言视为未知，仍可用。
@@ -146,6 +147,8 @@ def _http_get(url: str, timeout: float = HTTP_TIMEOUT) -> str:
         "Accept-Language": "zh-CN,zh;q=0.9",
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     }
+    import httpx  # 延迟导入：书单热路径不发网络，就不必付 httpx 的导入成本
+
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
         resp = client.get(url, headers=headers)
         resp.raise_for_status()
@@ -327,20 +330,30 @@ def _ensure_search_cache(conn) -> None:
     conn.executescript(_SEARCH_TABLE)
 
 
-def _search_cache_get(keyword: str, day: str) -> list[dict] | None:
-    """读当天的搜索结果；没搜过返回 None（与「搜过但没结果」区分开）。"""
+def _search_cache_get(keyword: str, day: str | None = None) -> list[dict] | None:
+    """读最近的搜索结果；没搜过或缓存过期返回 None（与「搜过但没结果」区分开）。
+
+    `day` 参数保留兼容旧调用方，但缓存不再绑定单日：同一关键词 `SEARCH_CACHE_DAYS`
+    天内的结果都直接复用，**不会在这里触发任何网络请求**。
+    """
     init_db()
     try:
         with connect() as conn:
             _ensure_search_cache(conn)
             row = conn.execute(
-                "SELECT payload FROM search_cache WHERE keyword = ? AND day = ?",
-                (keyword, day),
+                "SELECT payload, created_at FROM search_cache WHERE keyword = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (keyword,),
             ).fetchone()
     except Exception as exc:  # noqa: BLE001 - 缓存不可用就当没搜过
         log.warning("搜索缓存读取失败：%s", exc)
         return None
     if row is None:
+        return None
+    try:
+        if time.time() - float(row["created_at"] or 0) > SEARCH_CACHE_DAYS * 86400:
+            return None
+    except (TypeError, ValueError):
         return None
     try:
         cards = json.loads(row["payload"])
@@ -413,11 +426,14 @@ def build_search_candidates(keywords: list[str],
                             owned: set[str],
                             excluded: set[str] | None = None,
                             known_keys: set[str] | None = None,
-                            day: str | None = None) -> list[dict]:
+                            day: str | None = None,
+                            allow_network: bool = False) -> list[dict]:
     """定向搜索结果 -> 候选（来源 zsearch）。
 
-    走与中文热门搜索同一套过滤（已拥有 / （略） / 杂志教材 / 评分 / 超大套装）；
-    单个词搜索失败只跳过该词，绝不影响书单生成。
+    默认 **只读缓存**（`allow_network=False`）：书单生成热路径里绝不发网络请求。
+    需要补充供给时由 `warm_search_cache()` 在后台/CLI 里显式预热缓存。
+    走与中文热门搜索同一套过滤（已拥有 / 敏感词 / 杂志教材 / 评分 / 超大套装）；
+    单个词失败只跳过该词，绝不影响书单生成。
     """
     excluded = excluded or set()
     known_keys = known_keys if known_keys is not None else set()
@@ -427,6 +443,8 @@ def build_search_candidates(keywords: list[str],
     for keyword in keywords:
         cards = _search_cache_get(keyword, day)
         if cards is None:
+            if not allow_network:
+                continue          # 缓存里没有就跳过，不在这里起浏览器搜
             try:
                 cards = searcher(keyword) or []
             except Exception as exc:  # noqa: BLE001 - 搜索失败静默降级
@@ -440,6 +458,30 @@ def build_search_candidates(keywords: list[str],
             known_keys.add(item["key"])
             out.append(item)
     return out
+
+
+def warm_search_cache(keywords: list[str], day: str | None = None,
+                      limit: int = SEARCH_MAX_QUERIES) -> dict:
+    """**显式**预热定向搜索缓存（会起 Playwright，慢，每词约 5~40 秒）。
+
+    只应该由后台任务/CLI 调用，不在书单生成热路径里。
+    返回 `{"searched": n, "cached": n}`。
+    """
+    day = day or _today()
+    searched = 0
+    cached = 0
+    for keyword in [k for k in keywords if k][:max(1, int(limit))]:
+        if _search_cache_get(keyword, day) is not None:
+            cached += 1
+            continue
+        try:
+            cards = searcher(keyword) or []
+        except Exception as exc:  # noqa: BLE001
+            log.info("预热搜索「%s」失败：%s", keyword, exc)
+            cards = []
+        _search_cache_put(keyword, day, cards)
+        searched += 1
+    return {"searched": searched, "cached": cached}
 
 
 def _card_to_candidate(card: dict, keyword: str, rank: int,
@@ -581,14 +623,29 @@ def fetch_douban_pool() -> list[dict]:
     return merge_douban_pool(pool)
 
 
-def load_douban_pool() -> list[dict]:
-    """取豆瓣候选：缓存够新就直接用，否则现抓，抓不到再退回旧缓存。
+# 进程内缓存：key 是 (路径, mtime_ns, size)，文件没变就不重复解析 JSON。
+# 之前每次 `_read_douban_cache` 都读盘 44KB；attach_many 每本书都读一次，20 本多花 1 秒多。
+_DOUBAN_POOL_MEMO: dict[str, tuple[tuple[int, int], list[dict]]] = {}
 
-    两者都没有时返回空列表，调用方只用 Z-Library 数据继续生成书单。
+
+def load_douban_pool(allow_fetch: bool = False) -> list[dict]:
+    """取豆瓣候选（**默认完全离线**，只读本地缓存）。
+
+    书单生成热路径用默认参数：读数据目录缓存（进程内 memo，文件没变就零解析成本），
+    没有缓存就退回仓库样例；都不可用返回空列表，绝不发网络请求。
+    需要刷新豆瓣池时显式调用 `refresh_douban_pool()`（抓取 + 写缓存）。
     """
     cached = _read_douban_cache()
-    if cached and _cache_fresh():
+    if cached:
         return cached
+    if not allow_fetch:
+        return []
+    return refresh_douban_pool()
+
+
+def refresh_douban_pool() -> list[dict]:
+    """**显式**抓豆瓣榜单/标签并写入缓存（慢，有 10 秒级网络等待，不在热路径里）。"""
+    cached = _read_douban_cache()
     pool = fetch_douban_pool()
     if pool:
         _write_douban_cache(pool)
@@ -601,10 +658,18 @@ def load_douban_pool() -> list[dict]:
 
 
 def _read_douban_cache() -> list[dict]:
-    """读豆瓣缓存（数据目录优先，其次仓库 data/ 下的样例）。"""
+    """读豆瓣缓存（数据目录优先，其次仓库 data/ 下的样例）；带进程内 mtime 缓存。"""
     try:
-        data = json.loads(douban_cache_path().read_text("utf-8"))
+        path = douban_cache_path()
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        key = str(path)
+        hit = _DOUBAN_POOL_MEMO.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+        data = json.loads(path.read_text("utf-8"))
         if isinstance(data, list) and data:
+            _DOUBAN_POOL_MEMO[key] = (sig, data)
             return data
     except Exception:
         pass
@@ -1032,36 +1097,104 @@ def fallback_why(item: dict) -> str:
 # ------------------------------------------------------------------ 推荐理由（LLM）
 
 
-def enrich_why(books: list[dict]) -> list[dict]:
-    """给每本书补 `why`：启用大模型时调用 `chat()`，失败一律回退模板。"""
+def enrich_why(books: list[dict], use_llm: bool = False) -> list[dict]:
+    """给每本书补 `why` 模板文案（**本地、亚毫秒级、不发网络**）。
+
+    大模型推荐语是可选增强，**默认不在热路径里调用**：启用大模型时由
+    `schedule_llm_reasons()` 在后台线程生成并写回，失败静默保留模板。
+    需要同步强一致（测试/脚本）时传 `use_llm=True`。
+    """
     for book in books:
+        book.setdefault("why_source", "template")
         book["why"] = ""
     if not books:
         return books
 
-    try:
-        settings = config.load_settings()
-    except Exception:
-        settings = {}
-    if not settings.get("llm_enabled"):
-        for book in books:
-            book["why"] = fallback_why(book)
-        return books
+    if use_llm:
+        try:
+            settings = config.load_settings()
+        except Exception:
+            settings = {}
+        if settings.get("llm_enabled"):
+            try:
+                from .llm import active_provider, chat
 
-    try:
-        from .llm import active_provider, chat
-
-        if active_provider() is None:
-            raise RuntimeError("没有可用的大模型 provider")
-        reasons = _llm_reasons(books, chat)
-    except Exception as exc:  # noqa: BLE001 - LLM 不可用不能让书单失败
-        # 用 warning 而不是 info：回退是静默降级，出问题时要能在日志里看见
-        log.warning("推荐理由改用模板文案：%s: %s", type(exc).__name__, exc)
-        reasons = {}
+                if active_provider() is None:
+                    raise RuntimeError("没有可用的大模型 provider")
+                reasons = _llm_reasons(books, chat)
+                for book in books:
+                    text = reasons.get(core_key(book["title"]))
+                    if text:
+                        book["why"] = text
+                        book["why_source"] = "llm"
+            except Exception as exc:  # noqa: BLE001 - LLM 不可用不能让书单失败
+                log.warning("推荐理由改用模板文案：%s: %s", type(exc).__name__, exc)
 
     for book in books:
-        book["why"] = reasons.get(core_key(book["title"])) or fallback_why(book)
+        if not book.get("why"):
+            book["why"] = fallback_why(book)
     return books
+
+
+_LLM_INFLIGHT: set[str] = set()
+_LLM_LOCK = threading.Lock()
+_BOOKLIST_LOCK = threading.RLock()
+
+
+def schedule_llm_reasons(day: str | None = None) -> bool:
+    """后台线程生成大模型推荐语并写回当天书单；立刻返回，不阻塞响应。
+
+    只有启用大模型时才启动。同一天同时只跑一个任务；生成期间用户换了书单/点了反馈，
+    写回时会重新读取最新书单，只更新仍存在的书，不会覆盖用户改动。
+    """
+    try:
+        if not config.load_settings().get("llm_enabled"):
+            return False
+    except Exception:
+        return False
+    key = day or _today()
+    with _LLM_LOCK:
+        if key in _LLM_INFLIGHT:
+            return False
+        _LLM_INFLIGHT.add(key)
+
+    def work() -> None:
+        try:
+            from .llm import active_provider, chat
+
+            if active_provider() is None:
+                return
+            data = get_booklist(key)
+            if not data or not data.get("books"):
+                return
+            targets = [b for b in data["books"] if b.get("why_source") != "llm"]
+            if not targets:
+                return
+            reasons = _llm_reasons(targets, chat)
+            if not reasons:
+                return
+            with _BOOKLIST_LOCK:
+                fresh = get_booklist(key)
+                if not fresh:
+                    return
+                changed = False
+                for book in fresh.get("books") or []:
+                    text = reasons.get(core_key(str(book.get("title") or "")))
+                    if text and book.get("why") != text:
+                        book["why"] = text
+                        book["why_source"] = "llm"
+                        changed = True
+                if changed:
+                    save_booklist(key, fresh["books"], fresh.get("pool"))
+        except Exception as exc:  # noqa: BLE001 - 后台增强失败不影响书单
+            log.warning("后台大模型推荐语失败（保留模板文案）：%s: %s",
+                        type(exc).__name__, exc)
+        finally:
+            with _LLM_LOCK:
+                _LLM_INFLIGHT.discard(key)
+
+    threading.Thread(target=work, name=f"llm-why-{key}", daemon=True).start()
+    return True
 
 
 def _llm_reasons(books: list[dict], chat: Callable[..., str]) -> dict[str, str]:
@@ -1193,12 +1326,16 @@ def _candidate_ratings(item: dict, douban_pool: list[dict] | None = None) -> lis
     return ratings
 
 
-def build_with_pool(count: int = 10) -> tuple[list[dict], list[dict]]:
+def build_with_pool(count: int = 10,
+                    allow_network: bool = False) -> tuple[list[dict], list[dict]]:
     """返回 (今日书单, 候选池)。
 
     候选池是「比书单多好几倍」的已打分候选，用来支撑：
     - 点「不感兴趣」后自动补一本上来
     - 点「换一批」直接换一批不同的
+
+    **默认完全离线**（`allow_network=False`）：只读本地书库/快照/豆瓣缓存/搜索缓存，
+    不发任何网络请求。`allow_network=True` 仅用于显式预热/测试。
     """
     want = max(COUNT_MIN, min(COUNT_MAX, int(count or COUNT_MIN)))
     day = _today()
@@ -1238,6 +1375,7 @@ def build_with_pool(count: int = 10) -> tuple[list[dict], list[dict]]:
         extra = build_search_candidates(
             keywords, owned, excluded=excluded,
             known_keys={item["key"] for item in personalized}, day=day,
+            allow_network=allow_network,
         )
         if extra:
             personalized.extend(extra)
@@ -1286,20 +1424,20 @@ def generate(count: int | None = None) -> dict:
     `count` 为 None 时用 `settings.book_count`。返回
     `{"day": "YYYY-MM-DD", "count": n, "books": [Book]}`。
     """
+    started = time.perf_counter()
     if count is None:
         count = int(config.load_settings().get("book_count") or 10)
     want = max(COUNT_MIN, min(COUNT_MAX, int(count)))
-    books, pool = build_with_pool(want)
+    # 热路径 100% 本地：书库/快照/豆瓣缓存/搜索缓存 + 口味采样，纯 CPU 计算。
+    books, pool = build_with_pool(want, allow_network=False)
     books = enrich_why(books)
-    # 多源评分：本地查得到（豆瓣/Z-Library）就够；查不到的才去抓起点/QQ阅读，
-    # 整批共享一个时间预算，不会把书单生成拖慢。
+    # 多源评分：只用本地已有数据（豆瓣池 / Z-Library / 豆瓣缓存），不发外网请求。
     try:
         from . import ratings as ratings_svc
 
-        ratings_svc.attach_many(books)
+        ratings_svc.attach_many(books, allow_remote=False)
     except Exception as exc:  # noqa: BLE001 - 评分是增强，失败不影响书单
         log.warning("多源评分失败：%s: %s", type(exc).__name__, exc)
-    # 评分补齐后重算综合分：`attach_many` 可能补进起点/QQ阅读的分，综合分更准。
     for book in books:
         try:
             book["composite"] = taste_svc.composite_score(book.get("ratings") or [])
@@ -1307,6 +1445,13 @@ def generate(count: int | None = None) -> dict:
             pass
     day = _today()
     save_booklist(day, books, pool)
+    # 大模型推荐语放后台：用户立刻看到书单，几秒后文案自动替换。
+    try:
+        schedule_llm_reasons(day)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("后台推荐语调度失败：%s: %s", type(exc).__name__, exc)
+    log.info("书单生成完成：%d 本，耗时 %.1f ms", len(books),
+             (time.perf_counter() - started) * 1000)
     return {"day": day, "count": len(books), "books": books}
 
 

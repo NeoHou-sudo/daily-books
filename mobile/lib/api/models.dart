@@ -83,6 +83,8 @@ class Book {
     required this.zlibUrl,
     required this.buyLinks,
     required this.meta,
+    this.tags = const <Map<String, dynamic>>[],
+    this.composite,
   });
 
   final String title;
@@ -97,6 +99,8 @@ class Book {
   final String zlibUrl;
   final List<BuyLink> buyLinks;
   final String meta;
+  final List<Map<String, dynamic>> tags;
+  final double? composite;
 
   factory Book.fromJson(Map<String, dynamic> json) {
     return Book(
@@ -114,6 +118,8 @@ class Book {
           .map((Map<String, dynamic> item) => BuyLink.fromJson(item))
           .toList(growable: false),
       meta: _str(json['meta']),
+      tags: _mapList(json['tags']),
+      composite: _double(json['composite']),
     );
   }
 
