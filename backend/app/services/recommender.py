@@ -1066,6 +1066,9 @@ def _to_book(item: dict, base: str | None = None) -> dict:
         "key": item.get("key", ""),
         "taste": item.get("taste"),
         "rating": round(float(item.get("rating") or 0), 1),
+        # 豆瓣是 10 分制，Z-Library / Z-Recommend / 热门搜索是 5 分制。
+        # 不标出来的话，下游没法正确归一。
+        "rating_scale": 10 if item.get("source") == "douban" else 5,
         "votes": int(item.get("votes") or 0),
         "note": item.get("note", ""),
         "why": item.get("why", ""),
@@ -1195,6 +1198,14 @@ def generate(count: int | None = None) -> dict:
     want = max(COUNT_MIN, min(COUNT_MAX, int(count)))
     books, pool = build_with_pool(want)
     books = enrich_why(books)
+    # 多源评分：本地查得到（豆瓣/Z-Library）就够；查不到的才去抓起点/QQ阅读，
+    # 整批共享一个时间预算，不会把书单生成拖慢。
+    try:
+        from . import ratings as ratings_svc
+
+        ratings_svc.attach_many(books)
+    except Exception as exc:  # noqa: BLE001 - 评分是增强，失败不影响书单
+        log.warning("多源评分失败：%s: %s", type(exc).__name__, exc)
     day = _today()
     save_booklist(day, books, pool)
     return {"day": day, "count": len(books), "books": books}

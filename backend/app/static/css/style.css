@@ -1692,3 +1692,88 @@ input[type="checkbox"] {
 }
 .tag-bias-item.up { border-color: #b9cdaa; background: #eef4e8; color: #315342; }
 .tag-bias-item.down { border-color: #e0bdb4; background: #fbeeea; color: #8c3a22; }
+
+/* ---- 多来源评分 chips ---- */
+.ratings {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.rating-chip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid #ded2bf;
+  background: #fffdf8;
+  color: #25322a;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+a.rating-chip:hover {
+  border-color: #b9632b;
+  color: #9c3d1c;
+}
+
+.rating-chip.high {
+  border-color: #e0b08a;
+  background: #fbf1e6;
+  color: #b9632b;
+}
+
+.rating-chip.mid {
+  border-color: #ded2bf;
+  background: #fffdf8;
+  color: #4e5b51;
+}
+
+.rating-chip.low {
+  border-color: #e3ded2;
+  background: #f6f3ec;
+  color: #8a9188;
+}
+
+.rating-chip.more {
+  border-style: dashed;
+  color: #8a9188;
+  background: #f6f3ec;
+}
+
+/* 目录卡片里的评分容器：保持与原有单值一致的行内基线 */
+.cbook-foot .rating-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cbook-foot .rating-wrap > .rating {
+  font-size: 12px;
+}
+
+/* 390px 移动端：评分 chip 跟着换行，不让它挤爆一行 */
+@media (max-width: 480px) {
+  .meta .ratings,
+  .cbook-foot .ratings {
+    display: flex;
+    max-width: 100%;
+  }
+
+  .rating-chip {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cbook-foot .rating-wrap {
+    display: block;
+  }
+
+  .cbook-foot .rating-wrap .ratings {
+    margin-top: 4px;
+  }
+}

@@ -42,6 +42,35 @@ def _import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _enrich(args: argparse.Namespace) -> int:
+    """给今天书单里没有评分的书，用豆瓣搜索补分。
+
+    豆瓣搜索是 JS 渲染的，每本约 5 秒，所以做成单独命令而不是塞进书单生成。
+    结果进缓存，同一本书一周内不会重复抓。
+    """
+    from .db import init_db
+    from .services import ratings, recommender
+
+    init_db()
+    data = recommender.get_booklist(recommender._today())
+    if not data or not data.get("books"):
+        print("今天还没有书单，先跑一次 daily-books serve 或刷新书单")
+        return 1
+    books = data["books"]
+    missing = [b for b in books if not (b.get("ratings") or float(b.get("rating") or 0) > 0)]
+    print(f"书单 {len(books)} 本，其中 {len(missing)} 本没有评分")
+    if not missing:
+        return 0
+    result = ratings.enrich_missing(books, limit=args.limit)
+    recommender.save_booklist(data["day"], books, data.get("pool"))
+    print(f"检查 {result['checked']} 本，补上 {result['filled']} 本")
+    for book in books:
+        if book.get("ratings"):
+            chips = " · ".join(f"{x['label']} {x['score']}" for x in book["ratings"])
+            print(f"  {book['title'][:24]:26} {chips}")
+    return 0
+
+
 def _version(_: argparse.Namespace) -> int:
     from . import __version__
 
@@ -62,6 +91,10 @@ def main(argv: list[str] | None = None) -> int:
     p_import = sub.add_parser("import", help="导入 Z-Library 线上书库快照 JSON")
     p_import.add_argument("file")
     p_import.set_defaults(func=_import)
+
+    p_enrich = sub.add_parser("enrich", help="用豆瓣搜索给没有评分的书补分（慢）")
+    p_enrich.add_argument("--limit", type=int, default=8, help="最多检查几本，默认 8")
+    p_enrich.set_defaults(func=_enrich)
 
     p_ver = sub.add_parser("version", help="显示版本")
     p_ver.set_defaults(func=_version)

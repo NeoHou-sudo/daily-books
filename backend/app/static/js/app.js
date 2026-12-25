@@ -150,6 +150,64 @@
     return Number.isFinite(number) && number > 0 ? '★ ' + number.toFixed(1) : '';
   }
 
+  // 多来源评分分级：>=8.5 强调、7.0~8.5 次要、<7.0 灰
+  function ratingTier(score) {
+    if (score >= 8.5) return 'high';
+    if (score >= 7.0) return 'mid';
+    return 'low';
+  }
+
+  // 单个来源 chip 的显示文本：scale 非 10 用原始分（如 Z-Library 4.2/5），
+  // 否则用归一后的 0~10 分（如 豆瓣 9.0 / 起点 8.7）。
+  function ratingText(item) {
+    const label = String(item.label || item.source || '');
+    const score = Number(item.score);
+    const scale = Number(item.scale);
+    const raw = Number(item.raw);
+    if (Number.isFinite(scale) && scale > 0 && scale !== 10 &&
+        Number.isFinite(raw) && raw > 0) {
+      return label + ' ' + raw + '/' + scale;
+    }
+    if (Number.isFinite(score) && score > 0) {
+      return label + ' ' + score.toFixed(1);
+    }
+    return label;
+  }
+
+  // 渲染「多来源评分」chips；没有 ratings（或空数组）退回原 book.rating 单值显示。
+  // 最多展示 3 个来源，多的折叠成 +N。所有输出经 esc() 转义。
+  function fmtRatings(book) {
+    const list = Array.isArray(book && book.ratings) ? book.ratings : [];
+    if (!list.length) {
+      const rating = fmtRating(book && book.rating);
+      const votes = Number(book && book.votes) > 0 ? fmtNum(book.votes) + ' 人评价' : '';
+      if (!rating) return '';
+      return '<span class="rating">' + esc(rating) + (votes ? ' · ' + esc(votes) : '') + '</span>';
+    }
+    const SHOWN = 3;
+    const visible = list.slice(0, SHOWN);
+    const extra = list.length - visible.length;
+    const bits = visible.map(function (item) {
+      if (!item) return '';
+      const label = String(item.label || item.source || '');
+      if (!label) return '';
+      const score = Number(item.score);
+      const votes = Number(item.votes);
+      const tier = ratingTier(score);
+      const title = votes > 0 ? ' title="' + esc(fmtNum(votes) + ' 人评价') + '"' : '';
+      const cls = 'rating-chip ' + tier;
+      const text = esc(ratingText(item));
+      if (item.url) {
+        return '<a class="' + cls + '" href="' + esc(item.url) + '" target="_blank" rel="noopener"' + title + '>' + text + '</a>';
+      }
+      return '<span class="' + cls + '"' + title + '>' + text + '</span>';
+    }).filter(Boolean);
+    if (extra > 0) {
+      bits.push('<span class="rating-chip more" title="' + esc('还有 ' + extra + ' 个来源') + '">+' + extra + '</span>');
+    }
+    return bits.length ? '<span class="ratings">' + bits.join('') + '</span>' : '';
+  }
+
   function fmtSize(value) {
     if (value === null || value === undefined || value === '') return '';
     if (typeof value === 'string' && !/^\d+$/.test(value.trim())) return value.trim();
@@ -323,11 +381,10 @@
       const title = String(book.title || '未命名');
       const url = book.zlib_url || '';
       const source = book.source_label || book.source || '';
-      const rating = fmtRating(book.rating);
-      const votes = Number(book.votes) > 0 ? fmtNum(book.votes) + ' 人评价' : '';
+      const ratingsHtml = fmtRatings(book);
 
       const metaBits = [];
-      if (rating) metaBits.push('<span class="rating">' + esc(rating) + (votes ? ' · ' + esc(votes) : '') + '</span>');
+      if (ratingsHtml) metaBits.push(ratingsHtml);
       if (book.author) metaBits.push('<span>' + esc(book.author) + '</span>');
       if (book.category) metaBits.push('<span class="badge badge-cat">' + esc(book.category) + '</span>');
       const metaLine = metaBits.length
@@ -809,6 +866,7 @@
     sleep,
     fmtNum,
     fmtRating,
+    fmtRatings,
     fmtSize,
     fmtDay,
     fmtTime,

@@ -121,7 +121,7 @@
     push('语言', LANG_LABELS[language.toLowerCase()] || language);
 
     const ext = book.extension ? String(book.extension).toUpperCase() : '';
-    const rating = fmtRating(book.rating);
+    const rating = DB.fmtRatings ? DB.fmtRatings(book) : fmtRating(book.rating);
     const size = fmtSize(book.filesize);
     const titleHtml = url
       ? '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(title) + '</a>'
@@ -131,7 +131,7 @@
       '<h3 class="cbook-title">' + titleHtml + '</h3>' +
       '<dl class="cbook-facts">' + facts.join('') + '</dl>' +
       '<p class="cbook-foot">' +
-      (rating ? '<span class="rating">' + esc(rating) + '</span>' : '') +
+      (rating ? '<span class="rating-wrap">' + rating + '</span>' : '') +
       (ext ? '<span class="badge">' + esc(ext) + '</span>' : '') +
       (size ? '<span>' + esc(size) + '</span>' : '') +
       '</p></article>';
