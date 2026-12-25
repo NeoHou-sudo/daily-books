@@ -44,4 +44,4 @@ def test_adult_words_flagged():
 
 
 def test_hidden_categories_are_not_public():
-    assert "（内容略）" in t.HIDDEN_CATEGORIES
+    assert "成人向加料" in t.HIDDEN_CATEGORIES

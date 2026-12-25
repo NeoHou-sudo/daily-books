@@ -35,9 +35,20 @@
       <span class="tags-label">分类</span>
       <span class="tags-hint">点标签切换</span>
     </div>
-    <div class="tagbar" id="tags" role="list">
-      <span class="tags-empty">正在读取标签…</span>
+    <div class="tags-wrap">
+      <div class="tagbar" id="tags" role="list">
+        <span class="tags-empty">正在读取标签…</span>
+      </div>
+      <button class="tag-toggle" id="tag-toggle" type="button" hidden>展开全部 ▾</button>
     </div>
+  </section>
+
+  <section class="format-block" aria-label="格式筛选">
+    <div class="tags-head">
+      <span class="tags-label">格式</span>
+      <span class="tags-hint">只看某种格式</span>
+    </div>
+    <div class="formatbar" id="formats"></div>
   </section>
 
   <form class="searchbar" id="search-form" role="search">

@@ -384,6 +384,9 @@ class ZlibClient:
                 if any(c.get("name") == "remix_userkey" for c in self.session._ctx.cookies()):
                     break
                 time.sleep(0.3)
+            # cookie 出现不代表服务端会话已经生效，立刻跳转会读到未登录页面。
+            # 实测需要再等 3 秒左右，下载页才会显示额度。
+            time.sleep(3)
             page.goto(f"{base}/profile", timeout=60000, wait_until="domcontentloaded")
             for _ in range(12):
                 if "/profile/" in page.url:
@@ -425,14 +428,33 @@ class ZlibClient:
         def work(page):
             base = base_url()
             page.goto(f"{base}/users/downloads", timeout=60000, wait_until="domcontentloaded")
+            # 额度是页面加载后异步拉取的：`.d-count` 元素早就在 DOM 里了，
+            # 但文本先是空的，几秒后才变成 "0/10"。只等元素会出现，
+            # inner_text() 拿到空串，就会误报「登录已失效」。
+            # downloads 页要等页面完全 load（含异步请求）才有额度元素，
+            # domcontentloaded 之后还差好几秒。
             try:
-                page.wait_for_selector(".dstats-info .d-count", timeout=15000)
+                page.wait_for_load_state("load", timeout=30000)
+            except Exception:
+                pass
+            try:
+                page.wait_for_selector(".dstats-info .d-count", timeout=30000)
             except Exception:
                 raise RuntimeError("页面上没找到今日下载额度（可能登录已失效）") from None
-            raw = page.locator(".dstats-info .d-count").first.inner_text()
+
+            raw = ""
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    raw = page.locator(".dstats-info .d-count").first.inner_text()
+                except Exception:
+                    raw = ""
+                if re.search(r"\d+\s*/\s*\d+", raw or ""):
+                    break
+                page.wait_for_timeout(800)
             m = re.search(r"(\d+)\s*/\s*(\d+)", raw or "")
             if not m:
-                raise RuntimeError(f"额度格式无法解析：{raw!r}")
+                raise RuntimeError(f"页面上没等到下载额度（读到 {raw!r}），可能登录已失效")
             used, limit = int(m.group(1)), int(m.group(2))
             try:
                 reset_text = re.sub(
@@ -446,7 +468,13 @@ class ZlibClient:
                 "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
 
-        return self.session.run(work, timeout=120)
+        try:
+            return self.session.run(work, timeout=180)
+        except Exception:
+            # 额度页偶尔会读到未登录状态：重新登录再来一次
+            self._logged_in = False
+            self._ensure_login()
+            return self.session.run(work, timeout=180)
 
     # -- 搜索 ------------------------------------------------------------
     def search(self, title: str) -> list[dict]:
@@ -455,7 +483,7 @@ class ZlibClient:
             q = urllib.parse.quote(title, safe="")
             page.goto(f"{base}/s/{q}?", timeout=60000, wait_until="domcontentloaded")
             page.wait_for_selector("z-bookcard", timeout=25000)
-            time.sleep(1.5)
+            time.sleep(0.8)
             return page.locator("z-bookcard").evaluate_all(CARD_JS)
 
         return self.session.run(work, timeout=120)

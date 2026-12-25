@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -43,12 +44,46 @@ def key_path() -> Path:
     return data_home() / "secret.key"
 
 
+def _system_download_dir() -> Path:
+    """系统「下载」目录：只读探测，不创建任何目录。"""
+    if sys.platform == "win32":
+        return Path.home() / "Downloads"
+    if sys.platform == "darwin":
+        return Path.home() / "Downloads"
+    xdg = os.environ.get("XDG_DOWNLOAD_DIR")
+    if xdg:
+        return Path(xdg).expanduser()
+    return Path.home() / "Downloads"
+
+
+def _ensure_dir(path: Path) -> Path:
+    """尽量把目录创建出来；失败（权限不足、Android 沙箱等）就退回兜底目录。"""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    except OSError:
+        logging.getLogger(__name__).warning(
+            "下载目录不可写，回退到 %s：%s", data_home() / "downloads", path
+        )
+        return _ensure_dir(data_home() / "downloads")
+
+
 def download_dir() -> Path:
-    """默认下载目录：~/Downloads，可用 DAILY_BOOKS_DOWNLOADS 覆盖。"""
-    override = os.environ.get("DAILY_BOOKS_DOWNLOADS")
-    path = Path(override).expanduser() if override else Path.home() / "Downloads"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    """下载目录，三级回退：
+
+    1. 后台设置里的 ``download_dir``（用户在页面填的绝对路径）
+    2. 环境变量 ``DAILY_BOOKS_DOWNLOADS``
+    3. 系统默认下载目录（Windows/macOS: ~/Downloads，Linux: $XDG_DOWNLOAD_DIR）
+
+    目录不存在会自动创建；创建失败不抛异常，退回 ``data_home()/downloads``。
+    """
+    settings = load_settings()
+    chosen = str(settings.get("download_dir") or "").strip()
+    if not chosen:
+        chosen = os.environ.get("DAILY_BOOKS_DOWNLOADS") or ""
+    if not chosen:
+        chosen = str(_system_download_dir())
+    return _ensure_dir(Path(chosen).expanduser())
 
 
 def static_dir() -> Path:
@@ -66,9 +101,11 @@ def harden(path: Path) -> None:
 DEFAULTS: dict = {
     "book_count": 10,
     "zlib_base": "",           # 空 = 自动用 door 发现的最新入口
+    "download_dir": "",        # 空 = 用系统默认（Windows/macOS/Linux 的下载目录）
     # 下载时优先挑哪种格式，从高到低。第一项就是"首选格式"。
     "format_priority": ["epub", "azw3", "mobi", "pdf", "fb2", "rtf", "docx", "txt"],
     "format_disabled": [],     # 后台关掉的格式，顺序仍保留但不再参与挑选
+    "explore_ratio": 0.2,      # 留给非主力方向的坑位比例，避免书单总是同一类
     # 点「不感兴趣」后是否立刻从候选池补一本上来。
     # 关掉后书单会变少，需要手动点「换一批」才补齐。
     "auto_refill": True,

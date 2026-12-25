@@ -747,7 +747,11 @@
       state.settings = settings || {};
       const count = $('#set-book-count');
       if (count) count.value = settings && settings.book_count !== undefined && settings.book_count !== null ? String(settings.book_count) : '10';
+      const explore = $('#set-explore');
+      if (explore) explore.value = settings && settings.explore_ratio !== undefined && settings.explore_ratio !== null ? String(settings.explore_ratio) : '0.2';
       renderFormatList(settings);
+      const downloadDir = $('#set-download-dir');
+      if (downloadDir) downloadDir.value = settings && settings.download_dir ? String(settings.download_dir) : '';
       const theme = $('#set-theme');
       if (theme) theme.value = (settings && settings.theme) || 'warm';
       const enabled = $('#set-llm-enabled');
@@ -785,8 +789,10 @@
     }
     const payload = {
       book_count: Math.floor(count),
+      explore_ratio: parseFloat($('#set-explore') ? $('#set-explore').value : '') || 0,
       ...readFormatConfig(),
       theme: $('#set-theme') ? $('#set-theme').value : 'warm',
+      download_dir: ($('#set-download-dir') ? $('#set-download-dir').value : '').trim(),
       llm_enabled: $('#set-llm-enabled') ? $('#set-llm-enabled').checked : false,
       auto_refill: $('#set-auto-refill') ? $('#set-auto-refill').checked : true,
       llm_provider_id: $('#set-llm-provider') ? $('#set-llm-provider').value : ''

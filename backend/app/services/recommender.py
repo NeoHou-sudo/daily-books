@@ -89,7 +89,7 @@ SEARCH_GENRES: dict[str, tuple[str, ...]] = {
     "scifi": ("科幻",),
 }
 # 每次生成最多搜几个词：Z-Library 搜索要起浏览器，一次约 5 秒，必须限量。
-SEARCH_MAX_QUERIES = 4
+SEARCH_MAX_QUERIES = 6
 # 搜索结果的评分门槛（与中文热门搜索一致）。
 SEARCH_MIN_RATING = 4.5
 # 语言：搜索结果里空语言视为未知，仍可用。
@@ -798,20 +798,11 @@ def family_weights(bias: dict[str, float] | None = None) -> dict[str, float]:
     return weights
 
 
-def allocate_family_quota(want: int,
-                          weights: dict[str, float] | None = None,
-                          bias: dict[str, float] | None = None) -> dict[str, int]:
-    """按权重用最大余数法把 want 个坑分给各偏好家族。
-
-    - 整数部分先落地，余数按小数部分从大到小补；
-    - 被反馈压到 `REMAINDER_BIAS_MIN` 以下的家族不参与「余数抢位」，
-      避免一个用户明显不喜欢的方靠凑整又挤进一本；
-    - want 小于家族数时，只有权重最高的前 want 个家族各得 1 本。
-    """
-    weights = weights or family_weights(bias)
-    bias = bias or {}
-    want = max(COUNT_MIN, int(want))
-    if not weights:
+def _allocate_by_weights(want: int,
+                         weights: dict[str, float],
+                         bias: dict[str, float]) -> dict[str, int]:
+    """按权重用最大余数法把 want 个坑分给各偏好家族（主分配）。"""
+    if want <= 0:
         return {}
     total = sum(weights.values()) or 1.0
     raw = {family: want * weight / total for family, weight in weights.items()}
@@ -838,6 +829,60 @@ def allocate_family_quota(want: int,
         family = max(weights, key=lambda name: weights[name])
         quota[family] += 1
         remainder -= 1
+    return {family: count for family, count in quota.items() if count > 0}
+
+
+def _family_feedback_counts() -> dict[str, int]:
+    """每个 family 的用户反馈条数（like + dislike）。
+
+    用于探索位优先给「用户反馈少」的方向：反馈越少，越该被探索到。
+    读不到反馈表时返回空字典，探索位退回纯权重排序。
+    """
+    try:
+        init_db()
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT family, COUNT(*) AS n FROM feedback "
+                "WHERE family != '' GROUP BY family"
+            ).fetchall()
+        return {str(row["family"]): int(row["n"]) for row in rows}
+    except Exception as exc:  # noqa: BLE001 - 反馈不可用不影响配额
+        log.warning("读取家族反馈计数失败：%s", exc)
+        return {}
+
+
+def allocate_family_quota(want: int,
+                          weights: dict[str, float] | None = None,
+                          bias: dict[str, float] | None = None,
+                          explore: float = 0.0) -> dict[str, int]:
+    """按权重用最大余数法把 want 个坑分给各偏好家族，并预留探索位。
+
+    - 主分配：`want * (1 - explore)` 个坑按权重分配（整数部分先落地，
+      余数按小数部分从大到小补；被反馈压到 `REMAINDER_BIAS_MIN` 以下的
+      家族不参与「余数抢位」）；
+    - 探索位：`want * explore` 个坑从「权重最低的几个 family」里轮转分配，
+      每个 family 至多拿一个探索位，优先给用户反馈少的方向；
+    - `explore=0` 时与旧行为完全一致（不破坏现有测试）。
+    """
+    weights = weights or family_weights(bias)
+    bias = bias or {}
+    want = max(COUNT_MIN, int(want))
+    if not weights:
+        return {}
+    explore = max(0.0, min(0.5, float(explore)))
+    explore_slots = int(round(want * explore))
+    main_want = max(0, want - explore_slots)
+
+    quota = _allocate_by_weights(main_want, weights, bias)
+    if explore_slots > 0:
+        # 探索位：权重最低的 family 优先；权重相同时优先给用户反馈少的。
+        counts = _family_feedback_counts()
+        order = sorted(
+            weights,
+            key=lambda family: (counts.get(family, 0), weights[family], family),
+        )
+        for family in order[:explore_slots]:
+            quota[family] = quota.get(family, 0) + 1
     return {family: count for family, count in quota.items() if count > 0}
 
 
@@ -1069,6 +1114,9 @@ def _to_book(item: dict, base: str | None = None) -> dict:
         # 豆瓣是 10 分制，Z-Library / Z-Recommend / 热门搜索是 5 分制。
         # 不标出来的话，下游没法正确归一。
         "rating_scale": 10 if item.get("source") == "douban" else 5,
+        # 多来源加权综合分（0~10）。Z-Library 5 分制、豆瓣 10 分制混在一起没法比，
+        # 综合分才是可比的口径；没有评分来源时为 0.0。
+        "composite": round(float(item.get("composite") or 0), 2),
         "votes": int(item.get("votes") or 0),
         "note": item.get("note", ""),
         "why": item.get("why", ""),
@@ -1080,6 +1128,9 @@ def _to_book(item: dict, base: str | None = None) -> dict:
 
 POOL_FACTOR = 3          # 候选池 = 需要本数 × 3，供「换一批」和「踩完补位」使用
 TASTE_WEIGHT = 0.8       # 口味分在最终排序里的影响力
+# 综合分作为加分项：`score * (1 + COMPOSITE_BONUS * composite/10)`。
+# 权重别太大，否则高分的书会把「换一批」锁死；0.3 是温和的抬升。
+COMPOSITE_BONUS = 0.3
 
 
 def _annotate(items: list[dict], taste: dict, prior: dict, seed: str) -> list[dict]:
@@ -1101,12 +1152,45 @@ def _annotate(items: list[dict], taste: dict, prior: dict, seed: str) -> list[di
         item["taste"] = round(sampled, 3)
         base = float(item.get("score") or 0)
         item["base_score"] = round(base, 3)
-        item["score"] = round(base * (0.5 + TASTE_WEIGHT * sampled), 3)
+        # 综合分是加分项：`score * (1 + 0.3 * composite/10)`。
+        # 不加太大权重，只让多来源都高分的书稳定排在前面，不压制探索。
+        composite = float(item.get("composite") or 0)
+        item["score"] = round(
+            base * (0.5 + TASTE_WEIGHT * sampled) * (1.0 + COMPOSITE_BONUS * composite / 10.0),
+            3,
+        )
     return items
 
 
 def _library_prior(library: list[dict]) -> dict[str, float]:
     return taste_svc.library_prior(library, tags_svc.tag_book)
+
+
+def _candidate_ratings(item: dict, douban_pool: list[dict] | None = None) -> list[dict]:
+    """从候选自带的评分 + 本地豆瓣池构造评分列表（用于综合分）。
+
+    评分列表与 `services.ratings` 输出的格式一致（每项含 `source` 和 0~10 的 `score`）。
+    只读本地数据、绝不发网络请求；查不到就返回空列表，由 `composite_score` 兜底为 0.0。
+    """
+    ratings: list[dict] = []
+    rating = float(item.get("rating") or 0)
+    source = str(item.get("source") or "")
+    if rating > 0:
+        if source == "douban":
+            ratings.append({"source": "douban", "score": round(min(rating, 10.0), 2)})
+        else:
+            # Z-Library 系列（zrec / zhot / zsearch）是 5 分制，归一到 0~10
+            ratings.append({"source": "zlib", "score": round(min(rating / 5.0 * 10.0, 10.0), 2)})
+    if source != "douban":
+        key = item.get("key")
+        if key:
+            for d in douban_pool or []:
+                if core_key(str(d.get("title") or "")) == key:
+                    dr = float(d.get("rating") or 0)
+                    if dr > 0:
+                        ratings.append({"source": "douban", "score": round(min(dr, 10.0), 2)})
+                    break
+    return ratings
 
 
 def build_with_pool(count: int = 10) -> tuple[list[dict], list[dict]]:
@@ -1137,7 +1221,9 @@ def build_with_pool(count: int = 10) -> tuple[list[dict], list[dict]]:
     )
     personalized: list[dict] = [*zhot, *zrec]
 
-    quota = allocate_family_quota(want, weights, bias)
+    # 探索机制：给一部分坑位留作「非主力方向」，避免书单被男频网文占满。
+    explore = float(config.load_settings().get("explore_ratio", 0.2) or 0.0)
+    quota = allocate_family_quota(want, weights, bias, explore=explore)
     supplied = Counter(item.get("family") or "other" for item in personalized)
     gaps = sorted(
         (family for family, need in quota.items() if supplied[family] < need),
@@ -1156,9 +1242,16 @@ def build_with_pool(count: int = 10) -> tuple[list[dict], list[dict]]:
         if extra:
             personalized.extend(extra)
 
+    douban_pool = load_douban_pool()
     douban = build_douban_candidates(
-        load_douban_pool(), owned, datetime.now().year, excluded=excluded
+        douban_pool, owned, datetime.now().year, excluded=excluded
     )
+
+    # 综合分：在打分前先按本地数据算出，作为排序加分项。
+    for item in personalized:
+        item["composite"] = taste_svc.composite_score(_candidate_ratings(item, douban_pool))
+    for item in douban:
+        item["composite"] = taste_svc.composite_score(_candidate_ratings(item, douban_pool))
 
     # 口味建模：标签 + Thompson 采样打分
     taste = taste_svc.load_taste()
@@ -1206,6 +1299,12 @@ def generate(count: int | None = None) -> dict:
         ratings_svc.attach_many(books)
     except Exception as exc:  # noqa: BLE001 - 评分是增强，失败不影响书单
         log.warning("多源评分失败：%s: %s", type(exc).__name__, exc)
+    # 评分补齐后重算综合分：`attach_many` 可能补进起点/QQ阅读的分，综合分更准。
+    for book in books:
+        try:
+            book["composite"] = taste_svc.composite_score(book.get("ratings") or [])
+        except Exception:
+            pass
     day = _today()
     save_booklist(day, books, pool)
     return {"day": day, "count": len(books), "books": books}
@@ -1248,18 +1347,43 @@ def get_booklist(day: str) -> dict | None:
 def today_booklist(count: int | None = None) -> dict:
     """取当天书单。
 
-    只要当天已有书单就直接返回缓存，**不因为本数设置变了就同步重算**——
-    生成一次要抓豆瓣 + 定向搜索，可能要几十秒，把首页卡住是不可接受的。
-    想按新本数重算请调 `generate()`（前台「重新生成」按钮走这个）。
+    当天已有书单且本数够就直接返回缓存；**缓存本数少于设置值时**，从候选池
+    补足到目标数（纯本地操作，不发网络请求，要快）。生成一次要抓豆瓣 + 定向
+    搜索，可能要几十秒，所以绝不因为本数设置变了就同步重算；想按新本数重算
+    请调 `generate()`（前台「重新生成」按钮走这个）。
     """
     want = count
     if want is None:
         want = int(config.load_settings().get("book_count") or 10)
     want = max(COUNT_MIN, min(COUNT_MAX, int(want)))
-    cached = get_booklist(_today())
-    if cached and cached.get("books"):
+    day = _today()
+    cached = get_booklist(day)
+    if not cached or not cached.get("books"):
+        return generate(want)
+
+    books = list(cached.get("books") or [])
+    if len(books) >= want:
         return cached
-    return generate(want)
+
+    # 缓存本数少于目标：从候选池按顺序补足，纯本地、不重算。
+    pool = list(cached.get("pool") or [])
+    used = {b.get("key") for b in books}
+    added: list[dict] = []
+    for candidate in pool:
+        if len(books) + len(added) >= want:
+            break
+        key = candidate.get("key")
+        if not key or key in used:
+            continue
+        used.add(key)
+        added.append(candidate)
+    if added:
+        added = enrich_why(added)
+        books = books + added
+    cached["books"] = books
+    cached["count"] = len(books)
+    save_booklist(day, books, pool)
+    return cached
 
 
 def reshuffle(count: int | None = None) -> dict:

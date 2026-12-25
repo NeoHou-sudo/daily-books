@@ -390,10 +390,48 @@ def download_rows() -> list[dict]:
 # ------------------------------------------------------------------ 标签 / 检索 / 统计
 
 
+def _disabled_formats() -> set[str]:
+    """当前设置里被禁用的格式（小写、去掉前导点）。
+
+    后台「格式设置」关掉的格式不再展示，也不参与下载挑选，
+    口径与 `zlib_client.format_priority()` 保持一致。
+    """
+    try:
+        settings = config.load_settings()
+    except Exception:
+        return set()
+    return {str(x).lower().lstrip(".") for x in (settings.get("format_disabled") or [])}
+
+
+def formats() -> list[dict]:
+    """按格式聚合的格式列表，数量降序，末尾追加「全部」。
+
+    只统计 `extension` 非空且不在禁用列表里的格式；
+    「全部」数量等于这些可见格式的数量之和（与 `tags()` 的口径一致）。
+    """
+    init_db()
+    disabled = _disabled_formats()
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT extension, COUNT(*) AS n FROM catalog_books"
+            " WHERE extension IS NOT NULL AND extension != ''"
+            " GROUP BY extension ORDER BY n DESC, extension"
+        ).fetchall()
+    items: list[dict] = []
+    for r in rows:
+        ext = str(r["extension"] or "").strip()
+        if not ext or ext.lower() in disabled:
+            continue
+        items.append({"ext": ext, "count": int(r["n"])})
+    total = sum(item["count"] for item in items)
+    items.append({"ext": "", "count": total})
+    return items
+
+
 def tags() -> list[dict]:
     """按分类聚合的标签列表，数量降序，末尾追加「全部」。
 
-    与旧项目一致：`HIDDEN_CATEGORIES`（（内容略））不出现在公开标签里，
+    与旧项目一致：`HIDDEN_CATEGORIES`（成人向加料）不出现在公开标签里，
     「全部」也只统计可见分类，保证标签数量之和与列表分页总数一致。
     """
     init_db()
@@ -409,10 +447,12 @@ def tags() -> list[dict]:
 
 
 def search(tag: str = "", q: str = "", page: int = 1, page_size: int = 24,
-           include_hidden: bool = False) -> dict:
-    """按标签过滤 + 标题/作者模糊匹配，分页返回契约形状。
+           include_hidden: bool = False, format: str = "") -> dict:
+    """按标签过滤 + 标题/作者模糊匹配 + 格式筛选，分页返回契约形状。
 
     不带标签时同样不返回隐藏分类（与 `tags()` 的口径一致）。
+    `format` 为空或 `all` 时不过滤，否则只返回 `extension` 匹配的书
+    （大小写不敏感）。
     """
     init_db()
     page = max(1, int(page or 1))
@@ -428,6 +468,10 @@ def search(tag: str = "", q: str = "", page: int = 1, page_size: int = 24,
         if hidden:
             where.append("category NOT IN (%s)" % ", ".join("?" * len(hidden)))
             params.extend(hidden)
+    fmt = clean_text(format)
+    if fmt and fmt.lower() != "all":
+        where.append("LOWER(extension) = ?")
+        params.append(fmt.lower())
     keyword = clean_text(q)
     if keyword:
         like = f"%{keyword}%"

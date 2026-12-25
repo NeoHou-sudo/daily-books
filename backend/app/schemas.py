@@ -19,8 +19,10 @@ class LoginPayload(BaseModel):
 class SettingsPayload(BaseModel):
     book_count: int | None = Field(default=None, ge=1, le=50)
     zlib_base: str | None = None
+    download_dir: str | None = None
     format_priority: list[str] | None = None
     format_disabled: list[str] | None = None
+    explore_ratio: float | None = Field(default=None, ge=0.0, le=0.5)
     auto_refill: bool | None = None
     theme: str | None = None
     llm_enabled: bool | None = None

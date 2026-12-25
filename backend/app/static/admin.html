@@ -243,11 +243,19 @@
             <input id="set-book-count" type="number" min="1" max="50" required>
             <em class="field-hint">1–50 本，每天重新计算书单时使用</em>
           </label>
+          <label class="field"><span>探索比例</span>
+            <input id="set-explore" type="number" min="0" max="0.5" step="0.05">
+            <em class="field-hint">0~0.5。20% 表示每 10 本里有 2 本来自你不常看的类型，避免书单总是一个样</em>
+          </label>
           <div class="field field-wide">
             <span>下载格式优先级</span>
             <ul class="format-list" id="format-list"></ul>
             <em class="field-hint">按住左侧 ⋮⋮ 拖动调整顺序；右侧开关可临时停用某种格式。排在前面的优先。</em>
           </div>
+          <label class="field field-wide"><span>下载目录</span>
+            <input id="set-download-dir" type="text" placeholder="留空 = 系统默认（~/Downloads）">
+            <em class="field-hint">留空使用系统默认下载目录。填绝对路径，支持 ~ 开头。改了之后新下载的书会存到新目录，已下载的不动</em>
+          </label>
           <label class="field"><span>主题</span>
             <select id="set-theme">
               <option value="warm">暖纸</option>

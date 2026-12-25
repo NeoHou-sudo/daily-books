@@ -363,6 +363,21 @@ textarea {
   transition: border-color .15s ease, box-shadow .15s ease;
 }
 
+/* 下拉框：去掉原生箭头，用 CSS 画一个，箭头离右边框约 11px，文字与箭头间留白 */
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' fill='none' stroke='%238a9188' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 12px 12px;
+}
+
+select:focus {
+  border-color: var(--accent);
+}
+
 input[type="search"] {
   -webkit-appearance: none;
   appearance: none;
@@ -384,7 +399,7 @@ textarea::placeholder {
 select.inline-select {
   width: auto;
   min-width: 130px;
-  padding: 6px 10px;
+  padding: 6px 32px 6px 10px;
   font-size: 12.5px;
 }
 
@@ -645,27 +660,32 @@ input[type="checkbox"] {
   color: var(--muted);
 }
 
+.tags-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .tagbar {
   display: flex;
   align-items: center;
   gap: 8px;
-  overflow-x: auto;
-  overflow-y: hidden;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
   padding: 2px 2px 8px;
-  scroll-snap-type: x proximity;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 22px), transparent);
-  mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 22px), transparent);
 }
 
-.tagbar::-webkit-scrollbar {
-  height: 6px;
+.tagbar.expanded {
+  flex-wrap: wrap;
+  overflow: visible;
 }
 
-.tagbar::-webkit-scrollbar-thumb {
-  background: var(--line);
-  border-radius: 999px;
+/* 收起时只留前 6 个：DOM 里始终保留全部标签，仅用显隐切换，展开即可立刻铺开 */
+.tagbar:not(.expanded) .tag:nth-child(n+7) {
+  display: none;
 }
 
 .tag {
@@ -705,6 +725,25 @@ input[type="checkbox"] {
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.tag-toggle {
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  padding: 5px 6px;
+  margin: 2px 0;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.tag-toggle:hover {
+  color: var(--accent-deep);
 }
 
 .tags-empty {
@@ -1492,9 +1531,18 @@ input[type="checkbox"] {
     margin: 16px 0 12px;
   }
 
+  .tags-wrap {
+    gap: 6px;
+  }
+
   .tag {
     padding: 6px 12px;
     font-size: 13px;
+  }
+
+  .tag-toggle {
+    font-size: 11px;
+    padding: 5px 4px;
   }
 
   .pickbar-row .btn-primary {
@@ -1589,6 +1637,8 @@ input[type="checkbox"] {
 
   .inline-select {
     min-width: 110px;
+    padding-right: 28px;
+    background-position: right 9px center;
   }
 
   .searchbar {
@@ -1776,4 +1826,27 @@ a.rating-chip:hover {
   .cbook-foot .rating-wrap .ratings {
     margin-top: 4px;
   }
+}
+
+/* ---- 书库：格式筛选 + 直接下载 ---- */
+.format-block { margin: 14px 0 4px; }
+.formatbar { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 6px; }
+.fmt-chip {
+  font: inherit; font-size: 12px; line-height: 1.5;
+  padding: 3px 10px; border-radius: 999px;
+  border: 1px solid #ded2bf; background: #fffdf8; color: #4e5b51;
+  cursor: pointer; transition: border-color .15s, background .15s, color .15s;
+}
+.fmt-chip small { margin-left: 5px; font-size: 10.5px; color: #9c9484; }
+.fmt-chip:hover { border-color: #b9632b; color: #9c3d1c; }
+.fmt-chip.on {
+  border-color: #b9632b; background: #fdf1e4; color: #9c3d1c; font-weight: 600;
+}
+.fmt-chip.on small { color: #b9632b; }
+.cbook-dl { margin-left: auto; flex: none; }
+.cbook-foot { align-items: center; }
+@media (max-width: 640px) {
+  .formatbar { gap: 6px; }
+  .fmt-chip { font-size: 11.5px; padding: 3px 9px; }
+  .cbook-dl { margin-left: 0; width: 100%; margin-top: 6px; }
 }

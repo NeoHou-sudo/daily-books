@@ -86,12 +86,16 @@ def _record(result: dict, job_id: str) -> None:
         log.exception("下载历史写入失败：%s", result.get("title") or "")
 
 
-@router.post("")
-def start_download(payload: DownloadPayload) -> dict:
+def create_download_job(titles: list[str]) -> dict:
+    """创建下载任务：校验额度、建 job、起后台线程，返回 `{ok, job_id, total, remaining}`。
+
+    `/api/download` 和书库的 `/api/catalog/download` 共用这一套逻辑，
+    保证一次只允许一个任务、并发控制不重复实现。
+    """
     global _current
     from .. import config
 
-    titles = [t.strip() for t in payload.titles if t and t.strip()]
+    titles = [t.strip() for t in titles if t and t.strip()]
     if not titles:
         raise HTTPException(400, "没有有效的书名")
     if len(titles) > MAX_TITLES:
@@ -124,6 +128,12 @@ def start_download(payload: DownloadPayload) -> dict:
     threading.Thread(target=_run, args=(job_id, titles, prefer),
                      name=f"download-{job_id}", daemon=True).start()
     return {"ok": True, "job_id": job_id, "total": len(titles), "remaining": remaining}
+
+
+@router.post("")
+def start_download(payload: DownloadPayload) -> dict:
+    """开始批量下载任务（书库「直接下载」复用同一个入口）。"""
+    return create_download_job(payload.titles)
 
 
 @router.get("/history")

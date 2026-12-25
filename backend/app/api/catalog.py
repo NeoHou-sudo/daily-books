@@ -5,7 +5,7 @@ import json
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
-from ..schemas import CatalogImportPayload
+from ..schemas import CatalogImportPayload, DownloadPayload
 from ..services import catalog
 from .deps import require_session
 
@@ -18,13 +18,23 @@ def tags() -> list[dict]:
     return catalog.tags()
 
 
+@router.get("/formats")
+def formats() -> list[dict]:
+    """按格式聚合的格式，数量降序，末尾含「全部」。
+
+    供书库页做「按格式筛选」按钮，空 `ext` 表示「全部」。
+    """
+    return catalog.formats()
+
+
 @router.get("")
 def list_books(tag: str = Query(default="", description="分类标签，空或「全部」表示不过滤"),
                q: str = Query(default="", description="标题/作者模糊匹配"),
+               format: str = Query(default="", description="格式筛选，空或「all」表示不过滤"),
                page: int = Query(default=1, ge=1),
                page_size: int = Query(default=24, ge=1, le=120)) -> dict:
-    """目录列表：按标签过滤 + 关键词模糊匹配，分页返回。"""
-    return catalog.search(tag=tag, q=q, page=page, page_size=page_size)
+    """目录列表：按标签过滤 + 关键词模糊匹配 + 格式筛选，分页返回。"""
+    return catalog.search(tag=tag, q=q, format=format, page=page, page_size=page_size)
 
 
 @router.post("/import")
@@ -90,3 +100,15 @@ async def import_upload(file: UploadFile = File(...)) -> dict:
         snapshot_meta=data,
     )
     return {"ok": True, "imported": result["imported"], "skipped": result["skipped"]}
+
+
+@router.post("/download")
+def catalog_download(payload: DownloadPayload) -> dict:
+    """书库「直接下载」：按书名批量下载，复用 `/api/download` 的 job 机制。
+
+    不重写额度校验与并发控制，直接转发到共享的建任务入口，
+    返回形状与 `/api/download` 一致：`{ok, job_id, total, remaining}`。
+    """
+    from .download import create_download_job
+
+    return create_download_job(payload.titles)

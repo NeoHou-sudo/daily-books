@@ -457,6 +457,7 @@
       if (sub) sub.textContent = books.length ? ('共 ' + books.length + ' 本，勾选后可以批量下载到本机。') : '';
 
       pick.rows = new Map();
+      renderListTags(books);
       if (!books.length) {
         area.innerHTML = emptyCard();
         syncPick();
@@ -602,28 +603,37 @@
       }
     }
 
-    async function loadTags() {
+    // 首页标签栏：展示当前书单里出现的多维标签（来自每本书的 tags 字段），
+    // 按出现次数排序取前 8 个；点击跳到目录页搜索同类书。
+    function renderListTags(books) {
       const host = $('#tags');
       if (!host) return;
-      try {
-        const tags = await api('/api/catalog/tags', { quiet: true, redirectOn401: false });
-        if (!Array.isArray(tags) || !tags.length) {
-          host.innerHTML = '<span class="tags-empty">书库目录还是空的，导入线上书库后这里会按分类列出标签。</span>';
-          return;
-        }
-        host.innerHTML = tags.map(item => {
+      const counts = {};
+      const order = [];
+      (Array.isArray(books) ? books : []).forEach(book => {
+        const tags = Array.isArray(book && book.tags) ? book.tags : [];
+        tags.forEach(item => {
           const tag = item && item.tag !== null && item.tag !== undefined ? String(item.tag) : '';
-          const isAll = tag === '全部';
-          const href = '/catalog' + (isAll ? '' : '?tag=' + encodeURIComponent(tag));
-          const count = item && item.count !== null && item.count !== undefined ? fmtNum(item.count) : '';
-          return '<a class="tag" href="' + href + '">' + esc(tag) +
-            (count ? '<span class="tag-count">' + esc(count) + '</span>' : '') + '</a>';
-        }).join('');
-      } catch (error) {
-        host.innerHTML = '<span class="tags-empty">标签暂时读不到' +
-          (error.status === 401 ? '，请先登录后台' : '，可在后台导入线上书库后再来') +
-          '。<a href="/admin">去后台</a></span>';
+          if (!tag) return;
+          if (Object.prototype.hasOwnProperty.call(counts, tag)) {
+            counts[tag] += 1;
+          } else {
+            counts[tag] = 1;
+            order.push(tag);
+          }
+        });
+      });
+      order.sort((a, b) => counts[b] - counts[a]);
+      const top = order.slice(0, 8);
+      if (!top.length) {
+        host.innerHTML = '<span class="tags-empty">当前书单还没有标签。</span>';
+        return;
       }
+      host.innerHTML = top.map(tag => {
+        const href = '/catalog?q=' + encodeURIComponent(tag);
+        return '<a class="tag" href="' + esc(href) + '">' + esc(tag) +
+          '<span class="tag-count">' + esc(fmtNum(counts[tag])) + '</span></a>';
+      }).join('');
     }
 
     /* -------------------------------------------------------- 下载与轮询 */
@@ -851,7 +861,6 @@
 
     loadTheme();
     loadQuota();
-    loadTags();
     loadBooks();
   }
 

@@ -39,6 +39,15 @@ DISLIKE_WEIGHT = 1.6
 # 时间衰减：反馈超过这么久（天）开始降权，避免早期偏好永久压制新口味
 DECAY_DAYS = 90.0
 
+# 综合分权重：豆瓣 0.6、起点 0.3、QQ阅读 0.25、Z-Library 0.15。
+# 只对「有分」的来源加权，没有分就不参与，避免缺数据把分数拉低。
+COMPOSITE_WEIGHTS: dict[str, float] = {
+    "douban": 0.6,
+    "qidian": 0.3,
+    "qq": 0.25,
+    "zlib": 0.15,
+}
+
 
 def _row_key(tag_key: str) -> str:
     return tag_key
@@ -174,3 +183,32 @@ def decay(days: float = DECAY_DAYS) -> None:
             "updated_at = ? WHERE updated_at < ?",
             (BASE_ALPHA, BASE_ALPHA, BASE_BETA, BASE_BETA, time.time(), cutoff),
         )
+
+
+def composite_score(ratings: list[dict]) -> float:
+    """把多来源评分加权混合成 0~10 的综合分。
+
+    权重：豆瓣 0.6、起点 0.3、QQ阅读 0.25、Z-Library 0.15。
+    只对 score>0 的来源加权；没有可用来源返回 0.0。
+
+    `ratings` 的每一项形如 `{"source": "douban"|"qidian"|"qq"|"zlib", "score": 0~10}`，
+    与 `services.ratings` 输出的评分列表同构。权重只对已有分生效，
+    缺的来源直接忽略（而不是按 0 分参与），否则一本没上豆瓣的书会被压到很低。
+    """
+    total = 0.0
+    weight_sum = 0.0
+    for item in ratings or []:
+        try:
+            score = float(item.get("score") or 0)
+        except (TypeError, ValueError):
+            continue
+        if score <= 0:
+            continue
+        weight = COMPOSITE_WEIGHTS.get(str(item.get("source") or ""), 0.0)
+        if weight <= 0:
+            continue
+        total += score * weight
+        weight_sum += weight
+    if weight_sum <= 0:
+        return 0.0
+    return round(total / weight_sum, 2)

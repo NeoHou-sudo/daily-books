@@ -29,14 +29,18 @@
     page: 1,
     pages: 1,
     pageSize: 24,
-    total: 0
+    total: 0,
+    tagsExpanded: false
   };
+
+  const TAG_PREVIEW = 6;
 
   function readParams() {
     const params = new URLSearchParams(location.search);
     state.tag = (params.get('tag') || '').trim();
     if (state.tag === '全部') state.tag = '';
     state.q = (params.get('q') || '').trim();
+    state.format = (params.get('format') || '').trim();
     const page = parseInt(params.get('page'), 10);
     state.page = Number.isFinite(page) && page > 0 ? page : 1;
   }
@@ -134,6 +138,7 @@
       (rating ? '<span class="rating-wrap">' + rating + '</span>' : '') +
       (ext ? '<span class="badge">' + esc(ext) + '</span>' : '') +
       (size ? '<span>' + esc(size) + '</span>' : '') +
+      '<button class="btn btn-sm cbook-dl" type="button" data-title="' + esc(title) + '">下载</button>' +
       '</p></article>';
   }
 
@@ -181,6 +186,7 @@
     const params = new URLSearchParams();
     if (state.tag) params.set('tag', state.tag);
     if (state.q) params.set('q', state.q);
+    if (state.format) params.set('format', state.format);
     params.set('page', String(state.page));
     params.set('page_size', String(state.pageSize));
 
@@ -207,6 +213,68 @@
     }
   }
 
+  function syncTagToggle() {
+    const toggle = $('#tag-toggle');
+    const host = $('#tags');
+    if (!toggle || !host) return;
+    const count = host.querySelectorAll('.tag').length;
+    if (count <= TAG_PREVIEW) {
+      toggle.hidden = true;
+      host.classList.remove('expanded');
+      state.tagsExpanded = false;
+      return;
+    }
+    toggle.hidden = false;
+    host.classList.toggle('expanded', state.tagsExpanded);
+    toggle.textContent = state.tagsExpanded ? '收起 ▴' : '展开全部 ▾';
+    toggle.setAttribute('aria-expanded', state.tagsExpanded ? 'true' : 'false');
+  }
+
+  function toggleTags() {
+    state.tagsExpanded = !state.tagsExpanded;
+    syncTagToggle();
+  }
+
+  async function loadFormats() {
+    const host = $('#formats');
+    if (!host) return;
+    try {
+      const data = await DB.api('/api/catalog/formats');
+      // 接口返回的是裸数组；兼容 {formats: [...]} 的信封形状
+      const list = Array.isArray(data) ? data : ((data && data.formats) || []);
+      if (!list.length) { host.innerHTML = ''; return; }
+      host.innerHTML = list.map(function (item) {
+        const ext = String(item.ext || '');
+        const active = ext === state.format;
+        const label = ext ? ext.toUpperCase() : '全部';
+        return '<button class="fmt-chip' + (active ? ' on' : '') + '" type="button" ' +
+          'data-ext="' + esc(ext) + '">' + esc(label) +
+          '<small>' + esc(String(item.count || 0)) + '</small></button>';
+      }).join('');
+    } catch (error) {
+      host.innerHTML = '';
+    }
+  }
+
+  async function downloadOne(title, button) {
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = '提交中…';
+    try {
+      const data = await DB.api('/api/catalog/download', {
+        method: 'POST',
+        body: { titles: [title] }
+      });
+      DB.toast('已加入下载队列（' + (data.total || 1) + ' 本）');
+      button.textContent = '已提交';
+      setTimeout(function () { button.disabled = false; button.textContent = label; }, 2500);
+    } catch (error) {
+      DB.toast('下载失败：' + error.message, 'error');
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
   async function loadTags() {
     const host = $('#tags');
     if (!host) return;
@@ -214,6 +282,9 @@
       const tags = await api('/api/catalog/tags', { quiet: true, redirectOn401: false });
       if (!Array.isArray(tags) || !tags.length) {
         host.innerHTML = '<span class="tags-empty">书库目录还是空的，先去后台导入线上书库。</span>';
+        host.classList.remove('expanded');
+        state.tagsExpanded = false;
+        syncTagToggle();
         return;
       }
       host.innerHTML = tags.map(item => {
@@ -226,8 +297,12 @@
           (active ? ' aria-current="page"' : '') + '>' + esc(tag) +
           (count ? '<span class="tag-count">' + esc(count) + '</span>' : '') + '</a>';
       }).join('');
+      syncTagToggle();
     } catch (error) {
       host.innerHTML = '<span class="tags-empty">标签暂时读不到，可在后台导入线上书库后再来。</span>';
+      host.classList.remove('expanded');
+      state.tagsExpanded = false;
+      syncTagToggle();
     }
   }
 
@@ -248,6 +323,31 @@
     const clear = $('#search-clear');
     if (clear) {
       clear.addEventListener('click', () => navigate({ q: '', page: 1 }));
+    }
+
+    const toggle = $('#tag-toggle');
+    if (toggle) toggle.addEventListener('click', toggleTags);
+
+    // 格式筛选：点一下切换，同格式再点一次回到「全部」
+    const formats = $('#formats');
+    if (formats) {
+      formats.addEventListener('click', event => {
+        const chip = event.target.closest ? event.target.closest('.fmt-chip') : null;
+        if (!chip) return;
+        const ext = chip.getAttribute('data-ext') || '';
+        const next = (ext === state.format) ? '' : ext;
+        navigate({ format: next, page: 1 });
+      });
+    }
+
+    // 书库直接下载：事件委托到结果区
+    const results = $('#catalog-results');
+    if (results) {
+      results.addEventListener('click', event => {
+        const btn = event.target.closest ? event.target.closest('.cbook-dl') : null;
+        if (!btn || btn.disabled) return;
+        downloadOne(btn.getAttribute('data-title') || '', btn);
+      });
     }
 
     const prev = $('#prev-page');
@@ -271,6 +371,7 @@
       /* 未登录时用默认分页大小，页面会给出登录引导 */
     }
 
+    await loadFormats();
     await loadTags();
     await load();
   }
