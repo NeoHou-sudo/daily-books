@@ -206,7 +206,6 @@ daily-books/
 ├── backend/tests/         pytest 用例
 ├── mobile/                Flutter 安卓客户端
 ├── legacy/                旧版实现（已脱敏，仅作参考）
-├── archive/               旧版页面留档
 ├── docs/API.md            接口契约
 └── scripts/               一键启动脚本、凭证扫描器
 ```
