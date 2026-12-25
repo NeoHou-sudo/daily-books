@@ -221,12 +221,17 @@ def test_dislike_does_not_refill_when_disabled(auth_client, seeded_with_pool):
     r = seeded_with_pool
     auth_client.put("/api/settings", json={"auto_refill": False})
     data = r.generate(5)
+    want = len(data["books"])
+    assert want >= 2
     victim = data["books"][0]["title"]
 
     body = auth_client.post("/api/feedback",
                             json={"title": victim, "verdict": "dislike"}).json()
     assert body.get("auto_refill") is False
-    assert "booklist" not in body
+    # 不补位，但被踩的书仍要从书单里拿掉，只是数量会少一本
+    booklist = body.get("booklist") or {}
+    assert victim not in {b["title"] for b in (booklist.get("books") or [])}
+    assert len(booklist.get("books") or []) == want - 1
 
 
 # ------------------------------------------------------------------ 格式优先级

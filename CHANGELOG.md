@@ -3,6 +3,14 @@
 版本号只在 `backend/app/__init__.py` 的 `__version__` 定义一处，
 `pyproject.toml` 通过 `dynamic = ["version"]` 从这里读。
 
+## v1.2.1 — 2026-12-25
+
+### 修复
+
+- **关掉自动补位后，被踩的书还留在书单里**。`auto_refill=false` 时
+  `refill()` 直接返回、没有剔除，导致点「不感兴趣」的书照样显示。
+  现在不管补不补位都会先移除，只是 `only_remove=true` 时不再补新书。
+
 ## v1.2.0 — 2026-12-25
 
 隐私清理与体验补充。

@@ -71,11 +71,12 @@ def create_feedback(payload: FeedbackPayload) -> dict:
     if payload.verdict == "dislike":
         auto = bool(config.load_settings().get("auto_refill", True))
         result["auto_refill"] = auto
-        if auto:
-            try:
-                result["booklist"] = recommender.refill()
-            except Exception as exc:  # noqa: BLE001 - 补位失败不影响反馈本身
-                result["booklist_error"] = str(exc)
+        try:
+            # 不管开不开补位，被踩的书都必须从书单里拿掉；
+            # auto=False 时只是不补新书（only_remove）。
+            result["booklist"] = recommender.refill(only_remove=not auto)
+        except Exception as exc:  # noqa: BLE001 - 补位失败不影响反馈本身
+            result["booklist_error"] = str(exc)
     return result
 
 

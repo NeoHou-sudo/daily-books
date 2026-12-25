@@ -311,7 +311,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ]),
             _card('关于', <Widget>[
               const Text(
-                '每日书单 App 1.2.0',
+                '每日书单 App 1.2.1',
                 style: TextStyle(fontSize: 14, color: kInk),
               ),
               const SizedBox(height: 6),

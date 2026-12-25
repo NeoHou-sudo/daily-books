@@ -1280,10 +1280,11 @@ def reshuffle(count: int | None = None) -> dict:
     return {"day": day, "count": len(picked), "books": picked}
 
 
-def refill(day: str | None = None) -> dict:
-    """补位：书单里被点「不感兴趣」的书，从候选池补回来。
+def refill(day: str | None = None, only_remove: bool = False) -> dict:
+    """把书单里被点「不感兴趣」的书清掉，可选从候选池补回来。
 
-    这是「踩完就不够数了」的直接解法：踩掉一本立刻有一本顶上来。
+    `only_remove=True` 时只剔除不补（对应「关掉自动补位」的设置）：
+    书单会变少，等用户手动点「换一批」。
     """
     day = day or _today()
     data = get_booklist(day)
@@ -1295,7 +1296,7 @@ def refill(day: str | None = None) -> dict:
     books = [b for b in (data.get("books") or []) if b.get("key") not in disliked]
     want = max(COUNT_MIN, min(COUNT_MAX, int(data.get("count") or len(books) or 10)))
 
-    if len(books) >= want or not pool:
+    if only_remove or len(books) >= want or not pool:
         save_booklist(day, books, pool)
         return {"day": day, "count": len(books), "books": books}
 
