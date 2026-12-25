@@ -241,6 +241,23 @@ class ApiClient {
         .toList(growable: false);
   }
 
+  /// 换一批：从候选池换一组没看过的书（已点赞的会保留）。
+  Future<List<Book>> reshuffleBooks({int? count}) async {
+    final dynamic data = await _send(
+      'POST',
+      '/api/books/reshuffle',
+      body: count == null ? <String, dynamic>{} : <String, dynamic>{'count': count},
+    );
+    final Map<String, dynamic> map =
+        data is Map<String, dynamic> ? data : const <String, dynamic>{};
+    final Object? raw = map['books'];
+    if (raw is! List) return const <Book>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map((Map<String, dynamic> item) => Book.fromJson(item))
+        .toList(growable: false);
+  }
+
   // ------------------------------------------------------------------ 额度
 
   Future<Quota> quota() async {

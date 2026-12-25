@@ -189,6 +189,46 @@ def test_refill_never_returns_disliked_books(seeded_with_pool):
     assert not ({b.get("key") for b in after["books"]} & disliked)
 
 
+def test_auto_refill_default_is_on(auth_client):
+    settings = auth_client.get("/api/settings").json()["settings"]
+    assert settings.get("auto_refill") is True
+
+
+def test_auto_refill_can_be_disabled(auth_client):
+    body = auth_client.put("/api/settings", json={"auto_refill": False}).json()["settings"]
+    assert body["auto_refill"] is False
+
+
+def test_dislike_refills_when_enabled(auth_client, seeded_with_pool):
+    """开关打开时，踩掉一本要自动补位。"""
+    r = seeded_with_pool
+    data = r.generate(5)
+    want = len(data["books"])
+    assert want >= 2
+    victim = data["books"][0]["title"]
+
+    resp = auth_client.post("/api/feedback",
+                            json={"title": victim, "verdict": "dislike"})
+    body = resp.json()
+    assert body.get("auto_refill") is True
+    booklist = body.get("booklist") or {}
+    assert len(booklist.get("books") or []) == want
+    assert victim not in {b["title"] for b in booklist["books"]}
+
+
+def test_dislike_does_not_refill_when_disabled(auth_client, seeded_with_pool):
+    """开关关掉时，踩掉就少一本，等用户自己点换一批。"""
+    r = seeded_with_pool
+    auth_client.put("/api/settings", json={"auto_refill": False})
+    data = r.generate(5)
+    victim = data["books"][0]["title"]
+
+    body = auth_client.post("/api/feedback",
+                            json={"title": victim, "verdict": "dislike"}).json()
+    assert body.get("auto_refill") is False
+    assert "booklist" not in body
+
+
 # ------------------------------------------------------------------ 格式优先级
 
 

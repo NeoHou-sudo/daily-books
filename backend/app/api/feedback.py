@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from .. import config
 from ..services import feedback as feedback_service
 from ..services import recommender
 from ..services import tags as tags_service
@@ -65,12 +66,16 @@ def create_feedback(payload: FeedbackPayload) -> dict:
     taste_service.update(tag_list, payload.verdict == "like")
     result["tags_updated"] = len(tag_list)
 
-    # 踩掉一本就立刻补一本上来，避免书单越踩越少
+    # 踩掉一本是否立刻补一本上来，由设置决定。
+    # 默认开：避免书单越踩越少；关掉的话要手动点「换一批」。
     if payload.verdict == "dislike":
-        try:
-            result["booklist"] = recommender.refill()
-        except Exception as exc:  # noqa: BLE001 - 补位失败不影响反馈本身
-            result["booklist_error"] = str(exc)
+        auto = bool(config.load_settings().get("auto_refill", True))
+        result["auto_refill"] = auto
+        if auto:
+            try:
+                result["booklist"] = recommender.refill()
+            except Exception as exc:  # noqa: BLE001 - 补位失败不影响反馈本身
+                result["booklist_error"] = str(exc)
     return result
 
 

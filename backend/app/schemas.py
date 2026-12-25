@@ -21,6 +21,7 @@ class SettingsPayload(BaseModel):
     zlib_base: str | None = None
     format_priority: list[str] | None = None
     format_disabled: list[str] | None = None
+    auto_refill: bool | None = None
     theme: str | None = None
     llm_enabled: bool | None = None
     llm_provider_id: str | None = None

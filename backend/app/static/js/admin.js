@@ -752,6 +752,8 @@
       if (theme) theme.value = (settings && settings.theme) || 'warm';
       const enabled = $('#set-llm-enabled');
       if (enabled) enabled.checked = !!(settings && settings.llm_enabled);
+      const refill = $('#set-auto-refill');
+      if (refill) refill.checked = settings && settings.auto_refill !== false;
       populateProviders(settings ? settings.llm_provider_id : '');
       applyTheme((settings && settings.theme) || 'warm');
       setText('#settings-result', '');
@@ -786,6 +788,7 @@
       ...readFormatConfig(),
       theme: $('#set-theme') ? $('#set-theme').value : 'warm',
       llm_enabled: $('#set-llm-enabled') ? $('#set-llm-enabled').checked : false,
+      auto_refill: $('#set-auto-refill') ? $('#set-auto-refill').checked : true,
       llm_provider_id: $('#set-llm-provider') ? $('#set-llm-provider').value : ''
     };
     setText(out, '正在保存…');

@@ -114,6 +114,31 @@ class _BookListScreenState extends State<BookListScreen> {
     });
   }
 
+  /// 换一批：请求新的一组书，保留当前的勾选状态（只清理已不存在的）。
+  Future<void> _reshuffle() async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+      _error = '';
+    });
+    try {
+      final List<Book> books = await widget.client.reshuffleBooks();
+      if (!mounted) return;
+      setState(() {
+        _books = books;
+        _selected.removeWhere((String title) =>
+            !books.any((Book book) => book.title == title));
+        _loading = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.message;
+        _loading = false;
+      });
+    }
+  }
+
   Future<void> _startDownload() async {
     if (_selected.isEmpty || _jobState == 'running') return;
     setState(() => _error = '');
@@ -448,6 +473,12 @@ class _BookListScreenState extends State<BookListScreen> {
                   TextButton(
                     onPressed: _books.isEmpty ? null : _invertSelection,
                     child: const Text('反选'),
+                  ),
+                  TextButton(
+                    onPressed: (_loading || _jobState == 'running')
+                        ? null
+                        : _reshuffle,
+                    child: const Text('换一批'),
                   ),
                 ],
               ),
