@@ -518,15 +518,27 @@ class ZlibClient:
             dl_url = resolve_download_url(page, ext)
             if not dl_url:
                 raise RuntimeError("详情页上没找到下载链接（/dl/）")
-            return self.session._ctx.request.get(dl_url, timeout=180000)
+            resp = self.session._ctx.request.get(dl_url, timeout=180000)
+            # 关键：Playwright 的对象绑定在创建它的线程/greenlet 上。
+            # 不能把 resp 对象返回给调用方线程再访问 resp.ok / resp.body()，
+            # 否则抛 "Cannot switch to a different thread"；必须在工作线程内
+            # 把响应读成普通 Python 数据（bytes / dict）。
+            return {
+                "ok": bool(resp.ok),
+                "status": int(resp.status),
+                "headers": dict(resp.headers or {}),
+                "body": resp.body(),
+            }
 
-        resp = self.session.run(work, timeout=300)
-        if not resp.ok:
+        result = self.session.run(work, timeout=300)
+        status = int(result.get("status") or 0)
+        headers = result.get("headers") or {}
+        body = result.get("body") or b""
+        if not result.get("ok"):
             return {"ok": False, "title": title, "ext": ext,
-                    "error": f"下载请求失败 HTTP {resp.status}"}
+                    "error": f"下载请求失败 HTTP {status}"}
 
-        body = resp.body()
-        content_type = (resp.headers.get("content-type") or "").lower()
+        content_type = (headers.get("content-type") or "").lower()
         if is_rejection(content_type, body):
             snippet = re.sub(r"<[^>]+>", " ", body[:600].decode("utf-8", "replace"))
             snippet = re.sub(r"\s+", " ", snippet).strip()[:160]
@@ -534,7 +546,7 @@ class ZlibClient:
                     "error": f"下载返回网页而非文件（{content_type.split(';')[0]}），"
                              f"可能登录失效或额度用尽：{snippet}"}
 
-        disposition = resp.headers.get("content-disposition") or ""
+        disposition = headers.get("content-disposition") or ""
         filename = filename_from_disposition(disposition, best.get("title") or title, ext)
         dest.mkdir(parents=True, exist_ok=True)
         target = unique_path(dest, filename)

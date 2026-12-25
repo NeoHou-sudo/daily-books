@@ -3,6 +3,23 @@
 版本号只在 `backend/app/__init__.py` 的 `__version__` 定义一处，
 `pyproject.toml` 通过 `dynamic = ["version"]` 从这里读。
 
+## v2.0.1 — 2026-12-25
+
+### 修复
+
+- **批量下载全部失败：`Cannot switch to a different thread`**
+  `ZlibSession` 把 Playwright 会话固定在工作线程上，但 `download_best`
+  把工作线程里拿到的 Playwright `APIResponse` 对象返回给调用方（下载任务线程），
+  再访问 `resp.ok` / `resp.body()`，触发 greenlet 线程亲和性错误。
+  现在在工作线程内就把响应读成普通 Python 数据（status/headers/body bytes），
+  调用方只碰普通数据；新增 `tests/test_zlib_download.py` 用线程绑定桩做回归测试。
+
+### 说明（下载额度）
+
+- 失败的 7 次尝试里 Z-Library 实际已返回文件，额度按次扣减（当时显示已用 7/10）。
+  修复后已重新下载成功 3 本到 `~/Downloads`：`乙女游戏逃生版（无限流）.epub`、
+  `恶意 = 悪意.epub`、`罗杰疑案.epub`。
+
 ## v2.0.0 — 2026-12-25
 
 **性能 100 倍提升 + 安卓端完全本地离线运行。**
