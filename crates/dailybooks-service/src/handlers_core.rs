@@ -26,6 +26,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "books.history" => books_history(svc, params),
         "books.fill_llm_why" => books_fill_llm_why(svc, params),
         "books.detail" => books_detail(svc, params),
+        "books.enrich_content" => books_enrich_content(svc, params),
         "feedback.list" => feedback_list(svc),
         "feedback.set" => feedback_set(svc, params),
         "feedback.remove" => feedback_remove(svc, params),
@@ -37,6 +38,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "catalog.stats" => catalog_stats(svc),
         "catalog.refresh_douban" => catalog_refresh_douban(svc),
         "catalog.seed_douban" => catalog_seed_douban(svc),
+        "privacy.clear_history" => privacy_clear_history(svc, params),
         _ => return None,
     };
     Some(match result {
@@ -253,6 +255,10 @@ fn build_options(svc: &AppService, settings: &Value, count: usize) -> recommende
         zlib_base,
         douban_pool: load_douban_pool_explicit(&svc.data_home),
         searcher: None,
+        hide_adult: settings
+            .get("zlib_hide_adult")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     }
 }
 
@@ -270,8 +276,7 @@ fn books_today(svc: &AppService, params: &Value) -> Result<Value, String> {
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let want = resolve_book_count(params, &settings)?;
     let opts = build_options(svc, &settings, want);
-    let list =
-        recommender::today_booklist(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
+    let list = recommender::today_booklist(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
     Ok(booklist_value(&list))
 }
 
@@ -289,8 +294,7 @@ fn books_reshuffle(svc: &AppService, params: &Value) -> Result<Value, String> {
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let want = resolve_book_count(params, &settings)?;
     let opts = build_options(svc, &settings, want);
-    let list =
-        recommender::reshuffle(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
+    let list = recommender::reshuffle(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
     Ok(booklist_value(&list))
 }
 
@@ -350,23 +354,207 @@ fn active_provider(
     Ok(chosen)
 }
 
-/// `books.detail`：豆瓣条目（简介 / 出版信息 / 评分）+ 当当价格，任一来源失败不影响其它来源。
+/// `books.detail`：豆瓣条目（简介 / 短评 / 出版信息 / 评分）+ 当当价格。
+///
+/// 简介与短评先读本地缓存（30 天有效），缓存没有且给了豆瓣链接时才联网；
+/// 任一来源失败都不影响其它来源。
 fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
     let title = crate::require_str(params, "title", "缺少书名 title")?;
     let url = crate::get_opt_str(params, "url")?.unwrap_or_default();
-    let douban = if url.starts_with("http") {
-        dailybooks_net::book_detail::fetch_douban(&url, 8.0)
-    } else {
-        serde_json::json!({})
-    };
+    let conn = svc.conn()?;
+    let key = taxonomy::core_key(&title);
+    let cached = store::get_douban_content(&conn, &key).map_err(|e| e.to_string())?;
+    let mut summary = String::new();
+    let mut reviews = Value::Array(Vec::new());
+    let mut content_ready = false;
+    let mut douban = serde_json::json!({});
+    if let Some(item) = cached.as_ref().filter(|c| c.is_fresh()) {
+        summary = item.summary.clone();
+        reviews = item.reviews.clone();
+        content_ready =
+            !summary.is_empty() || reviews.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    }
+    if url.starts_with("http") {
+        if content_ready {
+            douban = serde_json::json!({
+                "summary": summary,
+                "reviews": reviews,
+                "cached": true,
+            });
+        } else {
+            let fetched = dailybooks_net::book_detail::fetch_douban(&url, 8.0);
+            let fresh_summary = fetched
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let fresh_reviews = fetched
+                .get("reviews")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            if !fresh_summary.is_empty()
+                || fresh_reviews
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            {
+                let _ =
+                    store::save_douban_content(&conn, &key, &url, &fresh_summary, &fresh_reviews);
+                summary = fresh_summary;
+                reviews = fresh_reviews;
+                content_ready = true;
+            }
+            douban = fetched;
+        }
+    }
     let dangdang = dailybooks_net::book_detail::fetch_dangdang(&title, 8.0);
-    let _ = svc;
     Ok(serde_json::json!({
         "ok": true,
         "title": title,
         "douban": douban,
         "dangdang": dangdang,
+        "summary": summary,
+        "reviews": reviews,
+        "content_ready": content_ready,
     }))
+}
+
+/// `books.enrich_content`：给今日书单补齐豆瓣简介 / 短评（缓存 30 天）。
+fn books_enrich_content(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let day = get_opt_str(params, "day")?
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(store::today_local);
+    let (enriched, failed, total) = enrich_booklist_content(&conn, &day)?;
+    Ok(json!({
+        "ok": true,
+        "enriched": enriched,
+        "failed": failed,
+        "total": total,
+    }))
+}
+
+/// 补齐某天书单里每本书的豆瓣简介 / 短评；返回 `(成功, 失败, 总数)`。
+pub(crate) fn enrich_booklist_content(
+    conn: &Connection,
+    day: &str,
+) -> Result<(usize, usize, usize), String> {
+    let Some(list) = recommender::get_booklist(conn, day).map_err(|e| e.to_string())? else {
+        return Ok((0, 0, 0));
+    };
+    let total = list.books.len();
+    let mut enriched = 0usize;
+    let mut failed = 0usize;
+    for book in &list.books {
+        let key = taxonomy::core_key(&book.title);
+        if key.is_empty() {
+            failed += 1;
+            continue;
+        }
+        if let Ok(Some(cached)) = store::get_douban_content(conn, &key) {
+            if cached.is_fresh()
+                && (!cached.summary.is_empty()
+                    || cached
+                        .reviews
+                        .as_array()
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false))
+            {
+                continue;
+            }
+        }
+        let url = douban_url_of(book);
+        if url.is_empty() {
+            failed += 1;
+            continue;
+        }
+        let fetched = dailybooks_net::book_detail::fetch_douban(&url, 8.0);
+        let summary = fetched
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let reviews = fetched
+            .get("reviews")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        if summary.is_empty() && reviews.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            failed += 1;
+            continue;
+        }
+        if store::save_douban_content(conn, &key, &url, &summary, &reviews).is_ok() {
+            enriched += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    Ok((enriched, failed, total))
+}
+
+/// 从书单条目里找豆瓣条目链接（评分来源或购买链接里带 `douban.com` 的那条）。
+fn douban_url_of(book: &Book) -> String {
+    if let Some(item) = book
+        .ratings
+        .iter()
+        .find(|r| r.url.starts_with("http") && r.url.contains("douban.com"))
+    {
+        return item.url.clone();
+    }
+    if let Some(link) = book
+        .buy_links
+        .iter()
+        .find(|l| l.url.starts_with("http") && l.url.contains("douban.com"))
+    {
+        return link.url.clone();
+    }
+    String::new()
+}
+
+/// `privacy.clear_history`：只删用户点名的历史，不碰书架 / 进度 / 已下载文件。
+fn privacy_clear_history(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let targets = params
+        .get("targets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "请提供要清除的项目（targets）".to_string())?;
+    if targets.is_empty() {
+        return Err("请至少选择一项要清除的内容".to_string());
+    }
+    // 先把所有清除项校验一遍，避免删到一半遇到不认识的项就报错（已删的收不回来）。
+    for target in targets {
+        let Some(name) = target.as_str() else {
+            return Err("清除项必须是字符串".to_string());
+        };
+        if !["downloads", "booklists", "search", "reading_sessions"].contains(&name) {
+            return Err(format!("不认识的清除项：{name}"));
+        }
+    }
+    let conn = svc.conn()?;
+    let mut removed = json!({
+        "downloads": 0,
+        "booklists": 0,
+        "search": 0,
+        "reading_sessions": 0,
+    });
+    for target in targets {
+        let Some(name) = target.as_str() else {
+            return Err("清除项必须是字符串".to_string());
+        };
+        let count = match name {
+            "downloads" => conn
+                .execute("DELETE FROM downloads", [])
+                .map_err(|e| e.to_string())?,
+            "booklists" => conn
+                .execute("DELETE FROM booklists", [])
+                .map_err(|e| e.to_string())?,
+            "search" => store::clear_search_history(&conn).map_err(|e| e.to_string())?,
+            "reading_sessions" => conn
+                .execute("DELETE FROM reading_sessions", [])
+                .map_err(|e| e.to_string())?,
+            other => return Err(format!("不认识的清除项：{other}")),
+        };
+        removed[name] = json!(count);
+    }
+    Ok(json!({"ok": true, "removed": removed}))
 }
 
 fn books_fill_llm_why(svc: &AppService, params: &Value) -> Result<Value, String> {
@@ -383,8 +571,7 @@ fn books_fill_llm_why(svc: &AppService, params: &Value) -> Result<Value, String>
         Some(key) if !key.trim().is_empty() => key,
         _ => return Ok(json!({"ok": true, "updated": 0})),
     };
-    let Some(mut list) = recommender::get_booklist(&conn, &day).map_err(|e| e.to_string())?
-    else {
+    let Some(mut list) = recommender::get_booklist(&conn, &day).map_err(|e| e.to_string())? else {
         return Ok(json!({"ok": true, "updated": 0}));
     };
     let targets: Vec<Book> = list
@@ -512,8 +699,8 @@ fn feedback_set(svc: &AppService, params: &Value) -> Result<Value, String> {
         String::new()
     };
 
-    let row = feedback::set_feedback(&conn, &title, &verdict, &family, &title_key)
-        .map_err(|e| e)?;
+    let row =
+        feedback::set_feedback(&conn, &title, &verdict, &family, &title_key).map_err(|e| e)?;
     // 多维口味学习：按书名 / 书库分类打标签后更新 α / β。
     let tag_list = tags::tag_book(&title, &author, &category);
     taste::update_tags(&conn, &tag_list, verdict == "like").map_err(|e| e.to_string())?;
@@ -535,7 +722,9 @@ fn feedback_remove(svc: &AppService, params: &Value) -> Result<Value, String> {
 fn feedback_bias(svc: &AppService) -> Result<Value, String> {
     let conn = svc.conn()?;
     let map = feedback::family_bias(&conn).map_err(|e| e.to_string())?;
-    let disliked = feedback::disliked_keys(&conn).map_err(|e| e.to_string())?.len();
+    let disliked = feedback::disliked_keys(&conn)
+        .map_err(|e| e.to_string())?
+        .len();
     Ok(json!({"ok": true, "family_bias": map, "disliked": disliked}))
 }
 
@@ -630,9 +819,10 @@ fn snapshot_from_value(value: &Value) -> Result<Snapshot, String> {
             .ok_or_else(|| "snapshot.zlib_hot_queries 必须是对象".to_string())?;
         let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for (key, item) in map {
-            let arr = item.as_array().cloned().ok_or_else(|| {
-                format!("snapshot.zlib_hot_queries.{key} 必须是数组")
-            })?;
+            let arr = item
+                .as_array()
+                .cloned()
+                .ok_or_else(|| format!("snapshot.zlib_hot_queries.{key} 必须是数组"))?;
             out.insert(key.clone(), arr);
         }
         snap.zlib_hot_queries = out;
@@ -700,8 +890,8 @@ fn catalog_stats(svc: &AppService) -> Result<Value, String> {
 
 /// 抓取豆瓣榜单并落盘为候选池（`douban_pool.json`）。
 fn save_douban_pool(svc: &AppService, pool: &[DoubanItem]) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&pool)
-        .map_err(|e| format!("序列化豆瓣候选池失败：{e}"))?;
+    let text =
+        serde_json::to_string_pretty(&pool).map_err(|e| format!("序列化豆瓣候选池失败：{e}"))?;
     let path = svc.data_home.join("douban_pool.json");
     let tmp = svc.data_home.join(".douban_pool.json.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("写入豆瓣缓存失败：{e}"))?;
@@ -735,7 +925,9 @@ fn catalog_seed_douban(svc: &AppService) -> Result<Value, String> {
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if let Ok(pool) = serde_json::from_str::<Vec<DoubanItem>>(&text) {
                         if pool.iter().any(|item| !item.cover.is_empty()) {
-                            return Ok(json!({"ok": true, "count": pool.len() as i64, "cached": true}));
+                            return Ok(
+                                json!({"ok": true, "count": pool.len() as i64, "cached": true}),
+                            );
                         }
                     }
                 }

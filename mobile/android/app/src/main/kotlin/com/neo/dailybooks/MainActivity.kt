@@ -14,6 +14,8 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // 服务拿不到引擎引用，这里存一份，供通知栏按钮回调 Dart。
+        FlutterEngineBridge.attach(flutterEngine)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "dailybooks/notifications",
@@ -22,10 +24,13 @@ class MainActivity : FlutterActivity() {
                 "start", "update" -> {
                     val title = call.argument<String>("title").orEmpty()
                     val text = call.argument<String>("text").orEmpty()
+                    // Dart 侧把播放状态（1 = 播放中，0 = 已暂停）一并传过来，
+                    // 服务据此把通知上的「暂停 / 播放」按钮显示成对的状态。
+                    val playing = call.argument<String>("playing").orEmpty()
                     if (call.method == "start") {
-                        TtsForegroundService.start(this, title, text)
+                        TtsForegroundService.start(this, title, text, playing)
                     } else {
-                        TtsForegroundService.update(this, title, text)
+                        TtsForegroundService.update(this, title, text, playing)
                     }
                     result.success(true)
                 }
@@ -36,6 +41,11 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        FlutterEngineBridge.detach()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

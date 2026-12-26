@@ -21,6 +21,7 @@ class SettingsScreen extends StatefulWidget {
     required this.client,
     this.bridge,
     this.onLoggedOut = _noop,
+    this.onLoggedIn,
     this.onOpenCatalog,
     this.onOpenSources,
   });
@@ -28,6 +29,9 @@ class SettingsScreen extends StatefulWidget {
   final BooksGateway client;
   final NativeBridge? bridge;
   final VoidCallback onLoggedOut;
+
+  /// Z-Library 登录成功后回调（用于让推荐页自动重拉）。
+  final VoidCallback? onLoggedIn;
 
   /// 二级入口：线上书库 / 书源管理（由主壳 push 现有页面）。
   final VoidCallback? onOpenCatalog;
@@ -149,7 +153,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _openReaderPrefs() => _push(const ReaderPrefsPage());
 
-  void _openZlib() => _push(ZlibraryScreen(bridge: widget.bridge));
+  void _openZlib() =>
+      _push(ZlibraryScreen(bridge: widget.bridge, onLoggedIn: widget.onLoggedIn));
 
   void _openLlm() => _push(LlmScreen(bridge: widget.bridge));
 
@@ -283,8 +288,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _zlibEntry() => _entry(
         icon: Icons.cloud_download_outlined,
-        title: 'Z-Library',
-        subtitle: _engineReady ? '登录、获取网址、搜索与下载' : '需要本机引擎',
+        title: 'Z-Library 与隐私',
+        subtitle:
+            _engineReady ? '登录、授权范围、内容过滤与历史清除' : '需要本机引擎',
         onTap: _engineReady ? _openZlib : null,
       );
 

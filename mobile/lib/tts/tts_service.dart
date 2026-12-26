@@ -42,6 +42,7 @@
 ///    停止后 250ms 内忽略引擎迟到的完成/错误回调，避免刚切章就误判「本章读完」。
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -90,10 +91,143 @@ typedef TtsChapterEndCallback = Future<TtsItem?> Function(
   TtsItem finished,
 );
 
+/// 系统里可选的一个朗读音色（`flutter_tts.getVoices` 的一项）。
+class TtsVoiceInfo {
+  const TtsVoiceInfo({required this.name, required this.locale});
+
+  /// 音色名（`setVoice` 的 `name` 参数要用它）。
+  final String name;
+
+  /// 语言区域，如 `zh-CN`。
+  final String locale;
+
+  /// 界面展示用的一行标题。
+  String get display => name.isEmpty ? locale : '$name（$locale）';
+
+  @override
+  bool operator ==(Object other) =>
+      other is TtsVoiceInfo && other.name == name && other.locale == locale;
+
+  @override
+  int get hashCode => Object.hash(name, locale);
+
+  @override
+  String toString() => 'TtsVoiceInfo($name, $locale)';
+}
+
+/// 朗读引擎信息（`flutter_tts.getEngines` 的一项，安卓 TTS 引擎的类名 / 包名）。
+class TtsEngineInfo {
+  const TtsEngineInfo({required this.name, this.packageName = ''});
+
+  /// 引擎显示名（安卓上是引擎类名，如 `com.iflytek.xinghe...`）。
+  final String name;
+
+  /// 引擎包名；`setEngine` 需要的是包名，拿不到时回退用 [name]。
+  final String packageName;
+
+  /// 传给 `setEngine` 的值（包名优先，没有包名就用引擎名）。
+  String get id => packageName.isNotEmpty ? packageName : name;
+
+  /// 界面展示用的一行标题。
+  String get display => name.isEmpty ? '系统默认' : name;
+}
+
+/// 把系统音色列表（`getVoices` 返回的 Map 列表）过滤成中文音色，并按 `name` 去重。
+///
+/// 抽成纯函数是为了可单测：不依赖 `flutter_tts`，输入输出都是普通 `Map`。
+/// 判定「中文」：`locale` 以 `zh` 开头（含大小写 / 分隔符差异），或 `name` / `locale`
+/// 文本里含中文汉字；[chineseOnly] 为 false 时全收。
+List<TtsVoiceInfo> filterChineseVoices(List<dynamic> raw, {bool chineseOnly = true}) {
+  final List<TtsVoiceInfo> out = <TtsVoiceInfo>[];
+  if (raw.isEmpty) return out;
+  final Set<String> seen = <String>{};
+  for (final dynamic item in raw) {
+    if (item is! Map) continue;
+    final String name = '${item['name'] ?? ''}'.trim();
+    final String locale = '${item['locale'] ?? ''}'.trim();
+    if (name.isEmpty && locale.isEmpty) continue;
+    if (chineseOnly && !_isChineseVoice(name, locale)) continue;
+    if (!seen.add(name)) continue;
+    out.add(TtsVoiceInfo(name: name, locale: locale));
+  }
+  return out;
+}
+
+bool _isChineseVoice(String name, String locale) {
+  if (locale.toLowerCase().startsWith('zh')) return true;
+  final String haystack = '$name $locale';
+  return haystack.contains(RegExp(r'[一-鿿]'));
+}
+
+/// 听书定时关闭：到点自动 [TtsService.stop]。
+///
+/// 抽成独立类是为了可单测（用假的 [SleepTimer.onFire] 断言到点确实会调停止）。
+class SleepTimer {
+  SleepTimer({DateTime Function()? clock, this.onFire})
+      : _clock = clock ?? _now;
+
+  /// 生产环境用的时钟：当前系统时间。
+  static DateTime _now() => DateTime.now();
+
+  /// 取当前时间；测试里可以注入固定时钟。
+  final DateTime Function() _clock;
+
+  /// 到点时执行的动作（生产环境里是 `TtsService.stop`）。
+  final void Function()? onFire;
+
+  Timer? _timer;
+  DateTime? _fireAt;
+
+  /// 剩余时间；未开启或已结束时为 `null`。
+  Duration? get remaining {
+    final DateTime? fireAt = _fireAt;
+    if (fireAt == null) return null;
+    final Duration left = fireAt.difference(_clock());
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  /// 是否正在计时。
+  bool get isRunning => _timer != null;
+
+  /// 菜单 / 面板里显示的一行文字；未开启时为空串。
+  String get text {
+    final Duration? left = remaining;
+    if (left == null) return '';
+    // 不足一分钟时说「即将停止」，避免显示成「1 分钟后」让人误以为还有一整分钟。
+    if (left < const Duration(minutes: 1)) return '即将自动停止朗读';
+    // 向上取整：刚设的 30 分钟别一秒后就被显示成「29 分钟后」。
+    final int totalMinutes = ((left.inMilliseconds + 59999) ~/ 60000);
+    return '$totalMinutes 分钟后自动停止';
+  }
+
+  /// 开始计时；[duration] 为空或已过零时长表示取消。
+  void start(Duration duration) {
+    cancel();
+    if (duration <= Duration.zero) return;
+    _fireAt = _clock().add(duration);
+    _timer = Timer(duration, () {
+      _fireAt = null;
+      _timer = null;
+      onFire?.call();
+    });
+  }
+
+  /// 取消计时（不触发停止）。
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+    _fireAt = null;
+  }
+}
+
 /// 听书服务（单例 + [ChangeNotifier]）。
 class TtsService extends ChangeNotifier {
   static const MethodChannel _notificationChannel =
       MethodChannel('dailybooks/notifications');
+
+  /// 原生侧（安卓前台服务通知上的「上一章 / 播放暂停 / 下一章 / 停止」按钮）
+  /// 回调进来的通道；方法名：`pause` / `resume` / `next` / `prev` / `stop`。
+  static const MethodChannel _controlChannel = MethodChannel('dailybooks/tts_control');
 
   Future<void> _notify(String method, {String title = '', String text = ''}) async {
     if (!Platform.isAndroid) return;
@@ -101,10 +235,38 @@ class TtsService extends ChangeNotifier {
       await _notificationChannel.invokeMethod<void>(method, <String, String>{
         'title': title,
         'text': text,
+        // 播放状态一并传给原生侧，让通知栏按钮（播放 / 暂停）显示成对的图标。
+        'playing': method == 'start' ? '1' : (method == 'stop' ? '0' : '2'),
       });
     } catch (_) {
       // 通知不可用时不影响朗读。
     }
+  }
+
+  /// 注册「通知栏媒体按钮」的反向通道：原生侧收到按钮点击后 invokeMethod 过来。
+  Future<void> _registerControlChannel() async {
+    if (!_controlChannelReady) {
+      _controlChannelReady = true;
+      _controlChannel.setMethodCallHandler(_handleControlCall);
+    }
+  }
+
+  bool _controlChannelReady = false;
+
+  Future<dynamic> _handleControlCall(MethodCall call) async {
+    switch (call.method) {
+      case 'pause':
+        await pause();
+      case 'resume':
+        await resume();
+      case 'stop':
+        await stop();
+      case 'next':
+        await chapterNext();
+      case 'prev':
+        await chapterPrev();
+    }
+    return null;
   }
 
   TtsService._();
@@ -131,6 +293,26 @@ class TtsService extends ChangeNotifier {
   double _progress = 0;
   String _lastError = '';
   int _generation = 0;
+
+  /// 中文音色列表缓存（首次调用 `getVoices` 后填充；失败时为空）。
+  List<TtsVoiceInfo>? _voiceCache;
+
+  /// 朗读引擎列表缓存（空表示还没问过 / 系统不可用）。
+  List<TtsEngineInfo>? _engineCache;
+
+  /// 当前选中的朗读引擎（包名，空 = 系统默认）。
+  String _engine = '';
+
+  /// 朗读引擎包名 → 显示名（`getEngines` 返回的是引擎类名，用它补全界面文案）。
+  final Map<String, String> _engineLabels = <String, String>{};
+
+  /// 定时关闭；到点自动停止朗读。
+  late final SleepTimer _sleepTimer =
+      SleepTimer(onFire: () => unawaited(stop()));
+
+  /// 通知栏「上一章 / 下一章」交给阅读器实现（阅读器打开时注册，关闭时清空）。
+  Future<void> Function()? _onNextChapter;
+  Future<void> Function()? _onPrevChapter;
 
   /// 本次 `speak()` 传入的片段在整章正文里的起始偏移（暂停后续读时 > 0）。
   int _speakBase = 0;
@@ -175,6 +357,21 @@ class TtsService extends ChangeNotifier {
   bool get autoNext => _autoNext;
 
   String get voice => _voiceId;
+
+  /// 所选音色的语言区域（如 `zh-CN`）。
+  String get voiceLocale => _voiceLocale;
+
+  /// 当前朗读引擎（包名，空串表示系统默认）。
+  String get engine => _engine;
+
+  /// 定时关闭剩余时间；未开启时为空。
+  Duration? get sleepRemaining => _sleepTimer.remaining;
+
+  /// 定时关闭在界面上显示的一行文字；未开启时为空串。
+  String get sleepTimerText => _sleepTimer.text;
+
+  /// 定时关闭是否正在计时。
+  bool get sleepTimerRunning => _sleepTimer.isRunning;
 
   /// 最近一次错误说明（中文）；正常为空串。
   String get lastError => _lastError;
@@ -246,6 +443,7 @@ class TtsService extends ChangeNotifier {
   /// 停止并清空队列，回到 idle。
   Future<void> stop() async {
     await _notify('stop');
+    _sleepTimer.cancel();
     _generation++;
     final bool changed = _state != TtsState.idle || _queue.isNotEmpty;
     _state = TtsState.idle;
@@ -297,6 +495,144 @@ class TtsService extends ChangeNotifier {
     }
   }
 
+  /// 取本机可选的朗读音色（默认只留中文音色，按 `name` 去重）。
+  ///
+  /// 结果会缓存；[refresh] 传 true 强制重新查询一次（例如刚装完语音包）。
+  /// 查询失败（引擎未就绪等）返回空列表，不抛异常。
+  Future<List<TtsVoiceInfo>> availableVoices({
+    bool chineseOnly = true,
+    bool refresh = false,
+  }) async {
+    if (!refresh) {
+      final List<TtsVoiceInfo>? cached = _voiceCache;
+      if (cached != null) return cached;
+    }
+    List<dynamic> raw = <dynamic>[];
+    try {
+      final dynamic result = await _tts.getVoices;
+      if (result is List) raw = result;
+    } catch (_) {
+      // 引擎未就绪 / 系统不支持列出音色时返回空。
+    }
+    final List<TtsVoiceInfo> voices = filterChineseVoices(raw, chineseOnly: chineseOnly);
+    if (!chineseOnly) {
+      _voiceCache = voices;
+    } else {
+      // 中文子集也缓存（同一个 FlutterTts 实例的音色不会变），
+      // 但只有第一次成功拿到列表时才写缓存，失败时空列表不落缓存。
+      if (raw.isNotEmpty || _voiceCache == null) {
+        _voiceCache = voices;
+      }
+    }
+    return voices;
+  }
+
+  /// 按音色名 + 语言区域选中音色；成功返回 true，失败（引擎不支持）静默返回 false。
+  Future<bool> setVoiceById(String name, String locale) async {
+    final String trimmedName = name.trim();
+    if (trimmedName.isEmpty) return false;
+    _voiceId = trimmedName;
+    _voiceLocale = locale.trim();
+    notifyListeners();
+    try {
+      await _applyVoice();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 取本机已安装的朗读引擎列表（安卓；失败静默返回空）。
+  Future<List<TtsEngineInfo>> availableEngines() async {
+    final List<TtsEngineInfo>? cached = _engineCache;
+    if (cached != null) return cached;
+    final List<TtsEngineInfo> engines = <TtsEngineInfo>[
+      const TtsEngineInfo(name: '', packageName: ''),
+    ];
+    try {
+      final dynamic result = await _tts.getEngines;
+      if (result is List) {
+        for (final dynamic item in result) {
+          final String name = '${item ?? ''}'.trim();
+          if (name.isEmpty) continue;
+          _engineLabels[name] = name;
+          engines.add(TtsEngineInfo(name: name, packageName: name));
+        }
+      }
+    } catch (_) {
+      // 非安卓平台 / 引擎未就绪：只保留「系统默认」这一项。
+    }
+    _engineCache = engines;
+    return engines;
+  }
+
+  /// 切换朗读引擎（传包名；空串 = 系统默认）。成功返回 true。
+  Future<bool> setEngine(String packageName) async {
+    final String trimmed = packageName.trim();
+    try {
+      if (trimmed.isNotEmpty) {
+        await _tts.setEngine(trimmed);
+      }
+      _engine = trimmed;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ----------------------------------------------------------- 定时关闭
+
+  /// 开启定时关闭：[duration] 为空或已过去时等同于关闭定时。
+  void startSleepTimer(Duration duration) {
+    _sleepTimer.start(duration);
+    notifyListeners();
+  }
+
+  /// 关闭定时。
+  void cancelSleepTimer() {
+    _sleepTimer.cancel();
+    notifyListeners();
+  }
+
+  // ----------------------------------------------------------- 上一章 / 下一章
+
+  /// 注册「上一章 / 下一章」回调（由阅读器实现）。
+  ///
+  /// 通知栏的媒体按钮（以及未来的蓝牙耳机硬件键）会调到这里；
+  /// 阅读器打开时注册、关闭时传 `null` 清空。
+  void setChapterHandlers({
+    Future<void> Function()? onNext,
+    Future<void> Function()? onPrev,
+  }) {
+    _onNextChapter = onNext;
+    _onPrevChapter = onPrev;
+  }
+
+  /// 通知栏「上一章」：交给注册过的阅读器回调；没有回调时返回 false。
+  Future<bool> chapterPrev() async {
+    final Future<void> Function()? handler = _onPrevChapter;
+    if (handler == null) return false;
+    try {
+      await handler();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 通知栏「下一章」。
+  Future<bool> chapterNext() async {
+    final Future<void> Function()? handler = _onNextChapter;
+    if (handler == null) return false;
+    try {
+      await handler();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   // ------------------------------------------------------------------ 内部实现
 
   double _engineRate(double multiplier) {
@@ -315,6 +651,12 @@ class TtsService extends ChangeNotifier {
     _tts.setCompletionHandler(_handleComplete);
     _tts.setErrorHandler(_handleError);
     _tts.setProgressHandler(_handleProgress);
+    _registerControlChannel();
+    if (_engine.isNotEmpty) {
+      try {
+        await _tts.setEngine(_engine);
+      } catch (_) {}
+    }
     try {
       await _tts.setLanguage('zh-CN');
     } catch (_) {

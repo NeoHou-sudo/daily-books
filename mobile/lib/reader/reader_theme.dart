@@ -161,8 +161,52 @@ const List<ReaderFont> readerFonts = <ReaderFont>[
   ReaderFont(id: 'sans', label: '无衬线（黑体）', family: 'Noto Sans CJK SC'),
 ];
 
+/// 运行时导入的自定义字体（「导入字体」写入 [registerCustomFont] 的字体）。
+final List<ReaderFont> customFonts = <ReaderFont>[];
+
+/// 导入字体的家族 id → 本机文件路径（写回 `SharedPreferences` 时要带路径）。
+final Map<String, String> customFontPaths = <String, String>{};
+
+/// 取某个导入字体的本机路径；没有记录时返回空串。
+String customFontPath(String fontId) => customFontPaths[fontId] ?? '';
+
+/// `SharedPreferences` 里存导入字体记录的键（JSON 数组 `[{name, path}]`）。
+const String customFontsKey = 'reader_custom_fonts';
+
+/// 用「家族名 + 文件路径」注册一个导入的字体。
+///
+/// 家族名来自文件名去扩展名（导入时用 `FontLoader` 加载的就是这个名），
+/// 界面上显示成「（已导入）名字」。重复注册同一个家族名会被跳过。
+ReaderFont? registerCustomFont(String family, {String? path}) {
+  final String id = 'custom:$family';
+  for (final ReaderFont font in customFonts) {
+    if (font.id == id) return font;
+  }
+  if (path != null && path.isNotEmpty) customFontPaths[id] = path;
+  final ReaderFont font = ReaderFont(
+    id: id,
+    label: '（已导入）$family',
+    family: family,
+  );
+  customFonts.add(font);
+  return font;
+}
+
+/// 清空导入字体列表（主要用于单测里隔离状态）。
+void clearCustomFonts() {
+  customFonts.clear();
+  customFontPaths.clear();
+}
+
+/// 界面 / 正文取字体时统一走这里：预置字体 + 运行时导入字体合并，保持原有顺序。
+List<ReaderFont> readerFontList() {
+  if (customFonts.isEmpty) return readerFonts;
+  final List<ReaderFont> all = <ReaderFont>[...readerFonts, ...customFonts];
+  return all;
+}
+
 ReaderFont readerFontById(String? id) {
-  for (final ReaderFont font in readerFonts) {
+  for (final ReaderFont font in readerFontList()) {
     if (font.id == id) return font;
   }
   return readerFonts.first;
@@ -482,4 +526,137 @@ double _doubleOf(Object? raw, double fallback) {
     return (parsed != null && parsed.isFinite) ? parsed : fallback;
   }
   return fallback;
+}
+
+// ------------------------------------------------------------------ 书内搜索
+
+/// 书内搜索的一个命中结果。
+class BookSearchHit {
+  const BookSearchHit({required this.offset, required this.snippet});
+
+  /// 关键词在正文里的字符偏移。
+  final int offset;
+
+  /// 命中位置前后各 20 字左右的片段（已压缩空白）。
+  final String snippet;
+}
+
+/// 书内搜索的结果上限。
+const int maxSearchResults = 200;
+
+/// 片段里关键词前后各保留多少字。
+const int searchContextChars = 20;
+
+/// 在一整段正文里找关键词，返回命中列表（含片段与偏移），最多 [maxSearchResults] 条。
+///
+/// 纯函数，不依赖 Flutter，便于单测：
+/// - 关键词与正文一律小写比较（英文大小写不敏感）；
+/// - 片段取命中位置前后各 [searchContextChars] 字；
+/// - 找不到关键词 / 空关键词 / 空正文返回空列表，不抛异常。
+List<BookSearchHit> searchTextInBook(
+  String text,
+  String keyword, {
+  int limit = maxSearchResults,
+}) {
+  final String needle = keyword.trim().toLowerCase();
+  final String source = text;
+  if (needle.isEmpty || source.isEmpty || limit <= 0) return const <BookSearchHit>[];
+
+  final String lower = source.toLowerCase();
+  final List<BookSearchHit> hits = <BookSearchHit>[];
+  int from = 0;
+  while (hits.length < limit) {
+    final int pos = lower.indexOf(needle, from);
+    if (pos < 0) break;
+    final int begin = pos < searchContextChars ? 0 : pos - searchContextChars;
+    final int rawEnd = pos + needle.length + searchContextChars;
+    final int end = rawEnd > source.length ? source.length : rawEnd;
+    final String raw =
+        source.substring(begin, end).replaceAll(RegExp(r'\s+'), ' ').trim();
+    hits.add(BookSearchHit(
+      offset: pos,
+      snippet: '${begin > 0 ? '…' : ''}$raw${end < source.length ? '…' : ''}',
+    ));
+    from = pos + needle.length;
+  }
+  return hits;
+}
+
+/// 把命中片段整理成界面上一行显示的形式（去掉多余空白）。
+String formatSearchSnippet(String snippet) =>
+    snippet.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+// ------------------------------------------------------------------ 换源
+
+/// 换源候选：某个书源里搜到的一本同名（或近似）书。
+class SourceSwitchCandidate {
+  const SourceSwitchCandidate({
+    required this.sourceId,
+    required this.sourceName,
+    required this.title,
+    this.author = '',
+    this.bookUrl = '',
+    this.lastChapter = '',
+    this.keyword = '',
+  });
+
+  /// 候选所在书源 id。
+  final String sourceId;
+
+  /// 书源名（界面显示）。
+  final String sourceName;
+
+  /// 书名。
+  final String title;
+
+  final String author;
+
+  /// 书籍详情页地址（换源后写进 `source_url`）。
+  final String bookUrl;
+
+  /// 最新章节（界面显示）。
+  final String lastChapter;
+
+  /// 该候选是用哪个关键词搜到的。
+  final String keyword;
+
+  @override
+  String toString() =>
+      'SourceSwitchCandidate($sourceName / $title / $bookUrl)';
+}
+
+/// 把各书源的搜索结果合并去重成一份换源候选列表。
+///
+/// 纯函数，便于单测：
+/// - 空关键词 / 空结果直接返回空；
+/// - 去重键是「书源 id + 书名」，同一书源下同名只留第一条；
+/// - 书名空的结果丢掉（换源后目录没法打开）；
+/// - 上限 [limit]（默认 50 条）；
+/// - 顺序保持输入顺序（先搜到的源排在前面）。
+List<SourceSwitchCandidate> mergeSourceCandidates(
+  List<List<SourceSwitchCandidate>> perSource, {
+  int limit = 50,
+}) {
+  if (perSource.isEmpty || limit <= 0) return const <SourceSwitchCandidate>[];
+  final List<SourceSwitchCandidate> out = <SourceSwitchCandidate>[];
+  final Set<String> seen = <String>{};
+  for (final List<SourceSwitchCandidate> group in perSource) {
+    for (final SourceSwitchCandidate candidate in group) {
+      if (out.length >= limit) return out;
+      final String title = candidate.title.trim();
+      if (title.isEmpty || candidate.sourceId.trim().isEmpty) continue;
+      final String key = '${candidate.sourceId.trim()}\u0001$title';
+      if (!seen.add(key)) continue;
+      out.add(SourceSwitchCandidate(
+        sourceId: candidate.sourceId.trim(),
+        sourceName: candidate.sourceName.trim(),
+        title: title,
+        author: candidate.author.trim(),
+        bookUrl: candidate.bookUrl.trim(),
+        lastChapter: candidate.lastChapter.trim(),
+        keyword: candidate.keyword,
+      ));
+    }
+  }
+  return out;
 }

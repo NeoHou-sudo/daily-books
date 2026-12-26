@@ -5,7 +5,15 @@
 /// 状态栏与全屏、音量键翻页。所有项改动后立即回写 [ReaderConfig] 并持久化。
 library;
 
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FontLoader;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'reader_theme.dart';
 
@@ -19,6 +27,7 @@ Future<ReaderConfig?> showReaderSettingsSheet(
   BuildContext context, {
   required ReaderConfig config,
   required ReaderPalette palette,
+  void Function()? onFontImported,
 }) {
   return showModalBottomSheet<ReaderConfig>(
     context: context,
@@ -27,15 +36,26 @@ Future<ReaderConfig?> showReaderSettingsSheet(
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
     ),
-    builder: (BuildContext ctx) => _ReaderSettingsSheet(config: config, palette: palette),
+    builder: (BuildContext ctx) => _ReaderSettingsSheet(
+      config: config,
+      palette: palette,
+      onFontImported: onFontImported,
+    ),
   );
 }
 
 class _ReaderSettingsSheet extends StatefulWidget {
-  const _ReaderSettingsSheet({required this.config, required this.palette});
+  const _ReaderSettingsSheet({
+    required this.config,
+    required this.palette,
+    this.onFontImported,
+  });
 
   final ReaderConfig config;
   final ReaderPalette palette;
+
+  /// 导入新字体成功后回调（阅读器重建自绘正文，让新字体生效）。
+  final void Function()? onFontImported;
 
   @override
   State<_ReaderSettingsSheet> createState() => _ReaderSettingsSheetState();
@@ -43,6 +63,10 @@ class _ReaderSettingsSheet extends StatefulWidget {
 
 class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
   late final ReaderConfig _c = widget.config;
+  late final void Function()? _onFontImported = _importFontNotify;
+
+  /// 导入字体成功后回调（阅读器重建自绘正文，让新字体生效）。
+  void _importFontNotify() => widget.onFontImported?.call();
 
   ReaderPalette get _palette => widget.palette;
   Color get _ink => _palette.foreground;
@@ -407,23 +431,59 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
   }
 
   Widget _fontRow() {
+    final List<ReaderFont> fonts = readerFontList();
     return Column(
       children: <Widget>[
         Text('字体', style: TextStyle(fontSize: 13, color: _ink)),
         const SizedBox(height: 6),
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
           children: <Widget>[
-            for (final ReaderFont font in readerFonts)
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: _chip(_c.fontId == font.id, Text(font.label)),
-                ),
+            for (final ReaderFont font in fonts)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: _chip(_c.fontId == font.id, Text(font.label)),
               ),
+            GestureDetector(
+              onTap: _importing ? null : _importFont,
+              child: _chip(
+                false,
+                Text(_importing ? '正在导入…' : '＋ 导入字体'),
+              ),
+            ),
           ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '导入的字体只作用于 TXT 与在线章节；EPUB / PDF 由网页渲染，暂不套用自定义字体。',
+          style: TextStyle(fontSize: 11, color: _muted, height: 1.4),
         ),
       ],
     );
+  }
+
+  bool _importing = false;
+
+  /// 从本机挑一个 .ttf / .otf 文件导入为阅读字体。
+  Future<void> _importFont() async {
+    if (_importing) return;
+    setState(() => _importing = true);
+    try {
+      final String? result = await importReadingFont();
+      if (result != null && mounted) {
+        _c.fontId = 'custom:$result';
+        _onFontImported?.call();
+        setState(() {});
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已导入字体「（已导入）$result」')),
+          );
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
   }
 
   Widget _textColorRow() {
@@ -549,4 +609,100 @@ Color? parseHexColor(String? raw) {
     if (parsed != null) return Color(0xFF000000 | parsed);
   }
   return null;
+}
+
+/// 选一个本机字体文件并注册成阅读字体；返回字体家族名，取消 / 失败返回 `null`。
+///
+/// 家族名用文件名去扩展名（`FontLoader` 注册时用的同一个名）。
+/// 导入记录写到 `SharedPreferences` 的 [customFontsKey]，下次启动时由
+/// [loadSavedCustomFonts] 重新加载。
+Future<String?> importReadingFont() async {
+  try {
+    final XFile? file = await openFile(
+      acceptedTypeGroups: <XTypeGroup>[
+        const XTypeGroup(label: '字体文件', extensions: <String>['ttf', 'otf']),
+      ],
+    );
+    if (file == null) return null;
+    final String name = _fontFamilyName(file.name);
+    if (name.isEmpty) return null;
+
+    final Directory support = await getApplicationSupportDirectory();
+    final Directory fontsDir = Directory('${support.path}/fonts');
+    if (!await fontsDir.exists()) await fontsDir.create(recursive: true);
+    final String targetPath = '${fontsDir.path}/$name.ttf';
+    final File target = File(targetPath);
+    if (!await target.exists()) {
+      await file.saveTo(targetPath);
+    }
+    final Uint8List data = await target.readAsBytes();
+    // 先读一遍字节再注册：文件坏掉时这里会抛异常，界面上表现为「导入失败」。
+    await _loadFontFamily(name, data);
+    registerCustomFont(name, path: targetPath);
+    await _persistCustomFonts();
+    return name;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 把一个字体文件字节注册成家族 [family]。
+Future<void> _loadFontFamily(String family, Uint8List bytes) async {
+  final ByteData byteData = ByteData.sublistView(bytes);
+  await FontLoader(family)
+    ..addFont(Future<ByteData>.value(byteData))
+    ..load();
+}
+
+/// 启动时把上次导入的字体重新加载进引擎（家族名 + 路径来自 [customFontsKey]）。
+Future<void> loadSavedCustomFonts() async {
+  SharedPreferences prefs;
+  try {
+    prefs = await SharedPreferences.getInstance();
+  } catch (_) {
+    return;
+  }
+  final String raw = prefs.getString(customFontsKey) ?? '';
+  if (raw.isEmpty) return;
+  Object? decoded;
+  try {
+    decoded = jsonDecode(raw);
+  } catch (_) {
+    return;
+  }
+  if (decoded is! List) return;
+  for (final Object? entry in decoded) {
+    if (entry is! Map) continue;
+    final String family = '${entry['name'] ?? ''}'.trim();
+    final String path = '${entry['path'] ?? ''}'.trim();
+    if (family.isEmpty || path.isEmpty) continue;
+    final File file = File(path);
+    if (!await file.exists()) continue;
+    try {
+      await _loadFontFamily(family, await file.readAsBytes());
+    } catch (_) {
+      // 单个文件坏掉不影响其它字体。
+    }
+    registerCustomFont(family, path: path);
+  }
+}
+
+/// 把当前导入字体列表写回 `SharedPreferences`。
+Future<void> _persistCustomFonts() async {
+  final SharedPreferences prefs = await SharedPreferences.getInstance();
+  final List<Map<String, String>> records = <Map<String, String>>[
+    for (final ReaderFont font in customFonts)
+      <String, String>{
+        'name': font.family,
+        'path': customFontPath(font.id),
+      },
+  ];
+  await prefs.setString(customFontsKey, jsonEncode(records));
+}
+
+String _fontFamilyName(String fileName) {
+  final String base = fileName.toLowerCase();
+  final int dot = base.lastIndexOf('.');
+  final String stem = dot > 0 ? base.substring(0, dot) : base;
+  return stem.trim();
 }

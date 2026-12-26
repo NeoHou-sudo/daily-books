@@ -112,7 +112,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   ReaderPalette _enginePalette = readerPaletteById('warm');
   double _ttsRate = 1.0;
   String _ttsVoice = '';
+  String _ttsVoiceLocale = '';
+  String _ttsEngine = '';
   bool _ttsAutoNext = true;
+  int _sleepMinutes = 0;
+  Timer? _sleepTickTimer;
 
   // ---------------------------------------------------------------- 书签 / 目录
 
@@ -142,6 +146,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   /// 页脚（时间 + 页码）占的高度，分页时要扣掉，否则最后一行会被压住。
   static const double _footerHeight = 24;
+
+  /// 听书时每一段的字数上限（EPUB / PDF 按页 / 节切片朗读用）。
+  static const int TtsItemMaxLength = 300;
+
+  /// 听书切段时优先在这些标点处断开，避免把一个词读成两半。
+  static final RegExp _ttsBreakChars = RegExp('[\\s，。！？；：、,!?;:）」』"’]');
 
   FocusNode _focusFor(int page) =>
       _pageFocusNodes.putIfAbsent(page, () => FocusNode());
@@ -290,8 +300,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _scrollController.dispose();
     _autoTimer?.cancel();
     _clockTimer?.cancel();
+    _sleepTickTimer?.cancel();
+    _sleepTickTimer = null;
     _progressTimer?.cancel();
     _settingsTimer?.cancel();
+    TtsService.instance.setChapterHandlers(onNext: null, onPrev: null);
     _flushBeforeClose();
     unawaited(_endSession());
     unawaited(_flushSettings());
@@ -382,6 +395,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       } else {
         await _bootLocal();
       }
+      // 通知栏「上一章 / 下一章」交给本阅读器；关闭阅读器时在 dispose 里清空。
+      TtsService.instance.setChapterHandlers(onNext: _ttsGoNextChapter, onPrev: _ttsGoPrevChapter);
       _refreshBattery();
     } catch (error) {
       if (mounted && !_disposed) {
@@ -422,6 +437,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _enginePalette = readerPaletteById(_config.paletteId);
     _ttsRate = _speedFromWpm(_double(settings['tts_rate'], 180));
     _ttsVoice = _text(settings['tts_voice']);
+    _ttsVoiceLocale = _text(settings['tts_voice_locale']);
+    _ttsEngine = _text(settings['tts_engine']);
     _ttsAutoNext = settings['tts_auto_next'] != false;
 
     try {
@@ -429,11 +446,28 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       await tts.setRate(_ttsRate);
       tts.setAutoNext(_ttsAutoNext);
       if (_ttsVoice.isNotEmpty) {
-        await tts.setVoice(_ttsVoice);
+        await tts.setVoice(_ttsVoice, locale: _ttsVoiceLocale);
+      }
+      if (_ttsEngine.isNotEmpty) {
+        await tts.setEngine(_ttsEngine);
       }
     } catch (_) {}
+    _startSleepTick();
     _applyOrientation();
     _applySystemUi();
+  }
+
+  /// 定时关闭的剩余时间每秒刷新一次（只驱动界面重绘，计时本身在 TtsService 里）。
+  void _startSleepTick() {
+    _sleepTickTimer?.cancel();
+    _sleepTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || _disposed) {
+        _sleepTickTimer?.cancel();
+        _sleepTickTimer = null;
+        return;
+      }
+      if (TtsService.instance.sleepTimerRunning) setState(() {});
+    });
   }
 
   Future<void> _loadBookmarks() async {
@@ -1198,6 +1232,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         volumeKey: _config.volumeKey,
       ),
       palette: _palette,
+      // 导入新字体后重排一次分页，让新字体立刻作用在 TXT / 在线章节正文上。
+      onFontImported: () {
+        _paginatorKey = '';
+        if (mounted) setState(() {});
+      },
     );
     if (result != null && mounted) {
       await _applyConfig(result);
@@ -1559,23 +1598,39 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Future<void> _startTts() async {
     if (_isOnline && _chapterLoading) return;
     final TtsService tts = TtsService.instance;
-    final String text = _isOnline
+    String text = _isOnline
         ? _chapterContent.trim()
         : (_isLocalTxt ? _fullText.trim() : '');
+    if (text.isEmpty && (_isLocalEpub || _isLocalPdf)) {
+      // EPUB / PDF 由 WebView 渲染，正文在页面里；取当前节 / 当前页的纯文本朗读。
+      final String scope = _isLocalEpub ? '当前节' : '当前页';
+      _showSnack('正在提取$scope文字…');
+      try {
+        text = _isLocalEpub
+            ? await _epubKey.currentState?.currentText() ?? ''
+            : await _pdfKey.currentState?.currentText() ?? '';
+      } catch (_) {
+        text = '';
+      }
+      if (!mounted || _disposed) return;
+      text = text.trim();
+    }
     if (text.isEmpty) {
+      final String scope = _isLocalEpub ? '节' : '页';
       if (_isLocalTxt || _isOnline) {
         _showSnack('当前章节没有可朗读的正文');
       } else {
-        _showSnack('EPUB / PDF 暂不支持朗读，请在 TXT 或在线章节中使用');
+        _showSnack('当前$scope没有取到可读文字');
       }
       return;
     }
     await tts.setRate(_ttsRate);
     tts.setAutoNext(_ttsAutoNext);
     if (_ttsVoice.isNotEmpty) {
-      await tts.setVoice(_ttsVoice);
+      await tts.setVoice(_ttsVoice, locale: _ttsVoiceLocale);
     }
     if (_disposed || !mounted) return;
+    TtsService.instance.setChapterHandlers(onNext: _ttsGoNextChapter, onPrev: _ttsGoPrevChapter);
     if (_isOnline) {
       final TtsItem item = TtsItem(
         chapterIndex: _chapterIndex,
@@ -1584,6 +1639,26 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       );
       await tts.speakQueue(<TtsItem>[item],
           autoNext: _ttsAutoNext, onChapterEnd: _ttsLoadNextChapter);
+    } else if (_isLocalEpub || _isLocalPdf) {
+      // 按段落切成 ≤300 字一段，读完一段自动取下一页 / 下一节继续读。
+      final List<TtsItem> items = _splitTtsItems(text, title: _currentChapterLabel);
+      final int count = items.length;
+      await tts.speakQueue(<TtsItem>[items.first],
+          autoNext: true, onChapterEnd: (int finishedIndex, TtsItem finished) async {
+        if (_disposed) return null;
+        if (finishedIndex + 1 < count) {
+          final TtsItem next = items[finishedIndex + 1];
+          return TtsItem(chapterIndex: next.chapterIndex, title: next.title, text: next.text);
+        }
+        // 本页 / 本节读完 → 翻到下一页继续取文字。
+        final String nextText = _isLocalEpub
+            ? await _advanceEpubAndRead()
+            : await _advancePdfAndRead();
+        if (_disposed || nextText.trim().isEmpty) return null;
+        final List<TtsItem> page = _splitTtsItems(nextText, title: _currentChapterLabel);
+        if (page.isEmpty) return null;
+        return TtsItem(chapterIndex: 0, title: page.first.title, text: page.first.text);
+      });
     } else {
       final TtsItem item = TtsItem(
         chapterIndex: 0,
@@ -1591,6 +1666,96 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         text: text,
       );
       await tts.speakQueue(<TtsItem>[item], autoNext: false);
+    }
+  }
+
+  /// 把一段正文按段落切成 ≤[TtsItemMaxLength] 字的朗读项。
+  List<TtsItem> _splitTtsItems(String text, {String title = ''}) {
+    final List<String> parts = splitParagraphs(text);
+    final List<TtsItem> items = <TtsItem>[];
+    String buffer = '';
+    int index = 0;
+    String _push(String piece) {
+      buffer += piece;
+      if (buffer.length >= TtsItemMaxLength) {
+        int cut = buffer.length;
+        for (int i = TtsItemMaxLength; i > 0 && cut < buffer.length; i--) {
+          final String ch = buffer[i];
+          if (_ttsBreakChars.hasMatch(ch)) {
+            cut = i + 1;
+            break;
+          }
+        }
+        final String chunk = buffer.substring(0, cut);
+        buffer = buffer.substring(cut).trim();
+        items.add(TtsItem(
+          chapterIndex: index,
+          title: index == 0 ? title : '$title（第 ${index + 1} 段）',
+          text: chunk,
+        ));
+        index++;
+      }
+      return buffer;
+    }
+
+    for (final String part in parts) {
+      final String piece = part.isEmpty ? '' : (buffer.isEmpty ? part : '\n$part');
+      buffer = _push(piece);
+    }
+    if (buffer.trim().isNotEmpty) {
+      items.add(TtsItem(chapterIndex: index, title: title, text: buffer.trim()));
+    }
+    return items;
+  }
+
+  /// EPUB 听书：翻到下一节并取该节文字。
+  Future<String> _advanceEpubAndRead() async {
+    final EpubReaderViewState? state = _epubKey.currentState;
+    if (state == null) return '';
+    await state.nextPage();
+    // 页面切换需要一点时间渲染，等 relocated 事件落定后再取文本。
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    if (_disposed) return '';
+    try {
+      return await state.currentText();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// PDF 听书：翻到下一页并取该页文字。
+  Future<String> _advancePdfAndRead() async {
+    final PdfReaderViewState? state = _pdfKey.currentState;
+    if (state == null) return '';
+    await state.nextPage();
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (_disposed) return '';
+    try {
+      return await state.currentText();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 通知栏「下一章」：在线书切下一章，本地书翻下一页 / 下一节。
+  Future<void> _ttsGoNextChapter() async {
+    if (_disposed) return;
+    if (_isOnline) {
+      await _goChapter(1);
+    } else if (_isLocalTxt) {
+      _nextPage();
+    } else {
+      _nextPage();
+    }
+  }
+
+  /// 通知栏「上一章」。
+  Future<void> _ttsGoPrevChapter() async {
+    if (_disposed) return;
+    if (_isOnline) {
+      await _goChapter(-1);
+    } else {
+      _prevPage();
     }
   }
 
@@ -1630,12 +1795,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (state == TtsState.idle) {
       if (_isOnline) return '可朗读当前章';
       if (_isLocalTxt) return '可朗读全文';
-      return 'EPUB/PDF 暂不支持朗读';
+      return '可朗读当前${_isLocalEpub ? '节' : '页'}';
     }
     final String title = tts.currentTitle;
     final int pct = (tts.progress * 100).round().clamp(0, 100).toInt();
     final String prefix = state == TtsState.paused ? '已暂停' : '朗读中';
-    return title.isEmpty ? '$prefix $pct%' : '$prefix · $title $pct%';
+    final String head = title.isEmpty ? '$prefix $pct%' : '$prefix · $title $pct%';
+    final String sleep = tts.sleepTimerText;
+    return sleep.isEmpty ? head : '$head · $sleep';
   }
 
   // ---------------------------------------------------------------- 自动阅读
@@ -2253,6 +2420,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         value: 'shelf',
         child: Text('加入书架'),
       ));
+      items.add(const PopupMenuItem<String>(
+        value: 'switch_source',
+        child: Text('换源'),
+      ));
     }
     final String? picked = await showMenu<String>(
       context: context,
@@ -2269,6 +2440,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         await _openSettings();
       case 'shelf':
         await _addToShelf();
+      case 'switch_source':
+        await _openSourceSwitch();
     }
   }
 
@@ -2289,6 +2462,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         },
       ),
       _ToolButton(Icons.settings, '设置', _openSettings),
+      _ToolButton(Icons.search, '搜索', _openSearchPanel),
     ];
     return Container(
       decoration: BoxDecoration(
@@ -2329,6 +2503,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   Future<void> _openTtsPanel() async {
     final TtsService tts = TtsService.instance;
+    final String sleepText = tts.sleepTimerText;
     final List<PopupMenuEntry<String>> items = <PopupMenuEntry<String>>[
       const PopupMenuItem<String>(value: 'play', child: Text('播放当前章')),
       const PopupMenuItem<String>(value: 'pause', child: Text('暂停')),
@@ -2337,6 +2512,15 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       PopupMenuItem<String>(
         value: 'auto',
         child: Text(_ttsAutoNext ? '自动下一章：开' : '自动下一章：关'),
+      ),
+      PopupMenuItem<String>(
+        value: 'voice',
+        child: Text('音色${_ttsVoice.isNotEmpty ? '：$_ttsVoice' : ''}'),
+      ),
+      const PopupMenuItem<String>(value: 'engine', child: Text('朗读引擎')),
+      PopupMenuItem<String>(
+        value: 'sleep',
+        child: Text(sleepText.isEmpty ? '定时关闭' : '定时关闭：$sleepText'),
       ),
     ];
     final String? picked = await showMenu<String>(
@@ -2358,8 +2542,282 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         _ttsAutoNext = !_ttsAutoNext;
         tts.setAutoNext(_ttsAutoNext);
         _queueSettings(<String, dynamic>{'tts_auto_next': _ttsAutoNext});
+      case 'voice':
+        await _openVoiceSheet();
+      case 'engine':
+        await _openEngineSheet();
+      case 'sleep':
+        await _openSleepSheet();
     }
   }
+
+  /// 音色选择：列出本机中文音色，选中后持久化 `tts_voice` / `tts_voice_locale`。
+  Future<void> _openVoiceSheet() async {
+    final TtsService tts = TtsService.instance;
+    final List<TtsVoiceInfo> voices = await tts.availableVoices(chineseOnly: true);
+    if (!mounted) return;
+    if (voices.isEmpty) {
+      _showSnack('本机没有可用的中文音色（请在系统设置里安装中文语音包）');
+      return;
+    }
+    final String hint = voices.length == 1
+        ? '本机只提供 1 种中文音色'
+        : '共 ${voices.length} 种中文音色';
+    final TtsVoiceInfo? pickedVoice = await showModalBottomSheet<TtsVoiceInfo>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _palette.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext ctx) => _TtsListSheet(
+        palette: _palette,
+        title: '选择音色',
+        hint: hint,
+        labels: <String>[for (final TtsVoiceInfo v in voices) v.display],
+        subLabels: <String>[for (final TtsVoiceInfo v in voices) v.locale],
+        selected: <int>[
+          for (int i = 0; i < voices.length; i++)
+            if (voices[i].name == _ttsVoice) i
+        ],
+        onPick: (int index) => Navigator.of(ctx).pop(voices[index]),
+      ),
+    );
+    if (pickedVoice == null || !mounted) return;
+    final bool ok = await tts.setVoiceById(pickedVoice.name, pickedVoice.locale);
+    if (!ok) {
+      _showSnack('切换音色失败，已保留原音色');
+      return;
+    }
+    _ttsVoice = pickedVoice.name;
+    _ttsVoiceLocale = pickedVoice.locale;
+    _queueSettings(<String, dynamic>{
+      'tts_voice': pickedVoice.name,
+      'tts_voice_locale': pickedVoice.locale,
+    });
+    _showSnack('已切换音色：${pickedVoice.display}');
+    if (mounted) setState(() {});
+  }
+
+  /// 朗读引擎选择：列表里第一项是「系统默认」。
+  Future<void> _openEngineSheet() async {
+    final TtsService tts = TtsService.instance;
+    final List<TtsEngineInfo> engines = await tts.availableEngines();
+    if (!mounted) return;
+    if (engines.length <= 1) {
+      _showSnack('本机只有一个朗读引擎（系统默认）');
+      return;
+    }
+    final TtsEngineInfo? pickedEngine = await showModalBottomSheet<TtsEngineInfo>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _palette.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext ctx) => _TtsListSheet(
+        palette: _palette,
+        title: '选择朗读引擎',
+        hint: '切换引擎后需要重新点「播放当前章」才生效',
+        labels: <String>[
+          for (final TtsEngineInfo e in engines)
+            e.packageName.isEmpty ? '系统默认' : e.display
+        ],
+        subLabels: <String>[
+          for (final TtsEngineInfo e in engines)
+            e.packageName.isEmpty ? '' : '包名：${e.packageName}'
+        ],
+        selected: <int>[
+          for (int i = 0; i < engines.length; i++)
+            if (engines[i].id == _ttsEngine) i
+        ],
+        onPick: (int index) => Navigator.of(ctx).pop(engines[index]),
+      ),
+    );
+    if (pickedEngine == null || !mounted) return;
+    final bool ok = await tts.setEngine(pickedEngine.id);
+    if (!ok) {
+      _showSnack('切换引擎失败，已保留原引擎');
+      return;
+    }
+    _ttsEngine = pickedEngine.id;
+    _queueSettings(<String, dynamic>{'tts_engine': pickedEngine.id});
+    _showSnack(pickedEngine.id.isEmpty
+        ? '已切回系统默认朗读引擎'
+        : '已切换朗读引擎：${pickedEngine.display}');
+    if (mounted) setState(() {});
+  }
+
+  /// 定时关闭：关闭 / 15 / 30 / 60 / 90 分钟。
+  Future<void> _openSleepSheet() async {
+    final List<int> options = <int>[0, 15, 30, 60, 90];
+    final int? picked = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _palette.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext ctx) => _TtsListSheet(
+        palette: _palette,
+        title: '定时关闭',
+        hint: '到点后自动停止朗读。计时在 App 进程内进行，进程被系统杀掉会失效。',
+        labels: <String>[
+          for (final int m in options) (m == 0 ? '关闭' : '$m 分钟'),
+        ],
+        subLabels: <String>[
+          for (final int m in options)
+            (m == 0 ? (TtsService.instance.sleepTimerText.isEmpty ? '' : '当前：${TtsService.instance.sleepTimerText}') : '')
+        ],
+        selected: <int>[
+          for (int i = 0; i < options.length; i++)
+            if (options[i] == _sleepMinutes) i
+        ],
+        onPick: (int index) => Navigator.of(ctx).pop(options[index]),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final TtsService tts = TtsService.instance;
+    _sleepMinutes = picked;
+    if (picked == 0) {
+      tts.cancelSleepTimer();
+      _showSnack('已关闭定时停止');
+    } else {
+      tts.startSleepTimer(Duration(minutes: picked));
+      _showSnack('${picked} 分钟后自动停止朗读');
+    }
+    if (mounted) setState(() {});
+  }
+
+  // ---------------------------------------------------------------- 书内搜索
+
+  /// 打开搜索面板：TXT 搜整本、在线书搜当前章、EPUB / PDF 搜当前节 / 页。
+  Future<void> _openSearchPanel() async {
+    final String scope = _searchScopeLabel();
+    final List<BookSearchHit>? result = await showModalBottomSheet<List<BookSearchHit>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _palette.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext ctx) => _BookSearchSheet(
+        palette: _palette,
+        scope: scope,
+        onSearch: (String keyword) async {
+          final List<BookSearchHit> hits = await _runBookSearch(keyword);
+          if (ctx.mounted) Navigator.of(ctx).pop(hits);
+          return null;
+        },
+      ),
+    );
+    if (result == null || !mounted) return;
+    if (result.isEmpty) {
+      _showSnack('没搜到相关内容');
+      return;
+    }
+    // 列表已经弹完，这里把命中列表重新放进一个结果面板，方便逐条点跳转。
+    await _showSearchResults(result);
+  }
+
+  String _searchScopeLabel() {
+    if (_isLocalTxt) return 'TXT：搜整本';
+    if (_isOnline) return '在线书：只搜已加载的当前章';
+    if (_isLocalEpub) return 'EPUB：只搜当前节';
+    if (_isLocalPdf) return 'PDF：只搜当前页';
+    return '只搜已加载的内容';
+  }
+
+  /// 按当前阅读模式执行一次搜索，返回命中列表。
+  Future<List<BookSearchHit>> _runBookSearch(String keyword) async {
+    final String word = keyword.trim();
+    if (word.isEmpty) return const <BookSearchHit>[];
+    if (_isLocalEpub || _isLocalPdf) {
+      // WebView 里的文本：用页面的 searchText（最多 20 条）。
+      final List<ReaderSearchHit> hits = _isLocalEpub
+          ? await _epubKey.currentState?.searchText(word) ?? const <ReaderSearchHit>[]
+          : await _pdfKey.currentState?.searchText(word) ?? const <ReaderSearchHit>[];
+      return <BookSearchHit>[
+        for (final ReaderSearchHit hit in hits)
+          BookSearchHit(offset: hit.index, snippet: hit.snippet),
+      ];
+    }
+    if (_isOnline) {
+      // 在线书只搜已加载的当前章正文（不额外发请求）。
+      return _labelHits(searchTextInBook(_chapterContent, word));
+    }
+    if (_isLocalTxt) {
+      return _labelHits(searchTextInBook(_fullText, word));
+    }
+    return const <BookSearchHit>[];
+  }
+
+  /// 取某段正文里偏移 [offset] 所属的章节名（TXT 用目录切章结果）。
+  String _chapterTitleForOffset(int offset) {
+    if (_isLocalTxt && _txtChapters.isNotEmpty) {
+      final int idx = chapterIndexOf(_txtChapters, offset);
+      return _txtChapters[idx].title;
+    }
+    return _bookTitle;
+  }
+
+  /// 给命中列表补上章节名，界面上一行就能看出这是哪一章的命中。
+  List<BookSearchHit> _labelHits(List<BookSearchHit> hits) => <BookSearchHit>[
+        for (final BookSearchHit hit in hits)
+          BookSearchHit(
+            offset: hit.offset,
+            snippet: '${_chapterTitleForOffset(hit.offset)}：${hit.snippet}',
+          ),
+      ];
+
+  /// 把命中列表弹成结果面板，点一条就跳过去。
+  Future<void> _showSearchResults(List<BookSearchHit> hits) async {
+    final int? selected = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _palette.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext ctx) => _BookSearchResultSheet(
+        palette: _palette,
+        scope: _searchScopeLabel(),
+        snippets: <String>[for (final BookSearchHit h in hits) h.snippet],
+        onPick: (int index) => Navigator.of(ctx).pop(index),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    if (selected < 0 || selected >= hits.length) return;
+    _jumpToSearchHit(hits[selected]);
+  }
+
+  /// 跳到某个命中位置：TXT 用分页定位；在线书切到该章；EPUB / PDF 用现有 goTo。
+  void _jumpToSearchHit(BookSearchHit hit) {
+    if (_isLocalTxt) {
+      final TxtPaginator? p = _paginator;
+      if (p == null || p.pageCount == 0) return;
+      final int page = p.getPageForOffset(hit.offset);
+      setState(() {
+        _pageIndex = page;
+        _pendingAnchor = p.pageAt(page).start;
+        _txtOffset = p.pageAt(page).start;
+      });
+      _scheduleProgress(_currentProgressParams(), immediate: true);
+      return;
+    }
+    if (_isOnline) {
+      _pendingScrollPercent = hit.offset > 0 && _chapterContent.isNotEmpty
+          ? (hit.offset / _chapterContent.length).clamp(0.0, 1.0)
+          : 0.0;
+      setState(() {});
+      _scheduleProgress(_currentProgressParams());
+      return;
+    }
+    // EPUB / PDF 的命中偏移是章节 / 页内偏移，这里只提示当前已在该节 / 页。
+    _showSnack('已定位到该处（同一节 / 页内）');
+  }
+
+  // ---------------------------------------------------------------- 换源
 
   void _cycleTtsRate() {
     const List<double> options = <double>[0.75, 1.0, 1.25, 1.5, 2.0];
@@ -2377,6 +2835,200 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     unawaited(TtsService.instance.setRate(next));
     _queueSettings(<String, dynamic>{'tts_rate': (next * 180).roundToDouble()});
     if (mounted) setState(() {});
+  }
+
+  // ----------------------------------------------------------- 换源（更多菜单）
+
+  /// 换源：用当前书名在已启用的前 5 个书源里搜，合并去重后弹列表。
+  Future<void> _openSourceSwitch() async {
+    final String title = _bookTitle.isNotEmpty ? _bookTitle : _headerTitle;
+    if (title.isEmpty) {
+      _showSnack('没有可用的书名，无法换源');
+      return;
+    }
+    final List<Map<String, dynamic>> sources = await _enabledSources();
+    if (!mounted) return;
+    if (sources.isEmpty) {
+      _showSnack('没有已启用的书源');
+      return;
+    }
+    // 一次只查前 5 个源，每个源限时 15 秒，避免卡死。
+    final List<Map<String, dynamic>> targets = sources.length > 5
+        ? sources.sublist(0, 5)
+        : sources;
+    _showSnack('正在搜索 ${targets.length} 个书源…');
+    final List<List<SourceSwitchCandidate>> perSource = <List<SourceSwitchCandidate>>[
+      for (final Map<String, dynamic> source in targets)
+        await _searchOneSource(source, title),
+    ];
+    if (!mounted) return;
+    final List<SourceSwitchCandidate> candidates =
+        mergeSourceCandidates(perSource);
+    if (candidates.isEmpty) {
+      _showSnack('这些书源里没搜到「$title」');
+      return;
+    }
+    await _pickSourceCandidate(candidates);
+  }
+
+  /// 取已启用的书源列表（只留 id / 名，失败静默返回空）。
+  Future<List<Map<String, dynamic>>> _enabledSources() async {
+    try {
+      final Map<String, dynamic> res = await widget.bridge.call('sources.list');
+      if (res['ok'] != true || res['items'] is! List) return const <Map<String, dynamic>>[];
+      final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+      for (final Object? raw in res['items'] as List<dynamic>) {
+        if (raw is! Map) continue;
+        final Map<String, dynamic> item = _asMap(raw);
+        if (item['enabled'] == false) continue;
+        final String id = _text(item['id']);
+        if (id.isEmpty) continue;
+        out.add(<String, dynamic>{
+          'id': id,
+          'name': _text(item['name'], fallback: id),
+        });
+      }
+      return out;
+    } catch (_) {
+      return const <Map<String, dynamic>>[];
+    }
+  }
+
+  /// 在单个书源里搜书名，最多取前 5 条；失败静默返回空。
+  Future<List<SourceSwitchCandidate>> _searchOneSource(
+    Map<String, dynamic> source,
+    String keyword,
+  ) async {
+    final String sid = _text(source['id']);
+    final String sname = _text(source['name'], fallback: sid);
+    try {
+      final Map<String, dynamic> res = await widget.bridge.call(
+        'sources.search',
+        <String, dynamic>{'source_id': sid, 'keyword': keyword},
+      ).timeout(const Duration(seconds: 15));
+      if (res['ok'] != true || res['items'] is! List) {
+        return const <SourceSwitchCandidate>[];
+      }
+      final List<SourceSwitchCandidate> out = <SourceSwitchCandidate>[];
+      for (final Object? raw in res['items'] as List<dynamic>) {
+        if (out.length >= 5) break;
+        if (raw is! Map) continue;
+        final Map<String, dynamic> item = _asMap(raw);
+        final String bookTitle = _text(item['title']);
+        if (bookTitle.isEmpty) continue;
+        out.add(SourceSwitchCandidate(
+          sourceId: sid,
+          sourceName: sname,
+          title: bookTitle,
+          author: _text(item['author']),
+          bookUrl: _text(item['book_url']),
+          lastChapter: _text(item['last_chapter']),
+          keyword: keyword,
+        ));
+      }
+      return out;
+    } catch (_) {
+      // 单源超时 / 失败都静默跳过。
+      return const <SourceSwitchCandidate>[];
+    }
+  }
+
+  /// 换源候选列表：选一个后写回书架条目并重新从第 1 章开始。
+  Future<void> _pickSourceCandidate(List<SourceSwitchCandidate> candidates) async {
+    final SourceSwitchCandidate? picked = await showModalBottomSheet<SourceSwitchCandidate>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _palette.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext ctx) => _BookSearchResultSheet(
+        palette: _palette,
+        scope: '在 ${candidates.length} 个书源里找到 ${candidates.length} 本',
+        snippets: <String>[
+          for (final SourceSwitchCandidate c in candidates)
+            '${c.title}${c.author.isEmpty ? '' : ' · ${c.author}'}'
+                '${c.lastChapter.isEmpty ? '' : ' · ${c.lastChapter}'}\n来源：${c.sourceName}',
+        ],
+        onPick: (int index) => Navigator.of(ctx).pop(candidates[index]),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _applySourceSwitch(picked);
+  }
+
+  /// 把选中的换源候选写进书架，然后重新加载目录、从第 1 章开始。
+  Future<void> _applySourceSwitch(SourceSwitchCandidate candidate) async {
+    final int? id = _bookId;
+    if (id == null || id <= 0) {
+      _showSnack('这本书还没加入书架，无法换源');
+      return;
+    }
+    final Map<String, dynamic> patch = <String, dynamic>{
+      'id': id,
+      'source_id': candidate.sourceId,
+      'source_url': candidate.bookUrl,
+    };
+    if (candidate.title.isNotEmpty) patch['title'] = candidate.title;
+    if (candidate.author.isNotEmpty) patch['author'] = candidate.author;
+    try {
+      final Map<String, dynamic> res =
+          await widget.bridge.call('bookshelf.update', patch);
+      if (res['ok'] != true) {
+        _showSnack('换源失败：${_text(res['error'], fallback: '未知错误')}');
+        return;
+      }
+    } catch (error) {
+      _showSnack('换源失败：$error');
+      return;
+    }
+    // 重新加载：切到新书源 / 新地址，从第 1 章开始。
+    _sourceId = candidate.sourceId;
+    _bookUrl = candidate.bookUrl;
+    _bookTitle = candidate.title.isNotEmpty ? candidate.title : _bookTitle;
+    _bookAuthor = candidate.author.isNotEmpty ? candidate.author : _bookAuthor;
+    _chapterTitles.clear();
+    _tocLoaded = false;
+    _tocLoading = false;
+    _chapterContent = '';
+    _chapterTitle = '';
+    _chapterNextUrl = '';
+    _chapterIndex = 0;
+    _chapterPercent = 0;
+    _totalChapters = 0;
+    _requestedChapter = 0;
+    if (mounted) {
+      setState(() => _loading = true);
+    }
+    unawaited(_reloadAfterSourceSwitch());
+  }
+
+  /// 换源后重新拉目录与第一章（等价于在线模式重开一次）。
+  Future<void> _reloadAfterSourceSwitch() async {
+    try {
+      await _loadToc();
+      if (!mounted || _disposed) return;
+      final _ChapterData? data = await _fetchChapter(0);
+      if (!mounted || _disposed) return;
+      if (data == null) {
+        setState(() {
+          _loading = false;
+          _error = '换源后加载失败：${_lastFetchError.isEmpty ? '未知错误' : _lastFetchError}';
+        });
+        return;
+      }
+      _applyChapter(data, scrollPercent: 0);
+      setState(() => _loading = false);
+      _scheduleProgress(_onlineProgressParams(), immediate: true);
+      _showSnack('已换源：${data.title}');
+    } catch (error) {
+      if (mounted && !_disposed) {
+        setState(() {
+          _loading = false;
+          _error = '换源后加载失败：$error';
+        });
+      }
+    }
   }
 
   /// 亮度遮罩（只覆盖阅读内容区，不遮挡菜单）。
@@ -2579,9 +3231,324 @@ class _BookmarkSheet extends StatelessWidget {
   }
 }
 
-// ------------------------------------------------------------------ 工具函数
+/// 听书面板的通用底部列表（音色 / 朗读引擎 / 定时关闭共用）。
+class _TtsListSheet extends StatelessWidget {
+  const _TtsListSheet({
+    required this.palette,
+    required this.title,
+    required this.labels,
+    required this.onPick,
+    this.hint = '',
+    this.subLabels = const <String>[],
+    this.selected = const <int>[],
+  });
 
-/// 音量键监听器：用 `RawKeyboard` 的 key 事件实现音量键翻页，不新增依赖。
+  final ReaderPalette palette;
+  final String title;
+  final String hint;
+  final List<String> labels;
+  final List<String> subLabels;
+  final List<int> selected;
+  final void Function(int index) onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final double bottom = MediaQuery.of(context).padding.bottom;
+    return DraggableScrollableSheet(
+      initialChildSize: 0.55,
+      minChildSize: 0.3,
+      maxChildSize: 0.9,
+      expand: false,
+      builder: (BuildContext ctx, ScrollController scrollController) {
+        return Column(
+          children: <Widget>[
+            Center(
+              child: Container(
+                width: 38,
+                height: 4,
+                margin: const EdgeInsets.only(top: 8, bottom: 4),
+                decoration: BoxDecoration(
+                  color: palette.border,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+              child: Row(
+                children: <Widget>[
+                  Text(title,
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w700, color: palette.foreground)),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text('关闭', style: TextStyle(color: palette.muted, fontSize: 13)),
+                  ),
+                ],
+              ),
+            ),
+            if (hint.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
+                child: Text(hint,
+                    style: TextStyle(fontSize: 11.5, color: palette.muted, height: 1.4)),
+              ),
+            Expanded(
+              child: ListView.builder(
+                controller: scrollController,
+                itemCount: labels.length,
+                itemBuilder: (BuildContext ctx, int i) {
+                  final bool isPicked = selected.contains(i);
+                  final String sub =
+                      i < subLabels.length && subLabels[i].isNotEmpty ? subLabels[i] : '';
+                  return InkWell(
+                    onTap: () => onPick(i),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                      decoration: BoxDecoration(
+                        border: Border(bottom: BorderSide(color: palette.border)),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(labels[i],
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 13.5, color: palette.foreground)),
+                                if (sub.isNotEmpty)
+                                  Text(sub,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 11.5, color: palette.muted)),
+                              ],
+                            ),
+                          ),
+                          Icon(
+                            isPicked ? Icons.radio_button_checked : Icons.radio_button_off,
+                            size: 20,
+                            color: isPicked ? palette.foreground : palette.muted,
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            SizedBox(height: bottom),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 书内搜索面板：输入关键词 → 搜索 → 返回命中列表。
+class _BookSearchSheet extends StatefulWidget {
+  const _BookSearchSheet({
+    required this.palette,
+    required this.scope,
+    required this.onSearch,
+  });
+
+  final ReaderPalette palette;
+  final String scope;
+  final Future<List<BookSearchHit>?> Function(String keyword) onSearch;
+
+  @override
+  State<_BookSearchSheet> createState() => _BookSearchSheetState();
+}
+
+class _BookSearchSheetState extends State<_BookSearchSheet> {
+  final TextEditingController _controller = TextEditingController();
+  bool _searching = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Color get _ink => widget.palette.foreground;
+  Color get _muted => widget.palette.muted;
+  Color get _line => widget.palette.border;
+  Color get _surface => widget.palette.background;
+
+  @override
+  Widget build(BuildContext context) {
+    final double bottom = MediaQuery.of(context).padding.bottom;
+    // 输入框自动聚焦会弹出键盘：把面板整体抬到键盘上方，否则面板被键盘盖住看不见。
+    final double keyboard = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 10, 16, 12 + bottom + keyboard),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Text('书内搜索',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _ink)),
+              const Spacer(),
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: Text('关闭', style: TextStyle(color: _muted, fontSize: 13)),
+              ),
+            ],
+          ),
+          Text('只搜已加载的内容（${widget.scope}）',
+              style: TextStyle(fontSize: 11.5, color: _muted, height: 1.4)),
+          const SizedBox(height: 10),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Container(
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: _surface,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: _line),
+                  ),
+                  child: TextField(
+                    controller: _controller,
+                    autofocus: true,
+                    style: TextStyle(fontSize: 13.5, color: _ink),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12),
+                      border: InputBorder.none,
+                    ),
+                    onSubmitted: (String value) => _doSearch(value),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 88,
+                height: 40,
+                child: FilledButton(
+                  onPressed: _searching ? null : () => _doSearch(_controller.text),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: _ink,
+                    foregroundColor: _surface,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  child: Text(_searching ? '搜索中' : '搜索',
+                      style: const TextStyle(fontSize: 13)),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _doSearch(String keyword) async {
+    final String word = keyword.trim();
+    if (word.isEmpty) return;
+    setState(() => _searching = true);
+    try {
+      final List<BookSearchHit>? hits = await widget.onSearch(word);
+      if (!mounted || hits == null) return;
+      Navigator.of(context).pop(hits);
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+}
+
+/// 搜索结果 / 换源候选的结果列表：每条一行，点一条回传下标。
+class _BookSearchResultSheet extends StatelessWidget {
+  const _BookSearchResultSheet({
+    required this.palette,
+    required this.scope,
+    required this.snippets,
+    required this.onPick,
+  });
+
+  final ReaderPalette palette;
+  final String scope;
+  final List<String> snippets;
+  final void Function(int index) onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final double bottom = MediaQuery.of(context).padding.bottom;
+    return DraggableScrollableSheet(
+      initialChildSize: 0.62,
+      minChildSize: 0.32,
+      maxChildSize: 0.92,
+      expand: false,
+      builder: (BuildContext ctx, ScrollController scrollController) {
+        return Column(
+          children: <Widget>[
+            Center(
+              child: Container(
+                width: 38,
+                height: 4,
+                margin: const EdgeInsets.only(top: 8, bottom: 4),
+                decoration: BoxDecoration(
+                  color: palette.border,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    snippets.isEmpty ? '没有结果' : '共 ${snippets.length} 条结果',
+                    style: TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w700, color: palette.foreground),
+                  ),
+                  Text(scope, style: TextStyle(fontSize: 11.5, color: palette.muted)),
+                ],
+              ),
+            ),
+            Expanded(
+              child: snippets.isEmpty
+                  ? const SizedBox.shrink()
+                  : ListView.builder(
+                      controller: scrollController,
+                      itemCount: snippets.length,
+                      itemBuilder: (BuildContext ctx, int i) {
+                        return InkWell(
+                          onTap: () => onPick(i),
+                          child: Container(
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            decoration: BoxDecoration(
+                              border: Border(bottom: BorderSide(color: palette.border)),
+                            ),
+                            child: Text(
+                              snippets[i],
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: 13, color: palette.foreground, height: 1.45),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            SizedBox(height: bottom),
+          ],
+        );
+      },
+    );
+  }
+}
+
+// ------------------------------------------------------------------ 工具函数/// 音量键监听器：用 `RawKeyboard` 的 key 事件实现音量键翻页，不新增依赖。
 ///
 /// Android 的音量键走系统音量事件，Flutter 的 `RawKeyEvent` 只能拿到
 /// `audioVolumeUp` / `audioVolumeDown` 的逻辑键（若系统未拦截）。

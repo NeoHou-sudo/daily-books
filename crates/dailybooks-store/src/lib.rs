@@ -23,7 +23,10 @@ pub mod bookshelf;
 pub mod bundle;
 pub mod crypto;
 pub mod door_state;
+pub mod douban_content;
+pub mod owned;
 pub mod providers;
+pub mod search_history;
 pub mod secrets;
 pub mod settings;
 pub mod sources;
@@ -33,7 +36,10 @@ pub use bookshelf::*;
 pub use bundle::*;
 pub use crypto::{decrypt, encrypt, mask, mask_secret};
 pub use door_state::{get_state, set_state};
+pub use douban_content::*;
+pub use owned::*;
 pub use providers::*;
+pub use search_history::*;
 pub use secrets::{
     delete_secret, get_secret, get_secret_with_key, has_secret, list_secret_names, set_secret,
     set_secret_with_key,
@@ -254,9 +260,7 @@ mod tests {
         ] {
             let n: i64 = conn
                 .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"
-                    ),
+                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
                     [column],
                     |r| r.get(0),
                 )
@@ -273,12 +277,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1, "应建 achievements 表");
-        conn.execute("INSERT INTO achievements(id, unlocked_at) VALUES('books_1', 100.0)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO achievements(id, unlocked_at) VALUES('books_1', 100.0)",
+            [],
+        )
+        .unwrap();
         let unlocked_at: f64 = conn
-            .query_row("SELECT unlocked_at FROM achievements WHERE id = ?1", ["books_1"], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT unlocked_at FROM achievements WHERE id = ?1",
+                ["books_1"],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(unlocked_at, 100.0, "成就应能读写");
     }
@@ -290,9 +299,13 @@ mod tests {
         // 用 open 明确指定嵌套路径，验证父目录由调用方负责；default_conn 走 config::db_path
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let conn = open(&path).unwrap();
-        let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(fk, 1);
-        let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(journal.to_ascii_lowercase(), "wal", "文件库应启用 WAL");
         let timeout: i64 = conn
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
@@ -302,9 +315,11 @@ mod tests {
 
         let conn = default_conn().unwrap();
         let version: String = conn
-            .query_row("SELECT value FROM schema_meta WHERE key='version'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='version'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(version, dailybooks_core::schema::SCHEMA_VERSION);
         assert!(dailybooks_core::config::db_path().exists());

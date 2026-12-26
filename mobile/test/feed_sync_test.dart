@@ -1,0 +1,202 @@
+import 'package:daily_books/rust/native_bridge.dart';
+import 'package:daily_books/screens/feed_screen.dart';
+import 'package:daily_books/widgets/feed_card.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' show debugPrint;
+import 'package:flutter_test/flutter_test.dart';
+
+/// 假引擎：记录调用、按方法名回固定数据。
+///
+/// [syncAgeSecs] / [syncAttemptAgeSecs] 控制 `zlib.sync_status` 的返回，
+/// 用来分别触发「自动同步」和「不需要同步」两条路径。
+class _FakeBridge extends NativeBridge {
+  _FakeBridge({
+    this.phase = 'today',
+    this.quota,
+    this.syncAgeSecs,
+    this.syncAttemptAgeSecs,
+    this.syncing = false,
+    this.sourceLabel,
+    this.emptyBooks = false,
+    this.neverSynced = false,
+    this.noBooks = false,
+  }) {
+    available = true;
+  }
+
+  final String phase;
+  final Object? quota;
+  final Object? syncAgeSecs;
+  final Object? syncAttemptAgeSecs;
+  final bool syncing;
+  final String? sourceLabel;
+  final bool emptyBooks;
+  /// 引擎不认 zlib.sync_status（老引擎）：从来没有同步过，走「去登录」空态。
+  final bool neverSynced;
+  /// 推荐流一本文都返回不了：配合「从未同步过」走空态。
+  final bool noBooks;
+
+  final List<String> calls = <String>[];
+  int startCalls = 0;
+
+  @override
+  Future<Map<String, dynamic>> call(
+    String method, [
+    Map<String, dynamic> params = const <String, dynamic>{},
+  ]) async {
+    calls.add(method);
+    switch (method) {
+      case 'bookshelf.list':
+        return <String, dynamic>{'ok': true, 'items': <Object?>[]};
+      case 'zlib.status':
+        return <String, dynamic>{'ok': true, 'configured': quota != null, 'quota': quota};
+      case 'zlib.sync_status':
+        if (neverSynced) {
+          return <String, dynamic>{'ok': false, 'error': '方法不存在'};
+        }
+        return <String, dynamic>{
+          'ok': true,
+          'syncing': syncing,
+          'step': '正在抓取 Z-Library 推荐…',
+          'percent': 0,
+          'last_at': syncing ? 0 : 100,
+          'age_secs': syncAgeSecs,
+          'attempt_age_secs': syncAttemptAgeSecs,
+          'counts': <String, dynamic>{},
+          'failed': <String>[],
+          'truncated': false,
+          'sync_done': false,
+          'quota': quota,
+        };
+      case 'zlib.sync':
+        return <String, dynamic>{'ok': true, 'syncing': true, 'already': false};
+      case 'feed.reset':
+        return <String, dynamic>{'ok': true};
+      case 'feed.start':
+        startCalls++;
+        if (emptyBooks) {
+          return <String, dynamic>{
+            'ok': true,
+            'session_id': 's1',
+            'phase': phase,
+            'books': <Object?>[],
+            'hidden': 3,
+            'has_more': false,
+          };
+        }
+        if (noBooks) {
+          return <String, dynamic>{
+            'ok': true,
+            'session_id': 's1',
+            'phase': phase,
+            'books': <Object?>[],
+            'has_more': false,
+          };
+        }
+        return <String, dynamic>{
+          'ok': true,
+          'session_id': 's1',
+          'phase': phase,
+          'books': <Object?>[
+            <String, dynamic>{
+              'title': '首批书0',
+              'author': '作者',
+              'why': '理由',
+              'source_label': sourceLabel ?? 'Z-Library 推荐',
+            },
+          ],
+          'has_more': true,
+        };
+      default:
+        return <String, dynamic>{'ok': false, 'error': '未实现 $method'};
+    }
+  }
+}
+
+Widget _app(FeedScreen screen) => MaterialApp(home: screen);
+
+void main() {
+  testWidgets('登录或刷新后调 refresh() 会重新拉一次 feed.start', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(syncAgeSecs: 10, syncAttemptAgeSecs: 10);
+    final GlobalKey<FeedScreenState> key = GlobalKey<FeedScreenState>();
+    await tester.pumpWidget(_app(FeedScreen(key: key, bridge: bridge)));
+    await tester.pumpAndSettle();
+    expect(bridge.startCalls, 1);
+
+    // home_shell 在 Z-Library 登录成功后就是走这一行。
+    await key.currentState!.refresh();
+    await tester.pumpAndSettle();
+    expect(bridge.startCalls, 2);
+    expect(bridge.calls.where((String m) => m == 'feed.start').length, 2);
+  });
+
+  testWidgets('卡片会显示来源标识（source_label）', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(
+      phase: 'online',
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+    );
+    await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+
+    final FeedCard card = tester.widget<FeedCard>(find.byType(FeedCard));
+    expect(card.sourceLabel, 'Z-Library 推荐');
+    // 瀑布流里的卡片与段落标题各显示一次。
+    expect(find.text('Z-Library 推荐'), findsOneWidget);
+    expect(find.text('Z-Library 首页推荐'), findsOneWidget);
+  });
+
+  testWidgets('额度条：剩 2 本给提醒，剩 0 本用危险色', (WidgetTester tester) async {
+    final _FakeBridge two = _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      quota: <String, dynamic>{'used': 8, 'limit': 10, 'remaining': 2},
+    );
+    await tester.pumpWidget(_app(FeedScreen(bridge: two)));
+    await tester.pumpAndSettle();
+    expect(find.text('今天还剩 2 本下载额度'), findsOneWidget);
+    expect(find.text('额度快用完了，挑最想看的'), findsOneWidget);
+
+  });
+
+  testWidgets('额度条：剩 0 本用危险色', (WidgetTester tester) async {
+    final _FakeBridge none = _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      quota: <String, dynamic>{'used': 10, 'limit': 10, 'remaining': 0},
+    );
+    await tester.pumpWidget(_app(FeedScreen(bridge: none)));
+    await tester.pumpAndSettle();
+    expect(find.text('今天还剩 0 本下载额度'), findsOneWidget);
+    expect(find.text('额度快用完了，挑最想看的'), findsNothing);
+    final Color used = tester
+        .widget<Text>(find.text('今天还剩 0 本下载额度'))
+        .style!
+        .color!;
+    expect(used, const Color(0xFFB3261E));
+  });
+
+  testWidgets('空状态：按同步与否给不同文案与按钮', (WidgetTester tester) async {
+    // 没同步过、没卡片 → 「去登录」+ 重试。
+    final _FakeBridge fresh = _FakeBridge(neverSynced: true, noBooks: true);
+    await tester.pumpWidget(_app(FeedScreen(bridge: fresh)));
+    await tester.pumpAndSettle();
+    expect(find.text('去登录'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+    expect(find.textContaining('还没有推荐内容'), findsOneWidget);
+    expect(find.textContaining('先去登录 Z-Library'), findsOneWidget);
+
+  });
+
+  testWidgets('空状态：同步过但被过滤时给筛选说明', (WidgetTester tester) async {
+    await tester.pumpWidget(_app(FeedScreen(bridge: _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      phase: 'none',
+      emptyBooks: true,
+    ))));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前筛选下没有可显示的书'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+  });
+}

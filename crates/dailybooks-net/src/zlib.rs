@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, SET_COOKIE};
+use reqwest::header::{
+    HeaderMap, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE,
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,14 +35,12 @@ pub const DEFAULT_BASE: &str = "https://z-lib.by";
 pub const MAGIC_EMAIL: &str = "blackbox@z-library.so";
 
 /// 内置格式优先级：epub 最优，其余按可读性递降。
-pub const FORMAT_ORDER: &[&str] = &[
-    "epub", "azw3", "mobi", "pdf", "fb2", "rtf", "docx", "txt",
-];
+pub const FORMAT_ORDER: &[&str] = &["epub", "azw3", "mobi", "pdf", "fb2", "rtf", "docx", "txt"];
 
 const LOGIN_TIMEOUT: f64 = 60.0;
 const SEARCH_TIMEOUT: f64 = 30.0;
 const DETAIL_TIMEOUT: f64 = 60.0;
-const DOWNLOAD_TIMEOUT: f64 = 180.0;
+const DOWNLOAD_TIMEOUT: f64 = 600.0;
 const QUOTA_TIMEOUT: f64 = 30.0;
 const MAX_REDIRECTS: usize = 10;
 /// 单次请求里最多解几次「浏览器检查」挑战，防止死循环。
@@ -441,14 +441,15 @@ fn decode_html_entities(input: &str) -> String {
 
 fn strip_tags_text(html: &str) -> String {
     static BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-        RegexBuilder::new(r"</?(?:br|div|p|li|ul|ol|tr|td|th|h[1-6]|section|article|header|footer)\b[^>]*>")
-            .case_insensitive(true)
-            .build()
-            .expect("BLOCK_RE 编译失败")
+        RegexBuilder::new(
+            r"</?(?:br|div|p|li|ul|ol|tr|td|th|h[1-6]|section|article|header|footer)\b[^>]*>",
+        )
+        .case_insensitive(true)
+        .build()
+        .expect("BLOCK_RE 编译失败")
     });
-    static TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?s)<[^>]*>").expect("TAG_RE 编译失败")
-    });
+    static TAG_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").expect("TAG_RE 编译失败"));
     let spaced = BLOCK_RE.replace_all(html, " ");
     let stripped = TAG_RE.replace_all(&spaced, "");
     let decoded = decode_html_entities(&stripped);
@@ -519,7 +520,10 @@ fn first_element_text_by_attr(html: &str, attr: &str, value: &str) -> Option<Str
         // 自闭合元素没有内部文本
         let attrs_text = cap.get(2).map(|m| m.as_str()).unwrap_or("");
         if attrs_text.trim_end().ends_with('/')
-            || matches!(tag.as_str(), "input" | "img" | "br" | "meta" | "link" | "hr")
+            || matches!(
+                tag.as_str(),
+                "input" | "img" | "br" | "meta" | "link" | "hr"
+            )
         {
             continue;
         }
@@ -535,28 +539,35 @@ fn first_element_text_by_attr(html: &str, attr: &str, value: &str) -> Option<Str
 /// 找 class 里包含某个词的元素，返回其内部纯文本。
 fn elements_text_by_class(html: &str, token: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let open_re = Regex::new(
-        r#"(?is)<([a-zA-Z][a-zA-Z0-9:-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#,
-    )
-    .ok();
+    let open_re =
+        Regex::new(r#"(?is)<([a-zA-Z][a-zA-Z0-9:-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#).ok();
     let Some(open_re) = open_re else {
         return out;
     };
     for cap in open_re.captures_iter(html) {
-        let Some(attrs_text) = cap.get(2) else { continue };
+        let Some(attrs_text) = cap.get(2) else {
+            continue;
+        };
         let attrs = parse_attrs(attrs_text.as_str());
-        let Some(class_value) = attrs.get("class") else { continue };
+        let Some(class_value) = attrs.get("class") else {
+            continue;
+        };
         let matched = class_value
             .split_whitespace()
             .any(|part| part.eq_ignore_ascii_case(token));
         if !matched {
             continue;
         }
-        let Some(tag_match) = cap.get(1) else { continue };
+        let Some(tag_match) = cap.get(1) else {
+            continue;
+        };
         let tag = tag_match.as_str().to_ascii_lowercase();
         let whole = cap.get(0).unwrap();
         let self_closing = attrs_text.as_str().trim_end().ends_with('/')
-            || matches!(tag.as_str(), "input" | "img" | "br" | "meta" | "link" | "hr");
+            || matches!(
+                tag.as_str(),
+                "input" | "img" | "br" | "meta" | "link" | "hr"
+            );
         let inner = if self_closing {
             String::new()
         } else {
@@ -698,7 +709,12 @@ fn solve_browser_check(html: &str, elapsed: Duration) -> Option<(String, String,
     // 转过之后：一个像「c_token=」的 Cookie 名前缀、一个 32 位十六进制串（题目 `c`）。
     let prefix = items
         .iter()
-        .find(|s| s.len() > 1 && s.ends_with('=') && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '='))?
+        .find(|s| {
+            s.len() > 1
+                && s.ends_with('=')
+                && s.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '=')
+        })?
         .clone();
     let cookie_name = prefix.trim_end_matches('=').to_string();
     let c = items.iter().find(|s| HEX_RE.is_match(s))?.clone();
@@ -711,7 +727,8 @@ fn solve_browser_check(html: &str, elapsed: Duration) -> Option<(String, String,
     let mut i: u64 = 0;
     while i < 5_000_000 {
         let input = format!("{c}{i}");
-        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes());
+        let digest =
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes());
         let bytes = digest.as_ref();
         if bytes[n1] == 0xB0 && bytes[n1 + 1] == 0x0B {
             let secs = elapsed.as_secs_f64().max(0.001);
@@ -745,7 +762,10 @@ fn collect_form_fields(form_html: &str) -> (Vec<String>, Vec<(String, String)>) 
 
     for cap in INPUT_RE.captures_iter(form_html) {
         let attrs = parse_attrs(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
-        let name = attrs.get("name").map(|s| s.trim().to_string()).unwrap_or_default();
+        let name = attrs
+            .get("name")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         if name.is_empty() {
             continue;
         }
@@ -759,7 +779,14 @@ fn collect_form_fields(form_html: &str) -> (Vec<String>, Vec<(String, String)>) 
             "hidden" => fields.push((name, value)),
             "submit" => {
                 if submit_field.is_none() {
-                    submit_field = Some((name, if value.is_empty() { "Login".into() } else { value }));
+                    submit_field = Some((
+                        name,
+                        if value.is_empty() {
+                            "Login".into()
+                        } else {
+                            value
+                        },
+                    ));
                 }
             }
             _ => {
@@ -789,7 +816,13 @@ fn collect_form_fields(form_html: &str) -> (Vec<String>, Vec<(String, String)>) 
                 .get("value")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| if text.is_empty() { "Login".into() } else { text });
+                .unwrap_or_else(|| {
+                    if text.is_empty() {
+                        "Login".into()
+                    } else {
+                        text
+                    }
+                });
             if submit_field.is_none() || name.eq_ignore_ascii_case("submit") {
                 submit_field = Some((name, value));
             }
@@ -825,7 +858,12 @@ fn extract_login_form(html: &str) -> Option<LoginForm> {
             attrs.get("class").map(|s| s.as_str()).unwrap_or("")
         )
         .to_ascii_lowercase();
-        let action = attrs.get("action").cloned().unwrap_or_default().trim().to_string();
+        let action = attrs
+            .get("action")
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let action_lower = action.to_ascii_lowercase();
 
         let mut score = 0i32;
@@ -959,7 +997,13 @@ fn build_card(attrs: &HashMap<String, String>, inner: &str) -> Option<Value> {
 
     let mut extension = attr_first(
         attrs,
-        &["extension", "ext", "data-extension", "filetype", "file-type"],
+        &[
+            "extension",
+            "ext",
+            "data-extension",
+            "filetype",
+            "file-type",
+        ],
     );
     if extension.is_empty() {
         for class_name in ["book-type", "extension", "filetype", "book-format"] {
@@ -1074,7 +1118,10 @@ pub fn parse_search_cards(html: &str) -> Vec<Value> {
     let mut seen: HashSet<String> = HashSet::new();
     for cap in FALLBACK_RE.captures_iter(html) {
         let attrs = parse_attrs(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
-        let href = attrs.get("href").map(|s| s.trim().to_string()).unwrap_or_default();
+        let href = attrs
+            .get("href")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         if !href.contains("/book/") {
             continue;
         }
@@ -1104,12 +1151,177 @@ pub fn parse_search_cards(html: &str) -> Vec<Value> {
     cards
 }
 
+/// 标题是否含中文；没有语言字段的来源（Z-Recommend / 热门）用它猜语言。
+pub fn guess_language(title: &str) -> &'static str {
+    if title
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        "chinese"
+    } else {
+        "english"
+    }
+}
+
+/// 从首页 HTML 里取 Z-Recommend 的种子书 id（`/users/zrecommended#id,id,...`）。
+pub fn parse_zrecommend_seed_ids(html: &str) -> Vec<String> {
+    static IDS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"/users/zrecommended#([0-9,]+)").expect("ZREC_IDS_RE 编译失败")
+    });
+    IDS_RE
+        .captures(html)
+        .map(|c| {
+            c[1].split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 解析 `<z-cover>` 封面卡（`/popular` 热门榜单用）。
+///
+/// 返回 `{title, author, book_id, isbn, cover, url, language}`。
+/// 封面只认封面 CDN 的图；装饰图（`img/y.svg` 等）跳过。
+pub fn parse_cover_cards(html: &str) -> Vec<Value> {
+    static OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<z-cover\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#)
+            .expect("ZCOVER_OPEN_RE 编译失败")
+    });
+    static CLOSE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)</z-cover\s*>").expect("ZCOVER_CLOSE_RE 编译失败"));
+    static IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*"([^"]+)""#).expect("ZCOVER_IMG_RE 编译失败")
+    });
+
+    let mut out: Vec<Value> = Vec::new();
+    let mut pos = 0usize;
+    while pos < html.len() {
+        let Some(cap) = OPEN_RE.captures_at(html, pos) else {
+            break;
+        };
+        let whole = cap.get(0).unwrap();
+        let attrs_text = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let attrs = parse_attrs(attrs_text);
+        let inner_start = whole.end();
+        let self_closing = attrs_text.trim_end().ends_with('/');
+        let (inner, next_pos) = if self_closing {
+            ("", whole.end())
+        } else {
+            match CLOSE_RE.find_at(html, inner_start) {
+                Some(close) => (&html[inner_start..close.start()], close.end()),
+                None => (&html[inner_start..], html.len()),
+            }
+        };
+        pos = next_pos.max(whole.end());
+
+        let title = attr_first(&attrs, &["title"]).trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let id = attr_first(&attrs, &["id"]);
+        let cover = IMG_RE
+            .captures_iter(inner)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
+            // 装饰图（`img/y.svg` 等）不是封面，跳过。
+            .filter(|src| !src.to_ascii_lowercase().ends_with(".svg"))
+            .find(|src| src.contains("cdn-zlib") || src.contains("covers"))
+            .unwrap_or_default();
+        let href = if id.is_empty() {
+            String::new()
+        } else {
+            format!("/book/{id}")
+        };
+        out.push(json!({
+            "title": title,
+            "author": attr_first(&attrs, &["author"]),
+            "book_id": id,
+            "isbn": attr_first(&attrs, &["isbn"]),
+            "cover": cover,
+            "href": href,
+            "url": href,
+            "language": guess_language(&title),
+            "source": "zhot",
+        }));
+    }
+    out
+}
+
+/// 从 `/book/<id>` 链接里取书 id。
+static BOOK_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/book/([^/?#]+)").expect("BOOK_ID_RE 编译失败"));
+
+/// 解析下载历史页的 `<tr class="dstats-row">` 行。
+///
+/// 返回 `{title, author, book_id, href, url, date}`。
+pub fn parse_history_rows(html: &str) -> Vec<Value> {
+    static ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)<tr\b([^>]*\bclass\s*=\s*"[^"]*\bdstats-row\b[^"]*"[^>]*)>(.*?)</tr\s*>"#,
+        )
+        .expect("DSTATS_ROW_RE 编译失败")
+    });
+    static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*"([^"]*)"[^>]*>(.*?)</a\s*>"#)
+            .expect("DSTATS_LINK_RE 编译失败")
+    });
+    static TD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<td\b[^>]*>(.*?)</td\s*>"#).expect("DSTATS_TD_RE 编译失败")
+    });
+    let mut out: Vec<Value> = Vec::new();
+    for cap in ROW_RE.captures_iter(html) {
+        let attrs = parse_attrs(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+        let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let link = LINK_RE.captures_iter(inner).find_map(|c| {
+            let href = c.get(1).map(|m| m.as_str()).unwrap_or("");
+            if href.contains("/book/") {
+                Some((
+                    href.to_string(),
+                    strip_tags_text(c.get(2).map(|m| m.as_str()).unwrap_or("")),
+                ))
+            } else {
+                None
+            }
+        });
+        let (href, title) = match link {
+            Some((href, title)) if !title.is_empty() => (href, title),
+            _ => continue,
+        };
+        let book_id = BOOK_ID_RE
+            .captures(&href)
+            .map(|c| c[1].to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| attr_first(&attrs, &["data-item_id", "data-item-id"]));
+        // 日期列：优先找形如 `YYYY-MM-DD` 的单元格（真实页在第 2 列，个别版式会挪位）。
+        let cells: Vec<String> = TD_RE
+            .captures_iter(inner)
+            .map(|c| strip_tags_text(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+            .collect();
+        static DATE_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}").expect("DATE_RE 编译失败"));
+        let date = cells
+            .iter()
+            .find(|t| DATE_RE.is_match(t))
+            .cloned()
+            .or_else(|| cells.get(1).cloned())
+            .unwrap_or_default();
+        out.push(json!({
+            "title": title,
+            "author": "",
+            "book_id": book_id,
+            "href": href,
+            "url": href,
+            "date": date,
+        }));
+    }
+    out
+}
+
 // ------------------------------------------------------------------ 额度解析
 
 fn parse_used_limit(text: &str) -> Option<(i64, i64)> {
-    static USED_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(\d+)\s*/\s*(\d+)").expect("USED_LIMIT_RE 编译失败")
-    });
+    static USED_LIMIT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\d+)\s*/\s*(\d+)").expect("USED_LIMIT_RE 编译失败"));
     let cap = USED_LIMIT_RE.captures(text)?;
     let used = cap.get(1)?.as_str().parse::<i64>().ok()?;
     let limit = cap.get(2)?.as_str().parse::<i64>().ok()?;
@@ -1276,7 +1488,10 @@ pub fn resolve_download_url(html: &str, ext: &str, base: &str) -> String {
 
     for cap in ANCHOR_RE.captures_iter(html) {
         let attrs = parse_attrs(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
-        let href = attrs.get("href").map(|s| s.trim().to_string()).unwrap_or_default();
+        let href = attrs
+            .get("href")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         if href.is_empty() {
             continue;
         }
@@ -1330,10 +1545,7 @@ pub fn tidy_filename(name: &str) -> String {
     });
 
     let path = Path::new(name);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let suffix = path
         .extension()
         .and_then(|s| s.to_str())
@@ -1353,8 +1565,7 @@ pub fn tidy_filename(name: &str) -> String {
 pub fn sanitize_filename(name: &str, ext: &str) -> String {
     let mut base = String::with_capacity(name.len());
     for ch in name.chars() {
-        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            || (ch as u32) <= 0x1f
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (ch as u32) <= 0x1f
         {
             base.push('_');
         } else {
@@ -1410,7 +1621,12 @@ pub fn filename_from_disposition(disposition: &str, fallback: &str, ext: &str) -
     });
 
     if let Some(cap) = STAR_RE.captures(disposition) {
-        let raw = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim().trim_matches('"');
+        let raw = cap
+            .get(1)
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
         let decoded = percent_decode(raw);
         let name = base_filename(&decoded);
         if !name.is_empty() && has_suffix(&name) {
@@ -1425,7 +1641,12 @@ pub fn filename_from_disposition(disposition: &str, fallback: &str, ext: &str) -
         }
     }
     if let Some(cap) = BARE_RE.captures(disposition) {
-        let value = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim().trim_matches('"');
+        let value = cap
+            .get(1)
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
         let name = base_filename(value);
         if !name.is_empty() && has_suffix(&name) {
             return tidy_filename(&name);
@@ -1441,7 +1662,10 @@ pub fn unique_path(directory: &Path, filename: &str) -> PathBuf {
         return target;
     }
     let path = Path::new(filename);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
     let suffix = path
         .extension()
         .and_then(|s| s.to_str())
@@ -1501,6 +1725,8 @@ pub struct ZlibClient {
     logged_in: AtomicBool,
     format_order: Mutex<Vec<String>>,
     disabled_formats: Mutex<Vec<String>>,
+    /// 登录后个人页地址（`https://host/profile/<id>`），抓个人书库用。
+    profile_url: Mutex<String>,
 }
 
 impl ZlibClient {
@@ -1517,7 +1743,12 @@ impl ZlibClient {
             .user_agent(crate::http::UA)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败：{}", truncate_chars(&e.to_string(), 120)));
+            .map_err(|e| {
+                format!(
+                    "初始化 HTTP 客户端失败：{}",
+                    truncate_chars(&e.to_string(), 120)
+                )
+            });
         Self {
             base,
             email,
@@ -1527,6 +1758,7 @@ impl ZlibClient {
             logged_in: AtomicBool::new(false),
             format_order: Mutex::new(Vec::new()),
             disabled_formats: Mutex::new(Vec::new()),
+            profile_url: Mutex::new(String::new()),
         }
     }
 
@@ -1545,6 +1777,14 @@ impl ZlibClient {
         &self.email
     }
 
+    /// 登录后个人页地址（没登录过为空）。
+    pub fn profile_url(&self) -> String {
+        self.profile_url
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     /// 是否已登录（本次会话内）。
     pub fn is_logged_in(&self) -> bool {
         self.logged_in.load(Ordering::SeqCst)
@@ -1553,7 +1793,10 @@ impl ZlibClient {
     /// 设置格式优先级与禁用列表，供下载挑版本使用（不设置则用内置优先级、不禁用）。
     pub fn set_format_priority(&self, order: &[String], disabled: &[String]) {
         *self.format_order.lock().unwrap_or_else(|e| e.into_inner()) = order.to_vec();
-        *self.disabled_formats.lock().unwrap_or_else(|e| e.into_inner()) = disabled.to_vec();
+        *self
+            .disabled_formats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = disabled.to_vec();
     }
 
     fn require_base(&self) -> Result<String, NetError> {
@@ -1562,6 +1805,21 @@ impl ZlibClient {
         } else {
             Ok(self.base.clone())
         }
+    }
+
+    /// 当前地址是否属于 Z-Library 自己（或它的官方备用域名 / CDN）。
+    ///
+    /// 下载会被 302 到 CDN（`cdl.ncdn.ec` 等），那种地址不发送登录 Cookie；
+    /// 被跳到陌生域名（例如反爬的诱饵页）时既不带 Cookie，调用方也会识别为异常。
+    fn same_site(&self, url: &str) -> bool {
+        let Some(host) = url_host(url) else {
+            return false;
+        };
+        let base_host = url_host(&self.base).unwrap_or_default();
+        if host == base_host {
+            return true;
+        }
+        is_zlib_family_host(&host)
     }
 
     fn cookie_header(&self) -> String {
@@ -1574,9 +1832,7 @@ impl ZlibClient {
 
     fn cookies_snapshot(&self) -> HashMap<String, String> {
         let jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
-        jar.iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        jar.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     fn has_login_cookie(&self) -> bool {
@@ -1647,6 +1903,27 @@ impl ZlibClient {
         form: Option<&[(String, String)]>,
         timeout_secs: f64,
     ) -> Result<RawResponse, NetError> {
+        self.send_request_with(method, url, form, None, timeout_secs)
+    }
+
+    /// JSON POST（Z-Recommend 接口用）；同样走 503 浏览器检查自动解题。
+    fn send_request_json(
+        &self,
+        url: &str,
+        body: &str,
+        timeout_secs: f64,
+    ) -> Result<RawResponse, NetError> {
+        self.send_request_with(Method::POST, url, None, Some(body), timeout_secs)
+    }
+
+    fn send_request_with(
+        &self,
+        method: Method,
+        url: &str,
+        form: Option<&[(String, String)]>,
+        json_body: Option<&str>,
+        timeout_secs: f64,
+    ) -> Result<RawResponse, NetError> {
         let client = match &self.http {
             Ok(client) => client,
             Err(err) => return Err(NetError::Config(err.clone())),
@@ -1654,6 +1931,7 @@ impl ZlibClient {
         let mut current_url = url.to_string();
         let mut current_method = method;
         let mut form_data: Option<Vec<(String, String)>> = form.map(|f| f.to_vec());
+        let mut json_data: Option<String> = json_body.map(|s| s.to_string());
         let timeout = timeout_duration(timeout_secs);
         let mut hop: usize = 0;
         let mut solves: usize = 0;
@@ -1668,9 +1946,18 @@ impl ZlibClient {
                     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 )
                 .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8");
-            let cookie = self.cookie_header();
-            if !cookie.is_empty() {
-                req = req.header(COOKIE, cookie);
+            if json_data.is_some() {
+                req = req
+                    .header(ACCEPT, "application/json")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("X-Requested-With", "XMLHttpRequest");
+            }
+            // Cookie 只发给 Z-Library 自己的域名；跳到 CDN 或陌生域名时不带（防止登录凭据外泄）。
+            if self.same_site(&current_url) {
+                let cookie = self.cookie_header();
+                if !cookie.is_empty() {
+                    req = req.header(COOKIE, cookie);
+                }
             }
             if let Some(fields) = &form_data {
                 if current_method == Method::POST
@@ -1678,6 +1965,11 @@ impl ZlibClient {
                     || current_method == Method::PATCH
                 {
                     req = req.form(fields);
+                }
+            }
+            if let Some(body) = &json_data {
+                if current_method == Method::POST {
+                    req = req.body(body.clone());
                 }
             }
             let resp = req
@@ -1706,6 +1998,7 @@ impl ZlibClient {
                     {
                         current_method = Method::GET;
                         form_data = None;
+                        json_data = None;
                     }
                     current_url = next;
                     hop += 1;
@@ -1723,7 +2016,9 @@ impl ZlibClient {
             if status == 503 && solves < MAX_CHALLENGE_SOLVES {
                 let html = String::from_utf8_lossy(&body);
                 if is_browser_check(&html) {
-                    if let Some((name, value, c_time)) = solve_browser_check(&html, started.elapsed()) {
+                    if let Some((name, value, c_time)) =
+                        solve_browser_check(&html, started.elapsed())
+                    {
                         self.set_cookie(&name, &value);
                         self.set_cookie("c_time", &c_time);
                         solves += 1;
@@ -1839,6 +2134,19 @@ impl ZlibClient {
             || (post_on_profile && (profile.status == 404 || !on_login_page))
             || (has_cookie && !on_login_page)
         {
+            let seen = if on_profile { &profile.url } else { &post.url };
+            let clean = seen
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            if clean.contains("/profile/") {
+                if let Ok(mut guard) = self.profile_url.lock() {
+                    *guard = clean;
+                }
+            }
             self.logged_in.store(true, Ordering::SeqCst);
             return Ok(base);
         }
@@ -1847,7 +2155,8 @@ impl ZlibClient {
         ))
     }
 
-    fn ensure_login(&self) -> Result<(), NetError> {
+    /// 已登录则什么都不做；否则用内存里的邮箱密码登录一次（同步线程冷启动时用）。
+    pub fn ensure_login(&self) -> Result<(), NetError> {
         if self.logged_in.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -1864,6 +2173,251 @@ impl ZlibClient {
             quota,
             cookies: self.cookies_snapshot(),
         })
+    }
+
+    // -- 推荐 / 书库 / 下载历史 ------------------------------------------
+
+    /// 从首页取 Z-Recommend 的种子书 id（约 40 个）。
+    pub fn fetch_zrecommend_seed_ids(&self) -> Result<Vec<String>, NetError> {
+        let base = self.require_base()?;
+        let resp = self.send_request(Method::GET, &format!("{base}/"), None, SEARCH_TIMEOUT)?;
+        let html = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status >= 400 {
+            if looks_blocked(&html) {
+                return Err(NetError::Blocked(format!("首页返回 HTTP {}", resp.status)));
+            }
+            return Err(NetError::HttpStatus {
+                status: resp.status,
+                message: "打开 Z-Library 首页失败".to_string(),
+            });
+        }
+        let ids = parse_zrecommend_seed_ids(&html);
+        if ids.is_empty() {
+            return Err(NetError::Parse(
+                "取 Z-Recommend 种子书失败：首页没有推荐入口".to_string(),
+            ));
+        }
+        Ok(ids)
+    }
+
+    /// 取 Z-Recommend 的一页（第 1 页 URL 不带页号，第 2 页起带 `/N`）。
+    pub fn fetch_zrecommend(
+        &self,
+        seed_ids: &[String],
+        page: usize,
+    ) -> Result<Vec<Value>, NetError> {
+        if seed_ids.is_empty() {
+            return Err(NetError::Other("没有 Z-Recommend 种子书".to_string()));
+        }
+        let base = self.require_base()?;
+        let url = if page <= 1 {
+            format!("{base}/papi/book/recommended/mosaic/30")
+        } else {
+            format!("{base}/papi/book/recommended/mosaic/30/{page}")
+        };
+        let body = json!({ "bookIds": seed_ids }).to_string();
+        let resp = self.send_request_json(&url, &body, SEARCH_TIMEOUT)?;
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status >= 400 {
+            if looks_blocked(&text) {
+                return Err(NetError::Blocked(
+                    "Z-Recommend 接口被人机验证拦截".to_string(),
+                ));
+            }
+            return Err(NetError::HttpStatus {
+                status: resp.status,
+                message: "获取 Z-Recommend 推荐失败".to_string(),
+            });
+        }
+        let parsed: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => {
+                if looks_blocked(&text) || html_has_login_form(&text) {
+                    return Err(NetError::Blocked(
+                        "Z-Recommend 接口返回了网页（可能被人机验证拦截）".to_string(),
+                    ));
+                }
+                return Err(NetError::Parse("Z-Recommend 返回的不是 JSON".to_string()));
+            }
+        };
+        let books = parsed
+            .get("books")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut out: Vec<Value> = Vec::new();
+        for item in books {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let href = obj.get("url").and_then(Value::as_str).unwrap_or("");
+            let href = absolute_url(href, &base);
+            let cover = obj.get("cover").and_then(Value::as_str).unwrap_or("");
+            let id = match obj.get("id") {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            out.push(json!({
+                "title": title,
+                "author": obj.get("author").and_then(Value::as_str).unwrap_or("").trim(),
+                "cover": absolute_url(cover, &base),
+                "href": href,
+                "url": href,
+                "book_id": id,
+                "isbn": obj.get("isbn").and_then(Value::as_str).unwrap_or(""),
+                "language": guess_language(&title),
+                "source": "zrec",
+            }));
+        }
+        Ok(out)
+    }
+
+    /// 取热门榜单（`/popular`，实测一页 100 本）。
+    pub fn fetch_popular(&self) -> Result<Vec<Value>, NetError> {
+        let base = self.require_base()?;
+        let resp = self.send_request(
+            Method::GET,
+            &format!("{base}/popular"),
+            None,
+            SEARCH_TIMEOUT,
+        )?;
+        let html = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status >= 400 {
+            if looks_blocked(&html) {
+                return Err(NetError::Blocked(format!(
+                    "热门榜单返回 HTTP {}",
+                    resp.status
+                )));
+            }
+            return Err(NetError::HttpStatus {
+                status: resp.status,
+                message: "获取热门榜单失败".to_string(),
+            });
+        }
+        let mut items = parse_cover_cards(&html);
+        for item in &mut items {
+            if let Some(obj) = item.as_object_mut() {
+                for key in ["cover", "href", "url"] {
+                    if let Some(Value::String(v)) = obj.get(key) {
+                        let fixed = absolute_url(v, &base);
+                        obj.insert(key.to_string(), Value::String(fixed));
+                    }
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// 取个人书库的一页（`/profile/<id>/mylibrary?page=n`，需登录）。
+    pub fn fetch_mylibrary(&self, page: usize) -> Result<Vec<Value>, NetError> {
+        let base = self.require_base()?;
+        let profile = self.profile_url();
+        if profile.is_empty() {
+            return Err(NetError::NotLoggedIn);
+        }
+        let url = format!("{profile}/mylibrary?page={page}");
+        let resp = self.send_request(Method::GET, &url, None, SEARCH_TIMEOUT)?;
+        let html = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status == 401 || resp.status == 403 {
+            return Err(NetError::NotLoggedIn);
+        }
+        if resp.status >= 400 {
+            if looks_blocked(&html) {
+                return Err(NetError::Blocked(format!(
+                    "个人书库返回 HTTP {}",
+                    resp.status
+                )));
+            }
+            return Err(NetError::HttpStatus {
+                status: resp.status,
+                message: "读取个人书库失败".to_string(),
+            });
+        }
+        if html_has_login_form(&html) || resp.url.contains("/login") {
+            return Err(NetError::NotLoggedIn);
+        }
+        let mut cards = parse_search_cards(&html);
+        for card in &mut cards {
+            if let Some(obj) = card.as_object_mut() {
+                let href = obj
+                    .get("href")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let href = absolute_url(&href, &base);
+                obj.insert("href".to_string(), Value::String(href.clone()));
+                obj.insert("url".to_string(), Value::String(href.clone()));
+                if obj
+                    .get("book_id")
+                    .map(|v| v.as_str().unwrap_or("").is_empty())
+                    .unwrap_or(true)
+                {
+                    let id = BOOK_ID_RE
+                        .captures(&href)
+                        .map(|c| c[1].to_string())
+                        .unwrap_or_default();
+                    obj.insert("book_id".to_string(), Value::String(id));
+                }
+                obj.insert(
+                    "language".to_string(),
+                    Value::String(
+                        guess_language(&obj.get("title").and_then(Value::as_str).unwrap_or(""))
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        Ok(cards)
+    }
+
+    /// 取下载历史的一页（`/users/downloads?page=n`，需登录）。
+    pub fn fetch_download_history(&self, page: usize) -> Result<Vec<Value>, NetError> {
+        let base = self.require_base()?;
+        let url = format!("{base}/users/downloads?page={page}");
+        let resp = self.send_request(Method::GET, &url, None, SEARCH_TIMEOUT)?;
+        let html = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status == 401 || resp.status == 403 {
+            return Err(NetError::NotLoggedIn);
+        }
+        if resp.status >= 400 {
+            if looks_blocked(&html) {
+                return Err(NetError::Blocked(format!(
+                    "下载历史返回 HTTP {}",
+                    resp.status
+                )));
+            }
+            return Err(NetError::HttpStatus {
+                status: resp.status,
+                message: "读取下载历史失败".to_string(),
+            });
+        }
+        if html_has_login_form(&html) || resp.url.contains("/login") {
+            return Err(NetError::NotLoggedIn);
+        }
+        let mut rows = parse_history_rows(&html);
+        for row in &mut rows {
+            if let Some(obj) = row.as_object_mut() {
+                let href = obj
+                    .get("href")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let href = absolute_url(&href, &base);
+                obj.insert("href".to_string(), Value::String(href.clone()));
+                obj.insert("url".to_string(), Value::String(href));
+            }
+        }
+        Ok(rows)
     }
 
     // -- 额度 ------------------------------------------------------------
@@ -1925,7 +2479,10 @@ impl ZlibClient {
 
         if resp.status >= 400 {
             if looks_blocked(&html) {
-                return Err(NetError::Blocked(format!("搜索页返回 HTTP {}", resp.status)));
+                return Err(NetError::Blocked(format!(
+                    "搜索页返回 HTTP {}",
+                    resp.status
+                )));
             }
             return Err(NetError::HttpStatus {
                 status: resp.status,
@@ -1934,8 +2491,8 @@ impl ZlibClient {
         }
 
         let mut cards = parse_search_cards(&html);
-        let login_needed = cards.is_empty()
-            && (html_has_login_form(&html) || resp.url.contains("/login"));
+        let login_needed =
+            cards.is_empty() && (html_has_login_form(&html) || resp.url.contains("/login"));
         if login_needed
             && !self.logged_in.load(Ordering::SeqCst)
             && !self.email.trim().is_empty()
@@ -2053,6 +2610,12 @@ impl ZlibClient {
 
         let detail_url = absolute_url(&href, &base);
         let detail = self.send_request(Method::GET, &detail_url, None, DETAIL_TIMEOUT)?;
+        if looks_like_decoy_host(&detail.url, &base) {
+            return Err(NetError::Download(format!(
+                "打开书籍详情页时被跳到了异常域名（{}），可能触发了反爬校验，请先「获取最新网址」或换一个入口再试",
+                url_host(&detail.url).unwrap_or_default()
+            )));
+        }
         if detail.status >= 400 {
             return Err(NetError::Download(format!(
                 "打开详情页失败（HTTP {}）",
@@ -2067,7 +2630,23 @@ impl ZlibClient {
             ));
         }
 
-        let dl = self.send_request(Method::GET, &dl_url, None, DOWNLOAD_TIMEOUT)?;
+        let dl = match self.send_request(Method::GET, &dl_url, None, DOWNLOAD_TIMEOUT) {
+            Ok(resp) => resp,
+            Err(NetError::Network(msg)) if msg.contains("超时") || msg.contains("timed out") => {
+                return Ok(DownloadResult {
+                    ok: false,
+                    title: input_title,
+                    ext,
+                    error: format!(
+                        "下载超时（等了 {} 秒还没传完），可能是文件太大或网络慢，请稍后重试",
+                        DOWNLOAD_TIMEOUT as i64
+                    ),
+                    seconds: elapsed_seconds(started),
+                    ..Default::default()
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if dl.status >= 400 {
             return Ok(DownloadResult {
                 ok: false,
@@ -2080,6 +2659,19 @@ impl ZlibClient {
         }
 
         let content_type = header_str(&dl.headers, "content-type").to_ascii_lowercase();
+        if looks_like_decoy_host(&dl.url, &base) {
+            return Ok(DownloadResult {
+                ok: false,
+                title: input_title,
+                ext,
+                error: format!(
+                    "下载时被跳到了异常域名（{}），可能触发了反爬校验，请先「获取最新网址」或换一个入口再试",
+                    url_host(&dl.url).unwrap_or_default()
+                ),
+                seconds: elapsed_seconds(started),
+                ..Default::default()
+            });
+        }
         if is_rejection(&content_type, &dl.body) {
             let snippet = rejection_snippet(&dl.body);
             let ct = content_type
@@ -2161,6 +2753,28 @@ impl ZlibClient {
     }
 }
 
+/// 取 URL 的主机名（小写）；解析失败返回空。
+fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+/// 是否 Z-Library 家族域名（含 CDN）：z-lib.* / 1lib.* / z-library.* / ncdn.* / zlib.*
+fn is_zlib_family_host(host: &str) -> bool {
+    const KEYS: &[&str] = &["z-lib", "1lib", "z-library", "zlib", "ncdn"];
+    KEYS.iter().any(|key| host.contains(key))
+}
+
+/// 把「被跳到异常域名」的判断集中在一处：最终地址不在 Z-Library 家族里，且不是下载 CDN。
+fn looks_like_decoy_host(url: &str, base: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    let base_host = url_host(base).unwrap_or_default();
+    host != base_host && !is_zlib_family_host(&host)
+}
+
 fn resolve_url(base: &str, reference: &str) -> Option<String> {
     let base_url = reqwest::Url::parse(base).ok()?;
     let joined = base_url.join(reference.trim()).ok()?;
@@ -2174,13 +2788,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
 
-    fn card(
-        title: &str,
-        href: &str,
-        ext: &str,
-        rating: f64,
-        language: &str,
-    ) -> Value {
+    fn card(title: &str, href: &str, ext: &str, rating: f64, language: &str) -> Value {
         json!({
             "title": title,
             "href": href,
@@ -2306,33 +2914,52 @@ mod tests {
 
     #[test]
     fn sanitize_filename_cases() {
-        assert_eq!(sanitize_filename("a/b:c*d?\"e<f>g|h", "epub"), "a_b_c_d__e_f_g_h.epub");
+        assert_eq!(
+            sanitize_filename("a/b:c*d?\"e<f>g|h", "epub"),
+            "a_b_c_d__e_f_g_h.epub"
+        );
         assert_eq!(sanitize_filename("  三体  ", "pdf"), "三体.pdf");
         assert_eq!(sanitize_filename("   ", "epub"), "book.epub");
         assert_eq!(sanitize_filename("...", "epub"), "book.epub");
-        assert_eq!(sanitize_filename("tab\there\nline", "txt"), "tab_here_line.txt");
+        assert_eq!(
+            sanitize_filename("tab\there\nline", "txt"),
+            "tab_here_line.txt"
+        );
         assert_eq!(sanitize_filename("book", ""), "book.bin");
         let long = "长".repeat(200);
         let cleaned = sanitize_filename(&long, "epub");
-        assert_eq!(cleaned.chars().take(120).collect::<String>(), "长".repeat(120));
+        assert_eq!(
+            cleaned.chars().take(120).collect::<String>(),
+            "长".repeat(120)
+        );
         assert!(cleaned.ends_with(".epub"));
     }
 
     #[test]
     fn tidy_filename_strips_mirror_suffixes() {
-        assert_eq!(tidy_filename("Book Name (z-lib.org).epub"), "Book Name.epub");
+        assert_eq!(
+            tidy_filename("Book Name (z-lib.org).epub"),
+            "Book Name.epub"
+        );
         assert_eq!(tidy_filename("Book (z-library, 2024).pdf"), "Book.pdf");
         assert_eq!(tidy_filename("Book (1lib).epub"), "Book.epub");
         assert_eq!(tidy_filename("Book (b-ok.cc).txt"), "Book.txt");
         assert_eq!(tidy_filename("plain book.epub"), "plain book.epub");
         assert_eq!(tidy_filename("dir/Book (z-lib.org).epub"), "Book.epub");
-        assert_eq!(tidy_filename("  spaced   title  .epub"), "spaced title.epub");
+        assert_eq!(
+            tidy_filename("  spaced   title  .epub"),
+            "spaced title.epub"
+        );
     }
 
     #[test]
     fn filename_from_disposition_variants() {
-        let disp = "attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E4%B9%A6%20%28z-lib.org%29.epub";
-        assert_eq!(filename_from_disposition(disp, "fallback", "epub"), "中文 书.epub");
+        let disp =
+            "attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E4%B9%A6%20%28z-lib.org%29.epub";
+        assert_eq!(
+            filename_from_disposition(disp, "fallback", "epub"),
+            "中文 书.epub"
+        );
         assert_eq!(
             filename_from_disposition(
                 "attachment; filename=\"faketestbook.epub\"",
@@ -2347,11 +2974,7 @@ mod tests {
         );
         // 没有扩展名 -> 回退 fallback + sanitize
         assert_eq!(
-            filename_from_disposition(
-                "attachment; filename=\"noext\"",
-                "My:Book",
-                "epub"
-            ),
+            filename_from_disposition("attachment; filename=\"noext\"", "My:Book", "epub"),
             "My_Book.epub"
         );
         assert_eq!(
@@ -2482,13 +3105,13 @@ mod tests {
     #[test]
     fn parse_quota_html_fallbacks() {
         // 只有容器，没有 d-count 类
-        let quota =
-            parse_quota_html(r#"<div class="dstats-info"><span>3/7</span></div>"#).unwrap();
+        let quota = parse_quota_html(r#"<div class="dstats-info"><span>3/7</span></div>"#).unwrap();
         assert_eq!((quota.used, quota.limit, quota.remaining), (3, 7, 4));
         assert_eq!(quota.reset_text, "");
 
         // data-used / data-limit 属性兜底
-        let quota = parse_quota_html(r#"<section data-used="1" data-limit="5"></section>"#).unwrap();
+        let quota =
+            parse_quota_html(r#"<section data-used="1" data-limit="5"></section>"#).unwrap();
         assert_eq!((quota.used, quota.limit, quota.remaining), (1, 5, 4));
 
         assert!(parse_quota_html("<html><body>登录</body></html>").is_none());
@@ -2635,8 +3258,8 @@ mod tests {
     }
 
     fn respond(req: tiny_http::Request, status: u16, headers: Vec<(&str, String)>, body: Vec<u8>) {
-        let mut response = tiny_http::Response::from_data(body)
-            .with_status_code(tiny_http::StatusCode(status));
+        let mut response =
+            tiny_http::Response::from_data(body).with_status_code(tiny_http::StatusCode(status));
         for (name, value) in headers {
             if let Ok(header) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()) {
                 response = response.with_header(header);
@@ -2683,7 +3306,9 @@ mod tests {
             let cookie = header_value(&req, "Cookie");
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
-            cap.lock().unwrap().push(format!("{method} {path} cookie={cookie} body={body}"));
+            cap.lock()
+                .unwrap()
+                .push(format!("{method} {path} cookie={cookie} body={body}"));
 
             match (method.as_str(), path.as_str()) {
                 ("GET", "/login") => {
@@ -2703,7 +3328,10 @@ mod tests {
                         302,
                         vec![
                             ("Location", "/profile/42".into()),
-                            ("Set-Cookie", "remix_userkey=secretkey; Path=/; HttpOnly".into()),
+                            (
+                                "Set-Cookie",
+                                "remix_userkey=secretkey; Path=/; HttpOnly".into(),
+                            ),
                             ("Set-Cookie", "remix_userid=42; Path=/".into()),
                         ],
                         Vec::new(),
@@ -2797,7 +3425,10 @@ mod tests {
                 .find(|line| line.starts_with("POST /login"))
                 .expect("应 POST /login");
             assert!(post_login.contains("_token=csrf123"), "{post_login}");
-            assert!(post_login.contains("email=user%40example.com"), "{post_login}");
+            assert!(
+                post_login.contains("email=user%40example.com"),
+                "{post_login}"
+            );
             assert!(post_login.contains("password=pw"), "{post_login}");
             assert!(post_login.contains("submit=Login"), "{post_login}");
             let profile = logs
@@ -2986,8 +3617,9 @@ mod tests {
 
     #[test]
     fn browser_check_challenge_is_solved() {
-        let (name, answer, c_time) = solve_browser_check(BROWSER_CHECK_HTML, Duration::from_millis(250))
-            .expect("应能解出挑战答案");
+        let (name, answer, c_time) =
+            solve_browser_check(BROWSER_CHECK_HTML, Duration::from_millis(250))
+                .expect("应能解出挑战答案");
         assert_eq!(name, "c_token");
         assert!(answer.starts_with("96E89A71AC474AFC06B7284A1119A5204D557FD7"));
         let digest =
@@ -3018,9 +3650,7 @@ mod tests {
         let server = MockServer::start(move |req| {
             let url = req.url().to_string();
             let cookie = header_value(&req, "Cookie");
-            cap.lock()
-                .unwrap()
-                .push(format!("{url} cookie={cookie}"));
+            cap.lock().unwrap().push(format!("{url} cookie={cookie}"));
             let token = cookie
                 .split(';')
                 .filter_map(|part| part.trim().strip_prefix("c_token="))
@@ -3055,15 +3685,366 @@ mod tests {
         });
 
         let client = ZlibClient::new(&server.base, "", "");
-        let cards = client.search("假测试书").expect("解出浏览器检查后搜索应成功");
+        let cards = client
+            .search("假测试书")
+            .expect("解出浏览器检查后搜索应成功");
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0]["title"], "假测试书");
 
         let logs = captured.lock().unwrap();
         assert_eq!(logs.len(), 2, "{logs:?}");
-        assert!(!logs[0].contains("c_token="), "第一次不该带答案：{}", logs[0]);
-        assert!(logs[1].contains("c_token=96E8"), "重试应带答案：{}", logs[1]);
+        assert!(
+            !logs[0].contains("c_token="),
+            "第一次不该带答案：{}",
+            logs[0]
+        );
+        assert!(
+            logs[1].contains("c_token=96E8"),
+            "重试应带答案：{}",
+            logs[1]
+        );
         assert!(logs[1].contains("c_time="), "重试应带耗时：{}", logs[1]);
-        assert!(logs[1].contains("bsrv=abc123"), "重试应带上挑战页给的 Cookie：{}", logs[1]);
+        assert!(
+            logs[1].contains("bsrv=abc123"),
+            "重试应带上挑战页给的 Cookie：{}",
+            logs[1]
+        );
     }
+
+    // ------------------------------------------------------------ 推荐 / 书库 / 下载历史
+
+    #[test]
+    fn parse_zrecommend_seed_ids_from_home() {
+        let html = r#"<a href="/users/zrecommended#110,220,330">Z-Recommend</a>"#;
+        assert_eq!(parse_zrecommend_seed_ids(html), vec!["110", "220", "330"]);
+        assert!(parse_zrecommend_seed_ids("<html></html>").is_empty());
+    }
+
+    #[test]
+    fn parse_cover_cards_skips_decorative_images() {
+        let html = r#"
+        <div class="cover"><z-cover id="11" isbn="978" author="作者甲" title="中文热书">
+            <img src="img/y.svg"><img src="https://cdn-zlib.example/c/11.jpg">
+        </z-cover></div>
+        <div class="cover"><z-cover id="22" author="Bob" title="Popular Book"><img src="/covers/22.jpg"></z-cover></div>
+        "#;
+        let items = parse_cover_cards(html);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["title"], "中文热书");
+        assert_eq!(items[0]["cover"], "https://cdn-zlib.example/c/11.jpg");
+        assert_eq!(items[0]["book_id"], "11");
+        assert_eq!(items[0]["language"], "chinese");
+        assert_eq!(items[1]["language"], "english");
+        assert_eq!(items[1]["cover"], "/covers/22.jpg");
+    }
+
+    #[test]
+    fn parse_history_rows_reads_title_id_and_date() {
+        let html = r#"
+        <table><tr class="dstats-row" data-item_id="55">
+          <td>1</td>
+          <td><a href="/book/55/abc">三体</a></td>
+          <td>2024-01-02</td>
+        </tr>
+        <tr class="dstats-row"><td>2</td><td><a href="/book/66/def">The Book</a></td><td>2024-02-03 10:00</td></tr>
+        <tr><td>noise</td></tr></table>
+        "#;
+        let rows = parse_history_rows(html);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["title"], "三体");
+        assert_eq!(rows[0]["book_id"], "55");
+        assert_eq!(rows[0]["date"], "2024-01-02");
+        assert_eq!(rows[1]["book_id"], "66");
+        assert!(parse_history_rows("<html></html>").is_empty());
+    }
+
+    #[test]
+    fn mock_zrecommend_posts_json_and_parses_books() {
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let server = MockServer::start(move |mut req| {
+            let url = req.url().to_string();
+            let method = req.method().as_str().to_string();
+            let ct = header_value(&req, "Content-Type");
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            cap.lock()
+                .unwrap()
+                .push(format!("{method} {url} ct={ct} body={body}"));
+            if url.contains("/papi/book/recommended/mosaic/30") {
+                respond(
+                    req,
+                    200,
+                    vec![("Content-Type", "application/json".into())],
+                    r#"{"success":1,"books":[{"id":101,"isbn":"9781","url":"/book/101/x","title":"三体","author":"刘慈欣","cover":"/c/101.jpg"},{"id":102,"url":"/book/102/y","title":"Dune","author":"Frank"}]}"#.as_bytes().to_vec(),
+                );
+            } else {
+                respond_html(req, 404, "");
+            }
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        let first = client
+            .fetch_zrecommend(&["1".into(), "2".into()], 1)
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0]["title"], "三体");
+        assert_eq!(first[0]["cover"], format!("{}/c/101.jpg", server.base));
+        assert_eq!(first[0]["language"], "chinese");
+        assert_eq!(first[1]["language"], "english");
+        let _ = client.fetch_zrecommend(&["1".into()], 2).unwrap();
+        let logs = captured.lock().unwrap();
+        assert!(
+            logs[0].starts_with("POST /papi/book/recommended/mosaic/30 "),
+            "{}",
+            logs[0]
+        );
+        assert!(logs[0].contains("ct=application/json"), "{}", logs[0]);
+        assert!(logs[0].contains("\"bookIds\":[\"1\",\"2\"]"), "{}", logs[0]);
+        assert!(
+            logs[1].contains("/papi/book/recommended/mosaic/30/2"),
+            "{}",
+            logs[1]
+        );
+    }
+
+    #[test]
+    fn mock_zrecommend_html_response_is_blocked() {
+        let server = MockServer::start(|req| {
+            respond_html(
+                req,
+                200,
+                "<!doctype html><html>Checking your browser</html>",
+            )
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        let err = client.fetch_zrecommend(&["1".into()], 1).unwrap_err();
+        assert!(matches!(err, NetError::Blocked(_)), "{err:?}");
+    }
+
+    #[test]
+    fn mock_json_post_redirect_drops_body_and_method() {
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let server = MockServer::start(move |mut req| {
+            let url = req.url().to_string();
+            let method = req.method().as_str().to_string();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            cap.lock()
+                .unwrap()
+                .push(format!("{method} {url} body={body}"));
+            if url.starts_with("/papi/") {
+                respond(req, 303, vec![("Location", "/next".into())], Vec::new());
+            } else {
+                respond(
+                    req,
+                    200,
+                    vec![("Content-Type", "application/json".into())],
+                    br#"{"success":1,"books":[]}"#.to_vec(),
+                );
+            }
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        let out = client.fetch_zrecommend(&["1".into()], 1).unwrap();
+        assert!(out.is_empty());
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert!(logs[0].starts_with("POST /papi/"), "{}", logs[0]);
+        assert!(logs[1].starts_with("GET /next "), "{}", logs[1]);
+        assert!(
+            logs[1].ends_with("body="),
+            "重定向后不该再带请求体：{}",
+            logs[1]
+        );
+    }
+
+    #[test]
+    fn mock_mylibrary_requires_login_and_reads_book_id_from_href() {
+        let server = MockServer::start(|req| {
+            let url = req.url().to_string();
+            if url.contains("page=1") {
+                respond_html(
+                    req,
+                    200,
+                    r#"<z-bookcard href="/book/777/xyz" extension="epub" rating="4.5" language="chinese"><div slot="title">书库里的书</div><div slot="author">某人</div></z-bookcard>"#,
+                );
+            } else {
+                respond_html(req, 200, LOGIN_HTML);
+            }
+        });
+        let anon = ZlibClient::new(&server.base, "", "");
+        assert!(matches!(
+            anon.fetch_mylibrary(1).unwrap_err(),
+            NetError::NotLoggedIn
+        ));
+
+        let logged = ZlibClient::new(&server.base, "", "");
+        *logged.profile_url.lock().unwrap() = format!("{}/profile/1", server.base);
+        let cards = logged.fetch_mylibrary(1).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["title"], "书库里的书");
+        assert_eq!(cards[0]["book_id"], "777");
+        assert_eq!(cards[0]["href"], format!("{}/book/777/xyz", server.base));
+        assert!(matches!(
+            logged.fetch_mylibrary(2).unwrap_err(),
+            NetError::NotLoggedIn
+        ));
+    }
+
+    #[test]
+    fn mock_download_history_parses_rows_and_detects_login() {
+        let server = MockServer::start(|req| {
+            let url = req.url().to_string();
+            if url.contains("page=1") {
+                respond_html(
+                    req,
+                    200,
+                    r#"<table><tr class="dstats-row" data-item_id="55"><td>1</td><td><a href="/book/55/abc">三体</a></td><td>2024-01-02</td></tr></table>"#,
+                );
+            } else {
+                respond_html(req, 200, LOGIN_HTML);
+            }
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        let rows = client.fetch_download_history(1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "三体");
+        assert_eq!(rows[0]["book_id"], "55");
+        assert!(matches!(
+            client.fetch_download_history(2).unwrap_err(),
+            NetError::NotLoggedIn
+        ));
+    }
+
+    #[test]
+    fn mock_popular_absolutizes_cover_and_link() {
+        let server = MockServer::start(|req| {
+            respond_html(
+                req,
+                200,
+                r#"<z-cover id="11" author="作者甲" title="中文热书"><img src="img/y.svg"><img src="/covers/11.jpg"></z-cover>"#,
+            )
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        let items = client.fetch_popular().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["cover"], format!("{}/covers/11.jpg", server.base));
+        assert_eq!(items[0]["url"], format!("{}/book/11", server.base));
+    }
+
+    /// 联网实测：首页种子 id + Z-Recommend 第 1 页 + 热门榜单。
+    /// 默认跳过（CI 不联网）；本地跑：`cargo test -p dailybooks-net live_fetch_public -- --ignored --nocapture`
+    #[test]
+    #[ignore = "联网测试：需要能访问 Z-Library"]
+    fn live_fetch_public_recommendations() {
+        let client = ZlibClient::new("https://z-lib.by", "", "");
+        let ids = client.fetch_zrecommend_seed_ids().expect("取种子 id 失败");
+        let first = client.fetch_zrecommend(&ids, 1).expect("取 Z-Recommend 失败");
+        let popular = client.fetch_popular().expect("取热门榜单失败");
+        eprintln!(
+            "种子 id={} 本；Z-Recommend 第 1 页 {} 本；热门 {} 本",
+            ids.len(),
+            first.len(),
+            popular.len()
+        );
+        assert!(!ids.is_empty());
+        assert!(!first.is_empty());
+        assert!(!popular.is_empty());
+    }
+
+
+    // ------------------------------------------------------------ 下载加固
+
+    #[test]
+    fn zlib_family_hosts_are_recognised() {
+        assert!(is_zlib_family_host("z-lib.by"));
+        assert!(is_zlib_family_host("zh.z-lib.gs"));
+        assert!(is_zlib_family_host("1lib.sk"));
+        assert!(is_zlib_family_host("cdl.ncdn.ec"));
+        assert!(!is_zlib_family_host("zh.fuckanthropic.ru"));
+        assert!(!is_zlib_family_host("localhost"));
+    }
+
+    #[test]
+    fn decoy_host_is_detected() {
+        assert!(looks_like_decoy_host("https://zh.fuckanthropic.ru/x", "https://z-lib.by"));
+        assert!(!looks_like_decoy_host("https://z-lib.by/book/1", "https://z-lib.by"));
+        assert!(!looks_like_decoy_host("https://cdl.ncdn.ec/files/x.epub", "https://z-lib.by"));
+    }
+
+    #[test]
+    fn cookies_are_not_sent_to_foreign_hosts() {
+        let captured: Arc<Mutex<Vec<(String, String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let server = MockServer::start(move |mut req| {
+            let url = req.url().to_string();
+            cap.lock()
+                .unwrap()
+                .push((
+                    url.clone(),
+                    header_value(&req, "Host"),
+                    header_value(&req, "Cookie"),
+                ));
+            if url.starts_with("/dl/") {
+                let location = format!("http://localhost:{}/file.epub", server_port(&req));
+                respond(req, 302, vec![("Location", location)], Vec::new());
+            } else {
+                respond(req, 200, vec![], b"PK\x03\x04fake".to_vec());
+            }
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        client.set_cookie("remix_userkey", "secret");
+        let resp = client
+            .send_request(Method::GET, &format!("{}/dl/abc", server.base), None, 10.0)
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let logs = captured.lock().unwrap();
+        assert!(
+            logs[0].2.contains("remix_userkey=secret"),
+            "同域应带 Cookie：{:?}",
+            logs[0]
+        );
+        assert!(logs[1].1.starts_with("localhost"), "应跳到另一个主机名：{:?}", logs[1]);
+        assert!(logs[1].2.is_empty(), "跨域不该带 Cookie：{:?}", logs[1]);
+    }
+
+    fn server_port(req: &tiny_http::Request) -> u16 {
+        // 从 Host 头里取端口，构造同端口但不同主机名的地址。
+        let host = req
+            .headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Host"))
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        host.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(80)
+    }
+
+    #[test]
+    fn detail_page_redirect_to_decoy_host_reports_chinese_error() {
+        let server = MockServer::start(move |req| {
+            let url = req.url().to_string();
+            if url.starts_with("/s/") {
+                respond_html(
+                    req,
+                    200,
+                    r#"<z-bookcard href="/book/1" extension="epub" rating="4.5" language="chinese"><div slot="title">神墓</div></z-bookcard>"#,
+                );
+            } else if url.starts_with("/book/1") {
+                let location = format!("http://localhost:{}/decoy", server_port(&req));
+                respond(req, 302, vec![("Location", location)], Vec::new());
+            } else {
+                respond_html(req, 200, "<html><body>decoy</body></html>");
+            }
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        client.logged_in.store(true, Ordering::SeqCst);
+        let err = client
+            .download_title("神墓", &std::env::temp_dir(), None)
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("异常域名"), "{message}");
+        assert!(message.contains("localhost"), "{message}");
+    }
+
 }

@@ -8,8 +8,13 @@ use std::sync::LazyLock;
 
 use crate::http;
 
-static TITLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?is)<span[^>]*property="v:itemreviewed"[^>]*>(.*?)</span>"#).unwrap());
+/// `summary` 最长字符数；`reviews` 最多条数。
+const SUMMARY_MAX_CHARS: usize = 1500;
+const MAX_REVIEWS: usize = 3;
+
+static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<span[^>]*property="v:itemreviewed"[^>]*>(.*?)</span>"#).unwrap()
+});
 static RATING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)property="v:average"[^>]*>\s*([\d.]+)"#).unwrap());
 static INTRO_RE: LazyLock<Regex> =
@@ -18,12 +23,91 @@ static INFO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)<div id="info"[^>]*>(.*?)</div>\s*<div"#).unwrap());
 static TAGS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)<a href="/tag/[^"]*"[^>]*>([^<]+)</a>"#).unwrap());
-static DD_PRICE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?is)class="search_now_price"[^>]*>(?:&yen;|¥)\s*([\d.]+)"#).unwrap());
+static DD_PRICE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)class="search_now_price"[^>]*>(?:&yen;|¥)\s*([\d.]+)"#).unwrap()
+});
 static DD_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<p class="name"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*title="([^"]*)""#).unwrap()
 });
 static TAG_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").unwrap());
+// 「热门短评」：一条 <li class="comment-item">…</li>（含有用数 / 作者 / 星级 / 时间 / 正文）。
+static REVIEW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<li[^>]*class="comment-item"[^>]*>(.*?)</li>"#).unwrap());
+static REVIEW_VOTES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)class="vote-count">\s*(\d+)"#).unwrap());
+static REVIEW_AUTHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)class="comment-info">.*?<a[^>]*href="[^"]*"[^>]*>([^<]+)</a>"#).unwrap()
+});
+static REVIEW_STARS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)class="user-stars allstar(\d+) rating""#).unwrap());
+static REVIEW_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<a[^>]*class="comment-time"[^>]*href="([^"]*)"[^>]*>([^<]*)<"#).unwrap()
+});
+static REVIEW_TEXT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<span class="short">(.*?)</span>"#).unwrap());
+static REVIEW_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d{4}-\d{2}-\d{2})").unwrap());
+
+/// 星级：豆瓣用 `allstar{N}0` 表示 N 星（allstar10=1 … allstar50=5），
+/// 也兼容个别页面上直接写一位数的情况。解析不到返回 0。
+fn stars_to_rating(allstar: &str) -> i64 {
+    match allstar.parse::<i64>() {
+        Ok(n) if (10..=50).contains(&n) => n / 10,
+        Ok(n) if (1..=5).contains(&n) => n,
+        _ => 0,
+    }
+}
+
+/// 豆瓣「热门短评」，最多取 `max` 条；页面上没有短评时返回空数组。
+fn parse_reviews(html: &str, max: usize) -> Vec<Value> {
+    REVIEW_RE
+        .captures_iter(html)
+        .take(max)
+        .map(|c| {
+            let item = &c[1];
+            let votes = REVIEW_VOTES_RE
+                .captures(item)
+                .and_then(|m| m[1].parse::<i64>().ok())
+                .unwrap_or(0);
+            let author = REVIEW_AUTHOR_RE
+                .captures(item)
+                .map(|m| strip_tags(&m[1]))
+                .unwrap_or_default();
+            let rating = REVIEW_STARS_RE
+                .captures(item)
+                .map(|m| stars_to_rating(&m[1]))
+                .unwrap_or(0);
+            let (url, date) = match REVIEW_TIME_RE.captures(item) {
+                Some(m) => {
+                    let rel = m[1].trim_start_matches('/');
+                    let url = if rel.is_empty() {
+                        String::new()
+                    } else {
+                        format!("https://book.douban.com/{rel}")
+                    };
+                    let date = REVIEW_DATE_RE
+                        .captures(&m[2])
+                        .map(|d| d[1].to_string())
+                        .unwrap_or_default();
+                    (url, date)
+                }
+                None => (String::new(), String::new()),
+            };
+            let text = REVIEW_TEXT_RE
+                .captures(item)
+                .map(|m| strip_tags(&m[1]))
+                .unwrap_or_default();
+            json!({
+                "author": author,
+                "rating": rating,
+                "votes": votes,
+                "date": date,
+                "url": url,
+                "text": text,
+            })
+        })
+        .collect()
+}
 
 fn strip_tags(s: &str) -> String {
     let text = TAG_STRIP_RE.replace_all(s, "");
@@ -39,9 +123,7 @@ fn strip_tags(s: &str) -> String {
 
 /// 从「标签: 值」的信息块里取一个字段。
 fn info_field(info: &str, label: &str) -> String {
-    let pat = format!(
-        r#"(?is){label}[:：]?\s*</span>\s*(?:<[^>]+>\s*)*([^<]+)"#
-    );
+    let pat = format!(r#"(?is){label}[:：]?\s*</span>\s*(?:<[^>]+>\s*)*([^<]+)"#);
     Regex::new(&pat)
         .ok()
         .and_then(|re| re.captures(info))
@@ -71,16 +153,20 @@ pub fn parse_douban_subject(html: &str) -> Value {
         .map(|c| strip_tags(&c[1]))
         .filter(|t| !t.is_empty())
         .collect();
+    // 完整简介：按字符边界截到 1500 字（不切断多字节字符）。
+    let summary: String = intro.chars().take(SUMMARY_MAX_CHARS).collect();
     json!({
         "title": title,
         "rating": rating,
         "intro": intro,
+        "summary": summary,
         "publisher": info_field(&info, "出版社"),
         "pubdate": info_field(&info, "出版年"),
         "pages": info_field(&info, "页数"),
         "isbn": info_field(&info, "ISBN"),
         "price": info_field(&info, "定价"),
         "tags": tags,
+        "reviews": parse_reviews(html, MAX_REVIEWS),
     })
 }
 
@@ -121,6 +207,9 @@ pub fn fetch_dangdang(title: &str, timeout_secs: f64) -> Value {
 mod tests {
     use super::*;
 
+    /// 豆瓣《三体》条目页真实片段（含 3 条热门短评）。
+    const DOUBAN_FIXTURE: &str = include_str!("../tests/fixtures/douban_subject_2567698.html");
+
     #[test]
     fn parses_douban_subject() {
         let html = r#"
@@ -149,6 +238,77 @@ mod tests {
         assert_eq!(v["isbn"], "9787536692930");
         assert!(v["intro"].as_str().unwrap().contains("红岸工程"));
         assert_eq!(v["tags"][0], "科幻");
+        // 没有短评块 → 空数组，不 panic
+        assert!(v["reviews"].as_array().unwrap().is_empty());
+        assert!(!v["summary"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_douban_summary() {
+        let v = parse_douban_subject(DOUBAN_FIXTURE);
+        let summary = v["summary"].as_str().unwrap();
+        assert!(!summary.is_empty());
+        assert!(summary.chars().count() <= SUMMARY_MAX_CHARS);
+        assert_eq!(summary, v["intro"].as_str().unwrap());
+        assert!(summary.contains("红岸工程"));
+    }
+
+    #[test]
+    fn parses_douban_reviews() {
+        let v = parse_douban_subject(DOUBAN_FIXTURE);
+        let reviews = v["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 3);
+
+        let first = &reviews[0];
+        assert_eq!(first["author"], "姨妈的鸭");
+        assert_eq!(first["rating"], 3);
+        assert_eq!(first["votes"], 1269);
+        assert_eq!(first["date"], "2014-12-01");
+        assert_eq!(
+            first["url"],
+            "https://book.douban.com/comment/868014468/?_spm_id=Mjc0MDUzMjc"
+        );
+        assert_eq!(
+            first["text"],
+            "我看之前接收到了很多关于【神作】【中国第一科幻作品】之类的信息，所以可能让我怀抱的希望太大。这个作品的部分主干的逻辑我是很同意的，但是抛弃掉这些主干逻辑和科幻的外表以后，主要人物和描写手法，都有点像【一点点】非常大流的玄幻文。ps男性科幻作者假如能放弃描写女性，放弃描写科幻爱情的话，那才是中国科幻的春天。"
+        );
+
+        // 第 2、3 条与真实页面一致
+        assert_eq!(reviews[1]["author"], "赫尔西");
+        assert_eq!(reviews[1]["rating"], 4);
+        assert_eq!(reviews[1]["votes"], 760);
+        assert_eq!(reviews[1]["date"], "2014-12-21");
+        assert_eq!(reviews[2]["author"], "同温层轰炸机");
+        assert_eq!(reviews[2]["rating"], 4);
+        assert_eq!(reviews[2]["votes"], 606);
+        assert_eq!(reviews[2]["date"], "2013-04-08");
+    }
+
+    #[test]
+    fn reviews_empty_when_no_comments() {
+        let html = r#"<div id="info"><span class="pl">出版社:</span> 重庆出版社</div>
+        <div>
+        <div class="intro"><p>没有任何热门短评的页面。</p></div>"#;
+        let v = parse_douban_subject(html);
+        assert!(v["reviews"].as_array().unwrap().is_empty());
+        assert!(!v["summary"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviews_tolerate_missing_parts() {
+        // 缺有用数 / 缺星级 / 缺时间 → 对应字段取 0 或空串
+        let html = r#"<li class="comment-item"><div class="comment"><h3>
+        <span class="comment-info"><a href="https://www.douban.com/people/x/">某人</a></span>
+        </h3><p class="comment-content"><span class="short">一句话。</span></p></div></li>"#;
+        let v = parse_douban_subject(html);
+        let r = v["reviews"].as_array().unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["author"], "某人");
+        assert_eq!(r[0]["rating"], 0);
+        assert_eq!(r[0]["votes"], 0);
+        assert_eq!(r[0]["date"], "");
+        assert_eq!(r[0]["url"], "");
+        assert_eq!(r[0]["text"], "一句话。");
     }
 
     #[test]

@@ -56,8 +56,17 @@ pub const HISTORY_KEEP_DAYS: i64 = 45;
 fn search_genres(family: &str) -> &'static [&'static str] {
     match family {
         "webnovel" => &[
-            "无限流", "玄幻", "都市", "重生", "系统流", "高武", "仙侠", "无限游戏", "诸天",
-            "热血", "官场",
+            "无限流",
+            "玄幻",
+            "都市",
+            "重生",
+            "系统流",
+            "高武",
+            "仙侠",
+            "无限游戏",
+            "诸天",
+            "热血",
+            "官场",
         ],
         "suspense" => &["盗墓", "悬疑", "克苏鲁"],
         "psychology" => &["心理学"],
@@ -271,7 +280,9 @@ pub fn is_owned(title: &str, owned: &HashSet<String>) -> bool {
         return true;
     }
     for other in owned {
-        if other.chars().count() >= 3 && (other.contains(key.as_str()) || key.contains(other.as_str())) {
+        if other.chars().count() >= 3
+            && (other.contains(key.as_str()) || key.contains(other.as_str()))
+        {
             return true;
         }
     }
@@ -296,6 +307,7 @@ pub fn build_online_candidates(
     downloads: &[BookSeed],
     owned: Option<&HashSet<String>>,
     excluded: &HashSet<String>,
+    hide_adult: bool,
 ) -> (Vec<Candidate>, Vec<Candidate>) {
     let computed_owned: HashSet<String> = if owned.is_some() {
         HashSet::new()
@@ -309,7 +321,7 @@ pub fn build_online_candidates(
     let mut seen_rec: HashSet<String> = HashSet::new();
     for (rank, item) in zrecommend.iter().enumerate() {
         let raw_title = clean_value_text(item.get("title"));
-        if raw_title.is_empty() || taxonomy::is_explicit_adult(&raw_title) {
+        if raw_title.is_empty() || (hide_adult && taxonomy::is_adult_title(&raw_title)) {
             continue;
         }
         if is_owned(&raw_title, owned) || taxonomy::is_big_box(&raw_title) {
@@ -376,7 +388,7 @@ pub fn build_online_candidates(
             }
             let raw_title = clean_value_text(item.get("title"));
             let title = taxonomy::display_title(&raw_title);
-            if title.is_empty() || taxonomy::is_explicit_adult(&raw_title) {
+            if title.is_empty() || (hide_adult && taxonomy::is_adult_title(&raw_title)) {
                 continue;
             }
             let language = value_text(item.get("language")).to_lowercase();
@@ -395,11 +407,7 @@ pub fn build_online_candidates(
                 continue;
             }
             let mut author = taxonomy::clean_author(&value_text(item.get("author")));
-            if !author.is_empty()
-                && COLLECTION_AUTHORS
-                    .iter()
-                    .any(|name| author.contains(name))
-            {
+            if !author.is_empty() && COLLECTION_AUTHORS.iter().any(|name| author.contains(name)) {
                 continue;
             }
             let cat = taxonomy::primary_category(&taxonomy::category_title(&raw_title));
@@ -491,8 +499,9 @@ pub fn search_keywords(
     let mut counts: HashMap<String, i64> = HashMap::new();
     let mut first_seen_order: Vec<String> = Vec::new();
     for title in library_titles {
-        let family =
-            taxonomy::family_of(&taxonomy::primary_category(&taxonomy::category_title(title)));
+        let family = taxonomy::family_of(&taxonomy::primary_category(&taxonomy::category_title(
+            title,
+        )));
         if !counts.contains_key(&family) {
             counts.insert(family.clone(), 0);
             first_seen_order.push(family.clone());
@@ -591,6 +600,7 @@ pub fn build_search_candidates(
     day: &str,
     allow_network: bool,
     searcher: Option<&dyn Fn(&str) -> Vec<Value>>,
+    hide_adult: bool,
 ) -> Vec<Candidate> {
     let day_resolved = resolve_day(day);
     let mut out: Vec<Candidate> = Vec::new();
@@ -603,10 +613,9 @@ pub fn build_search_candidates(
             let Some(search) = searcher else {
                 continue;
             };
-            let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                search(keyword)
-            }))
-            .unwrap_or_default();
+            let fetched =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search(keyword)))
+                    .unwrap_or_default();
             search_cache_put(conn, keyword, &day_resolved, &fetched);
             cards = Some(fetched);
         }
@@ -614,7 +623,7 @@ pub fn build_search_candidates(
         for (index, card) in cards.iter().enumerate() {
             let rank = (index + 1) as i64;
             if let Some(item) =
-                card_to_candidate(card, keyword, rank, owned, excluded, known_keys)
+                card_to_candidate(card, keyword, rank, owned, excluded, known_keys, hide_adult)
             {
                 known_keys.insert(item.key.clone());
                 out.push(item);
@@ -631,13 +640,14 @@ fn card_to_candidate(
     owned: &HashSet<String>,
     excluded: &HashSet<String>,
     known_keys: &HashSet<String>,
+    hide_adult: bool,
 ) -> Option<Candidate> {
     if !card.is_object() {
         return None;
     }
     let raw_title = clean_value_text(card.get("title"));
     let title = taxonomy::display_title(&raw_title);
-    if title.is_empty() || taxonomy::is_explicit_adult(&raw_title) {
+    if title.is_empty() || (hide_adult && taxonomy::is_adult_title(&raw_title)) {
         return None;
     }
     let language = value_text(card.get("language")).to_lowercase();
@@ -675,7 +685,10 @@ fn card_to_candidate(
         + 2.1 * taxonomy::family_weight(&cat)
         + (0.3 - 0.02 * (rank as f64 - 1.0)).max(0.0)
         + (if rating >= 4.9 { 0.15 } else { 0.0 });
-    let note = format!("Z-Library 搜索「{}」第 {} 条；对口方向：{}", keyword, rank, cat);
+    let note = format!(
+        "Z-Library 搜索「{}」第 {} 条；对口方向：{}",
+        keyword, rank, cat
+    );
     Some(Candidate {
         title,
         raw_title,
@@ -713,20 +726,16 @@ pub fn warm_search_cache(
 ) -> WarmResult {
     let day_resolved = resolve_day(day.unwrap_or(""));
     let mut result = WarmResult::default();
-    for keyword in keywords
-        .iter()
-        .filter(|k| !k.is_empty())
-        .take(limit.max(1))
-    {
+    for keyword in keywords.iter().filter(|k| !k.is_empty()).take(limit.max(1)) {
         if search_cache_get(conn, keyword).is_some() {
             result.cached += 1;
             continue;
         }
         let fetched = match searcher {
-            Some(search) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                search(keyword)
-            }))
-            .unwrap_or_default(),
+            Some(search) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search(keyword)))
+                    .unwrap_or_default()
+            }
             None => Vec::new(),
         };
         search_cache_put(conn, keyword, &day_resolved, &fetched);
@@ -747,14 +756,12 @@ static CHART_ABSTRACT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CHART_RATING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<span class="font-small fleft">\s*([\d.]+)\s*</span>"#).unwrap()
 });
-static TAG_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<h2>\s*<a href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap()
-});
+static TAG_TITLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<h2>\s*<a href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap());
 static TAG_PUB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?s)<div class="pub">(.*?)</div>"#).unwrap());
-static TAG_RATING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<span class="rating_nums">\s*([\d.]+)\s*</span>"#).unwrap()
-});
+static TAG_RATING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<span class="rating_nums">\s*([\d.]+)\s*</span>"#).unwrap());
 static VOTES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d+)人评价\)").unwrap());
 static DOUBAN_TAG_SPAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?s)<span class="tag">(.*?)</span>"#).unwrap());
@@ -762,13 +769,12 @@ static DOUBAN_IMG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<img[^>]+src="(https://img[^"]+?\.jpg)""#).unwrap());
 static STREAK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^连续上榜(\d+)个月").unwrap());
 static TITLE_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s:\s").unwrap());
-static PUB_YEAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(19[5-9]\d|20[0-4]\d)").unwrap());
-static AUTHOR_BAD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(出版社|出版|ISBN|\d{4}|元|平装|精装)").unwrap()
-});
-static LLM_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(\d{1,2})\s*[.、．)]\s*(.+?)\s*$").unwrap()
-});
+static PUB_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(19[5-9]\d|20[0-4]\d)").unwrap());
+static AUTHOR_BAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(出版社|出版|ISBN|\d{4}|元|平装|精装)").unwrap());
+static LLM_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(\d{1,2})\s*[.、．)]\s*(.+?)\s*$").unwrap());
 
 fn strip_tags(text: &str) -> String {
     TAG_RE.replace_all(text, "").into_owned()
@@ -1137,9 +1143,9 @@ pub fn load_history(conn: &Connection, day: &str, days: i64) -> HashMap<String, 
     };
     let today_ord = today.num_days_from_ce() as i64;
     let start_ord = today_ord - days;
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT day, payload FROM booklists WHERE day <= ?1 ORDER BY day DESC LIMIT ?2",
-    ) else {
+    let Ok(mut stmt) = conn
+        .prepare("SELECT day, payload FROM booklists WHERE day <= ?1 ORDER BY day DESC LIMIT ?2")
+    else {
         return HashMap::new();
     };
     let Ok(rows) = stmt.query_map(params![day, days.saturating_mul(2)], |row| {
@@ -1216,11 +1222,7 @@ pub fn recency_penalty(key: &str, history: &HashMap<String, Vec<String>>, day: &
 }
 
 /// 基础分 + 每日微抖动 - 历史惩罚，但**不低于原始分的 60%**。
-pub fn adjusted_score(
-    item: &Candidate,
-    day: &str,
-    history: &HashMap<String, Vec<String>>,
-) -> f64 {
+pub fn adjusted_score(item: &Candidate, day: &str, history: &HashMap<String, Vec<String>>) -> f64 {
     let base = item.score;
     let jitter = if item.source == "zhot" {
         0.0
@@ -1630,14 +1632,12 @@ pub fn meta_line(author: &str, abstract_text: &str) -> String {
     }
 }
 
-fn fallback_why_text(
-    source: &str,
-    title: &str,
-    category: &str,
-    rating: f64,
-    votes: u64,
-) -> String {
-    let category = if category.is_empty() { "其他" } else { category };
+fn fallback_why_text(source: &str, title: &str, category: &str, rating: f64, votes: u64) -> String {
+    let category = if category.is_empty() {
+        "其他"
+    } else {
+        category
+    };
     if source == "douban" && rating != 0.0 {
         return format!(
             "豆瓣 {:.1} 分、{} 人评价，属于{}方向的口碑新书。",
@@ -1645,7 +1645,10 @@ fn fallback_why_text(
         );
     }
     if source == "zhot" {
-        return format!("Z-Library 中文热门搜索里靠前的{}，适合作为近期备选。", category);
+        return format!(
+            "Z-Library 中文热门搜索里靠前的{}，适合作为近期备选。",
+            category
+        );
     }
     format!(
         "按你的书库口味挑出的{}新书《{}》，和已收藏的方向最接近。",
@@ -1882,6 +1885,8 @@ pub struct BuildOptions {
     pub douban_pool: Vec<DoubanItem>,
     /// 定向搜索回调；只在 `allow_network = true` 且缓存未命中时调用。
     pub searcher: Option<Box<dyn Fn(&str) -> Vec<Value>>>,
+    /// 是否按成人词表过滤候选（默认 `true`；对应设置 `zlib_hide_adult`）。
+    pub hide_adult: bool,
 }
 
 impl Default for BuildOptions {
@@ -1895,6 +1900,7 @@ impl Default for BuildOptions {
             zlib_base: String::new(),
             douban_pool: Vec::new(),
             searcher: None,
+            hide_adult: true,
         }
     }
 }
@@ -1912,6 +1918,7 @@ impl Clone for BuildOptions {
             zlib_base: self.zlib_base.clone(),
             douban_pool: self.douban_pool.clone(),
             searcher: None,
+            hide_adult: self.hide_adult,
         }
     }
 }
@@ -1927,6 +1934,7 @@ impl std::fmt::Debug for BuildOptions {
             .field("zlib_base", &self.zlib_base)
             .field("douban_pool", &self.douban_pool)
             .field("searcher", &self.searcher.as_ref().map(|_| "<fn>"))
+            .field("hide_adult", &self.hide_adult)
             .finish()
     }
 }
@@ -1954,6 +1962,7 @@ pub fn build_with_pool(
         &downloads,
         Some(&owned),
         &excluded,
+        opts.hide_adult,
     );
     let mut personalized: Vec<Candidate> = Vec::with_capacity(zhot.len() + zrec.len());
     personalized.extend(zhot);
@@ -1975,9 +1984,7 @@ pub fn build_with_pool(
     }
     let mut gaps: Vec<String> = quota
         .iter()
-        .filter(|(family, need)| {
-            supplied.get(family.as_str()).copied().unwrap_or(0) < **need
-        })
+        .filter(|(family, need)| supplied.get(family.as_str()).copied().unwrap_or(0) < **need)
         .map(|(family, _)| family.clone())
         .collect();
     gaps.sort_by(|a, b| {
@@ -2005,6 +2012,7 @@ pub fn build_with_pool(
             &day,
             opts.allow_network,
             opts.searcher.as_deref(),
+            opts.hide_adult,
         );
         if !extra.is_empty() {
             personalized.extend(extra);
@@ -2098,6 +2106,7 @@ fn generate_inner(
         zlib_base: opts.zlib_base.clone(),
         douban_pool: opts.douban_pool.clone(),
         searcher: None,
+        hide_adult: opts.hide_adult,
     };
     let (mut books, pool) = build_with_pool(conn, &build_opts)?;
     enrich_why_template(&mut books);
@@ -2394,8 +2403,7 @@ pub fn refill(
 pub fn history(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<Booklist>> {
     let raw_limit = if limit == 0 { 14 } else { limit };
     let limit = raw_limit.clamp(1, 120);
-    let mut stmt =
-        conn.prepare("SELECT day, payload FROM booklists ORDER BY day DESC LIMIT ?1")?;
+    let mut stmt = conn.prepare("SELECT day, payload FROM booklists ORDER BY day DESC LIMIT ?1")?;
     let rows = stmt.query_map(params![limit], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -2420,7 +2428,6 @@ pub fn history(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<Booklist>>
     }
     Ok(out)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2567,7 +2574,11 @@ mod tests {
     fn explore_keeps_total_quota() {
         for explore in [0.0_f64, 0.1, 0.2, 0.35, 0.5] {
             let quota = allocate_family_quota(10, None, &empty_bias(), explore, &empty_counts());
-            assert_eq!(quota.values().sum::<i64>(), 10, "explore={explore}: {quota:?}");
+            assert_eq!(
+                quota.values().sum::<i64>(),
+                10,
+                "explore={explore}: {quota:?}"
+            );
         }
     }
 
@@ -2577,16 +2588,20 @@ mod tests {
         let explored = allocate_family_quota(10, None, &empty_bias(), 0.2, &empty_counts());
         assert!(!plain.contains_key("scifi"));
         assert!(explored.get("scifi").copied().unwrap_or(0) >= 1);
-        let extra: HashSet<&String> = explored.keys().filter(|k| !plain.contains_key(*k)).collect();
+        let extra: HashSet<&String> = explored
+            .keys()
+            .filter(|k| !plain.contains_key(*k))
+            .collect();
         assert!(!extra.is_empty() && extra.len() <= 2);
         for family in extra {
-            assert!(!matches!(family.as_str(), "webnovel" | "suspense" | "psychology"));
+            assert!(!matches!(
+                family.as_str(),
+                "webnovel" | "suspense" | "psychology"
+            ));
         }
         let gained: i64 = explored
             .iter()
-            .map(|(family, count)| {
-                (count - plain.get(family).copied().unwrap_or(0)).max(0)
-            })
+            .map(|(family, count)| (count - plain.get(family).copied().unwrap_or(0)).max(0))
             .sum();
         assert!(gained <= 2);
         assert_eq!(explored.values().sum::<i64>(), 10);
@@ -2596,7 +2611,9 @@ mod tests {
     fn explore_slots_pick_low_weight_families_at_20() {
         let quota = allocate_family_quota(20, None, &empty_bias(), 0.2, &empty_counts());
         assert_eq!(quota.values().sum::<i64>(), 20);
-        assert!(quota.keys().any(|f| matches!(f.as_str(), "scifi" | "learning" | "business")));
+        assert!(quota
+            .keys()
+            .any(|f| matches!(f.as_str(), "scifi" | "learning" | "business")));
     }
 
     #[test]
@@ -2674,7 +2691,10 @@ mod tests {
             &empty_counts(),
         );
         assert_eq!(
-            chosen.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            chosen
+                .iter()
+                .map(|item| item.key.as_str())
+                .collect::<Vec<_>>(),
             vec!["k1"]
         );
     }
@@ -2689,7 +2709,14 @@ mod tests {
             .map(|i| candidate(&format!("w{i}"), "webnovel", 5.0 - i as f64 * 0.01, "zrec"))
             .collect();
         let douban: Vec<Candidate> = (0..10)
-            .map(|i| candidate(&format!("d{i}"), "literature", 6.0 - i as f64 * 0.01, "douban"))
+            .map(|i| {
+                candidate(
+                    &format!("d{i}"),
+                    "literature",
+                    6.0 - i as f64 * 0.01,
+                    "douban",
+                )
+            })
             .collect();
         let chosen = choose_books(
             &personalized,
@@ -2719,7 +2746,14 @@ mod tests {
         ]);
         let personalized = vec![candidate("w0", "webnovel", 5.0, "zrec")];
         let douban: Vec<Candidate> = (0..5)
-            .map(|i| candidate(&format!("d{i}"), "literature", 6.0 - i as f64 * 0.01, "douban"))
+            .map(|i| {
+                candidate(
+                    &format!("d{i}"),
+                    "literature",
+                    6.0 - i as f64 * 0.01,
+                    "douban",
+                )
+            })
             .collect();
         let chosen = choose_books(
             &personalized,
@@ -2812,7 +2846,12 @@ mod tests {
             }]
         };
         let mut first = make();
-        annotate(&mut first, &BTreeMap::new(), &HashMap::new(), "2026-01-20|p");
+        annotate(
+            &mut first,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            "2026-01-20|p",
+        );
         let item = &first[0];
         assert!(!item.tags.is_empty());
         assert!(item.tags.iter().any(|hit| hit.dim == "genre"));
@@ -2820,10 +2859,20 @@ mod tests {
         approx(item.base_score, 4.0);
         let expected =
             4.0 * (0.5 + TASTE_WEIGHT * item.taste) * (1.0 + COMPOSITE_BONUS * 8.5 / 10.0);
-        assert!((item.score - round3(expected)).abs() < 0.02, "{} vs {}", item.score, expected);
+        assert!(
+            (item.score - round3(expected)).abs() < 0.02,
+            "{} vs {}",
+            item.score,
+            expected
+        );
 
         let mut second = make();
-        annotate(&mut second, &BTreeMap::new(), &HashMap::new(), "2026-01-20|p");
+        annotate(
+            &mut second,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            "2026-01-20|p",
+        );
         assert_eq!(first, second);
     }
 
@@ -2865,7 +2914,11 @@ mod tests {
 
     #[test]
     fn buy_links_has_five_entries() {
-        let links = buy_links("三体", "https://book.douban.com/subject/1/", Some("https://z.test/"));
+        let links = buy_links(
+            "三体",
+            "https://book.douban.com/subject/1/",
+            Some("https://z.test/"),
+        );
         assert_eq!(links.len(), 5);
         let q = urlencoding::encode("三体");
         assert_eq!(links[0].name, "Z-Library");
@@ -2873,9 +2926,15 @@ mod tests {
         assert_eq!(links[1].name, "豆瓣");
         assert_eq!(links[1].url, "https://book.douban.com/subject/1/");
         assert_eq!(links[2].name, "京东搜");
-        assert_eq!(links[2].url, format!("https://search.jd.com/Search?keyword={q}"));
+        assert_eq!(
+            links[2].url,
+            format!("https://search.jd.com/Search?keyword={q}")
+        );
         assert_eq!(links[3].name, "当当搜");
-        assert_eq!(links[3].url, format!("https://search.dangdang.com/?key={q}"));
+        assert_eq!(
+            links[3].url,
+            format!("https://search.dangdang.com/?key={q}")
+        );
         assert_eq!(links[4].name, "多抓鱼");
         assert_eq!(
             links[4].url,
@@ -2896,7 +2955,10 @@ mod tests {
     #[test]
     fn meta_line_prefers_author_then_abstract() {
         assert_eq!(meta_line(" [美] 刘慈欣 ; 某人 ", "摘要"), "刘慈欣");
-        assert_eq!(meta_line("", "  刘慈欣 / 重庆出版社  "), "刘慈欣 / 重庆出版社");
+        assert_eq!(
+            meta_line("", "  刘慈欣 / 重庆出版社  "),
+            "刘慈欣 / 重庆出版社"
+        );
         assert_eq!(meta_line("", ""), "");
     }
 
@@ -2928,7 +2990,10 @@ mod tests {
         assert_eq!(book.votes, 12);
         assert_eq!(book.taste, 0.61234);
         assert_eq!(book.meta, "刘慈欣");
-        assert_eq!(book.zlib_url, format!("https://z.test/s/{}?", urlencoding::encode("三体")));
+        assert_eq!(
+            book.zlib_url,
+            format!("https://z.test/s/{}?", urlencoding::encode("三体"))
+        );
         assert_eq!(book.buy_links.len(), 5);
 
         let douban = Candidate {
@@ -2991,12 +3056,21 @@ mod tests {
         ];
         let reply = "1. 《三体》值得一读\n2、「这是第二本的理由」\n3. 越界\nabc\n";
         let reasons = parse_llm_reasons(reply, &books);
-        assert_eq!(reasons.get("三体").map(|s| s.as_str()), Some("《三体》值得一读"));
-        assert_eq!(reasons.get("活着").map(|s| s.as_str()), Some("这是第二本的理由"));
+        assert_eq!(
+            reasons.get("三体").map(|s| s.as_str()),
+            Some("《三体》值得一读")
+        );
+        assert_eq!(
+            reasons.get("活着").map(|s| s.as_str()),
+            Some("这是第二本的理由")
+        );
         assert_eq!(reasons.len(), 2);
 
         let entities = parse_llm_reasons("1. Tom &amp; Jerry", &books);
-        assert_eq!(entities.get("三体").map(|s| s.as_str()), Some("Tom & Jerry"));
+        assert_eq!(
+            entities.get("三体").map(|s| s.as_str()),
+            Some("Tom & Jerry")
+        );
 
         let long_reason = "长".repeat(200);
         let truncated = parse_llm_reasons(&format!("1. {long_reason}"), &books);
@@ -3028,7 +3102,7 @@ mod tests {
         excluded.insert("白夜行".to_string());
         let hot: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let (zrec, zhot) =
-            build_online_candidates(&library, &zrecommend, &hot, &[], None, &excluded);
+            build_online_candidates(&library, &zrecommend, &hot, &[], None, &excluded, true);
         assert!(zhot.is_empty());
         assert_eq!(
             zrec.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),
@@ -3080,9 +3154,8 @@ mod tests {
         let psychology = vec![
             json!({"title": "被讨厌的勇气", "author": "岸见一郎", "language": "chinese", "rating": 5.0}),
         ];
-        let ignored = vec![
-            json!({"title": "玄幻词", "author": "甲", "language": "chinese", "rating": 5.0}),
-        ];
+        let ignored =
+            vec![json!({"title": "玄幻词", "author": "甲", "language": "chinese", "rating": 5.0})];
         let mut hot = BTreeMap::new();
         hot.insert("玄幻".to_string(), xuanhuan);
         hot.insert("心理学".to_string(), psychology);
@@ -3095,6 +3168,7 @@ mod tests {
             &[],
             Some(&HashSet::new()),
             &HashSet::new(),
+            true,
         );
         assert!(zrec.is_empty());
         let titles: Vec<&str> = zhot.iter().map(|c| c.title.as_str()).collect();
@@ -3126,9 +3200,7 @@ mod tests {
         assert_eq!(zhot[3].rec_rank, 1);
         approx(
             zhot[3].score,
-            round3(
-                3.3 + 2.1 * taxonomy::family_weight("心理学自助") + 0.45 + 0.15
-            ),
+            round3(3.3 + 2.1 * taxonomy::family_weight("心理学自助") + 0.45 + 0.15),
         );
     }
 
@@ -3147,6 +3219,7 @@ mod tests {
             &[],
             Some(&HashSet::new()),
             &HashSet::new(),
+            true,
         );
         assert_eq!(zrec.len(), 1);
         assert_eq!(zrec[0].key, "宿命之环");
@@ -3158,11 +3231,15 @@ mod tests {
         let mut hot = BTreeMap::new();
         hot.insert(
             "玄幻".to_string(),
-            vec![json!({"title": "官场玄幻", "author": "甲", "language": "chinese", "rating": 5.0})],
+            vec![
+                json!({"title": "官场玄幻", "author": "甲", "language": "chinese", "rating": 5.0}),
+            ],
         );
         hot.insert(
             "官场".to_string(),
-            vec![json!({"title": "官场玄幻", "author": "甲", "language": "chinese", "rating": 4.8})],
+            vec![
+                json!({"title": "官场玄幻", "author": "甲", "language": "chinese", "rating": 4.8}),
+            ],
         );
         let (_, zhot) = build_online_candidates(
             &[],
@@ -3171,6 +3248,7 @@ mod tests {
             &[],
             Some(&HashSet::new()),
             &HashSet::new(),
+            true,
         );
         assert_eq!(zhot.len(), 1);
         approx(zhot[0].score, 6.0);
@@ -3187,7 +3265,9 @@ mod tests {
         let mut hot = BTreeMap::new();
         hot.insert(
             "玄幻".to_string(),
-            vec![json!({"title": long_title, "author": "甲", "language": "chinese", "rating": 5.0})],
+            vec![
+                json!({"title": long_title, "author": "甲", "language": "chinese", "rating": 5.0}),
+            ],
         );
         let (_, zhot) = build_online_candidates(
             &[],
@@ -3196,6 +3276,7 @@ mod tests {
             &[],
             Some(&HashSet::new()),
             &HashSet::new(),
+            true,
         );
         assert!(zhot.is_empty());
     }
@@ -3279,6 +3360,7 @@ mod tests {
             "2026-02-01",
             false,
             None,
+            true,
         );
         assert_eq!(out.len(), 1);
         let item = &out[0];
@@ -3313,6 +3395,7 @@ mod tests {
             "2026-02-01",
             false,
             None,
+            true,
         );
         assert!(out2.is_empty());
     }
@@ -3338,6 +3421,7 @@ mod tests {
             "2026-01-01",
             false,
             Some(searcher_ref),
+            true,
         );
         assert!(out.is_empty());
         assert!(calls.borrow().is_empty());
@@ -3368,6 +3452,7 @@ mod tests {
             "2026-01-01",
             true,
             Some(searcher_ref),
+            true,
         );
         assert_eq!(out.len(), 1);
         assert_eq!(*calls.borrow(), 1);
@@ -3383,6 +3468,7 @@ mod tests {
             "2026-01-02",
             true,
             Some(searcher_ref),
+            true,
         );
         assert_eq!(out2.len(), 1);
         assert_eq!(*calls.borrow(), 1);
@@ -3423,6 +3509,7 @@ mod tests {
             "2026-01-01",
             true,
             Some(searcher_ref),
+            true,
         );
         out.sort_by(|a, b| a.rec_rank.cmp(&b.rec_rank));
         let titles: Vec<&str> = out.iter().map(|c| c.title.as_str()).collect();
@@ -3464,6 +3551,7 @@ mod tests {
             "2026-01-01",
             true,
             Some(searcher_ref),
+            true,
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].category, "历史社科");
@@ -3479,13 +3567,7 @@ mod tests {
         };
         let searcher_ref: &dyn Fn(&str) -> Vec<Value> = &searcher;
         let keywords = vec!["玄幻".to_string(), "悬疑".to_string()];
-        let first = warm_search_cache(
-            &conn,
-            &keywords,
-            Some("2026-01-01"),
-            5,
-            Some(searcher_ref),
-        );
+        let first = warm_search_cache(&conn, &keywords, Some("2026-01-01"), 5, Some(searcher_ref));
         assert_eq!(
             first,
             WarmResult {
@@ -3494,13 +3576,7 @@ mod tests {
             }
         );
         assert_eq!(*calls.borrow(), vec!["玄幻", "悬疑"]);
-        let second = warm_search_cache(
-            &conn,
-            &keywords,
-            Some("2026-01-01"),
-            5,
-            Some(searcher_ref),
-        );
+        let second = warm_search_cache(&conn, &keywords, Some("2026-01-01"), 5, Some(searcher_ref));
         assert_eq!(
             second,
             WarmResult {
@@ -3689,12 +3765,7 @@ mod tests {
             source: "douban".into(),
             ..Default::default()
         };
-        let out = build_douban_candidates(
-            &[item],
-            &HashSet::new(),
-            2026,
-            &HashSet::new(),
-        );
+        let out = build_douban_candidates(&[item], &HashSet::new(), 2026, &HashSet::new());
         assert_eq!(out.len(), 1);
         let c = &out[0];
         assert_eq!(c.title, "万历十五年");
@@ -3827,23 +3898,15 @@ mod tests {
             json!({"title": "围城", "author": "钱钟书"}),
             json!({"title": "平凡的世界", "author": "路遥"}),
         ];
-        let hot = |title: &str, author: &str| {
-            json!({"title": title, "author": author, "language": "chinese", "rating": 5.0})
-        };
+        let hot = |title: &str, author: &str| json!({"title": title, "author": author, "language": "chinese", "rating": 5.0});
         let mut queries: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         queries.insert(
             "玄幻".to_string(),
-            vec![
-                hot("大奉打更人", "卖报小郎君"),
-                hot("完美世界", "辰东"),
-            ],
+            vec![hot("大奉打更人", "卖报小郎君"), hot("完美世界", "辰东")],
         );
         queries.insert(
             "无限流".to_string(),
-            vec![
-                hot("十日终焉", "杀虫队队员"),
-                hot("惊悚乐园", "三天两觉"),
-            ],
+            vec![hot("十日终焉", "杀虫队队员"), hot("惊悚乐园", "三天两觉")],
         );
         queries.insert("悬疑".to_string(), vec![hot("沙海", "南派三叔")]);
         queries.insert("官场".to_string(), vec![hot("侯卫东官场笔记", "小桥老树")]);
@@ -3851,10 +3914,7 @@ mod tests {
         queries.insert("商业".to_string(), vec![hot("认识商业", "威廉·尼克尔斯")]);
         queries.insert(
             "推理".to_string(),
-            vec![
-                hot("恶意", "东野圭吾"),
-                hot("罗杰疑案", "阿加莎·克里斯蒂"),
-            ],
+            vec![hot("恶意", "东野圭吾"), hot("罗杰疑案", "阿加莎·克里斯蒂")],
         );
         queries.insert("心理学".to_string(), vec![hot("被讨厌的勇气", "岸见一郎")]);
         queries.insert(
@@ -3900,7 +3960,11 @@ mod tests {
         assert_eq!(books.len(), 10);
         let web = books.iter().filter(|b| b.family == "webnovel").count();
         let literature = books.iter().filter(|b| b.family == "literature").count();
-        assert!(web >= 4, "webnovel={web}, families={:?}", books.iter().map(|b| &b.family).collect::<Vec<_>>());
+        assert!(
+            web >= 4,
+            "webnovel={web}, families={:?}",
+            books.iter().map(|b| &b.family).collect::<Vec<_>>()
+        );
         assert!(literature <= 2, "literature={literature}");
         assert!(books.iter().all(|b| !b.family.is_empty()));
         assert!(pool.len() <= 30);
@@ -3978,7 +4042,8 @@ mod tests {
     fn generate_saves_booklist_with_template_why_and_no_network() {
         let conn = seeded_conn();
         let mut o = test_opts(5, 0.0, "2026-01-10");
-        let searcher = |_: &str| -> Vec<Value> { panic!("generate 热路径不该调用 searcher") };
+        let searcher =
+            |_: &str| -> Vec<Value> { panic!("generate 热路径不该调用 searcher") };
         o.allow_network = true;
         o.searcher = Some(Box::new(searcher));
 
@@ -4040,7 +4105,10 @@ mod tests {
         assert_eq!(book.rating, 9.0);
         assert_eq!(book.rating_scale, 5.0);
         assert_eq!(book.composite, 9.0);
-        assert!(book.ratings.iter().any(|r| r.source == "douban" && r.score == 9.0));
+        assert!(book
+            .ratings
+            .iter()
+            .any(|r| r.source == "douban" && r.score == 9.0));
         assert!(!book.why.is_empty());
     }
 
@@ -4061,11 +4129,23 @@ mod tests {
         assert_eq!(refilled.count, 5);
         assert_eq!(refilled.books.len(), 5);
         assert_eq!(refilled.day, "2026-01-10");
-        let first_three: Vec<String> = refilled.books.iter().take(3).map(|b| b.title.clone()).collect();
+        let first_three: Vec<String> = refilled
+            .books
+            .iter()
+            .take(3)
+            .map(|b| b.title.clone())
+            .collect();
         assert_eq!(first_three, original[..3]);
         assert!(refilled.books[3..].iter().all(|b| !b.why.is_empty()));
         assert_eq!(get_booklist(&conn, "2026-01-10").unwrap().unwrap().count, 5);
-        assert_eq!(get_booklist(&conn, "2026-01-10").unwrap().unwrap().books.len(), 5);
+        assert_eq!(
+            get_booklist(&conn, "2026-01-10")
+                .unwrap()
+                .unwrap()
+                .books
+                .len(),
+            5
+        );
     }
 
     #[test]
@@ -4172,8 +4252,14 @@ mod tests {
         let o = test_opts(5, 0.0, "2026-01-10");
         let generated = generate(&conn, &o).unwrap();
         let disliked = generated.books[0].clone();
-        feedback::set_feedback(&conn, &disliked.title, "dislike", &disliked.family, &disliked.key)
-            .unwrap();
+        feedback::set_feedback(
+            &conn,
+            &disliked.title,
+            "dislike",
+            &disliked.family,
+            &disliked.key,
+        )
+        .unwrap();
         let result = refill(&conn, None, false, &o).unwrap();
         assert_eq!(result.day, "2026-01-10");
         assert_eq!(result.count, 5);
@@ -4192,8 +4278,14 @@ mod tests {
         let o = test_opts(5, 0.0, "2026-01-10");
         let generated = generate(&conn, &o).unwrap();
         let disliked = generated.books[0].clone();
-        feedback::set_feedback(&conn, &disliked.title, "dislike", &disliked.family, &disliked.key)
-            .unwrap();
+        feedback::set_feedback(
+            &conn,
+            &disliked.title,
+            "dislike",
+            &disliked.family,
+            &disliked.key,
+        )
+        .unwrap();
         let result = refill(&conn, None, true, &o).unwrap();
         assert_eq!(result.count, 4);
         assert_eq!(result.refilled, None);
@@ -4250,14 +4342,8 @@ mod tests {
             &vec!["2026-01-10".to_string()]
         );
         let recent = load_history(&conn, "2026-01-10", 3);
-        assert_eq!(
-            recent.get("三体").unwrap(),
-            &vec!["2026-01-10".to_string()]
-        );
-        assert_eq!(
-            recent.get("活着").unwrap(),
-            &vec!["2026-01-10".to_string()]
-        );
+        assert_eq!(recent.get("三体").unwrap(), &vec!["2026-01-10".to_string()]);
+        assert_eq!(recent.get("活着").unwrap(), &vec!["2026-01-10".to_string()]);
         assert!(load_history(&conn, "not-a-date", 45).is_empty());
     }
 
@@ -4370,7 +4456,10 @@ mod tests {
             .chain(pool.iter())
             .map(|b| b.key.as_str())
             .collect();
-        assert!(all_keys.contains("无限流新书"), "缺口搜索命中缓存的书应进入候选池");
+        assert!(
+            all_keys.contains("无限流新书"),
+            "缺口搜索命中缓存的书应进入候选池"
+        );
         assert!(books.len() + pool.len() <= 18);
     }
 

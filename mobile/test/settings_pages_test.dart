@@ -103,7 +103,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('数据'), findsNWidgets(2));
     expect(find.text('关于'), findsNWidgets(2));
-    expect(find.text('Z-Library'), findsOneWidget);
+    expect(find.text('Z-Library 与隐私'), findsOneWidget);
     expect(find.text('大模型'), findsOneWidget);
     expect(find.text('书源管理'), findsOneWidget);
     // 引擎不可用时，Z-Library 与大模型的副标题给出中文提示。

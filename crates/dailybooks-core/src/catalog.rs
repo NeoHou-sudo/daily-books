@@ -233,7 +233,10 @@ fn fill_missing(existing: &Entry, item: &Map<String, Value>, author: &str) -> En
         ("language", clean_text(&as_text(item.get("language")))),
         ("extension", clean_text(&as_text(item.get("extension")))),
         ("filesize", clean_text(&as_text(item.get("filesize")))),
-        ("book_id", clean_text(&py_or_text(item, &["book_id", "zlib_id"]))),
+        (
+            "book_id",
+            clean_text(&py_or_text(item, &["book_id", "zlib_id"])),
+        ),
     ];
     for (field, value) in pairs {
         let slot: &mut String = match field {
@@ -604,7 +607,10 @@ pub fn save_snapshot_meta(conn: &Connection, snapshot: &Snapshot) -> rusqlite::R
         .cloned()
         .collect();
     let stored_zrecommend = if zrecommend.is_empty() {
-        previous.get("zrecommend").cloned().unwrap_or_else(|| json!([]))
+        previous
+            .get("zrecommend")
+            .cloned()
+            .unwrap_or_else(|| json!([]))
     } else {
         Value::Array(zrecommend)
     };
@@ -667,10 +673,28 @@ pub fn snapshot(conn: &Connection) -> rusqlite::Result<Snapshot> {
     })
 }
 
+/// 清掉公开推荐快照（退出登录时用；书库 / 下载历史的目录行由调用方另外删）。
+pub fn clear_snapshot(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM door_state WHERE key = ?1",
+        params![SNAPSHOT_KEY],
+    )?;
+    Ok(())
+}
+
+/// 按来源删除目录行，返回删除条数（退出登录清 Z-Library 派生数据用）。
+pub fn delete_catalog_by_origins(conn: &Connection, origins: &[&str]) -> rusqlite::Result<usize> {
+    if origins.is_empty() {
+        return Ok(0);
+    }
+    let marks = vec!["?"; origins.len()].join(",");
+    let sql = format!("DELETE FROM catalog_books WHERE origin IN ({marks})");
+    conn.execute(&sql, params_from_iter(origins.iter()))
+}
+
 /// 某 origin 下已入库的书（title/author）。
 fn rows_by_origin(conn: &Connection, origin: &str) -> rusqlite::Result<Vec<BookSeed>> {
-    let mut stmt =
-        conn.prepare("SELECT title, author FROM catalog_books WHERE origin = ?1")?;
+    let mut stmt = conn.prepare("SELECT title, author FROM catalog_books WHERE origin = ?1")?;
     let rows = stmt.query_map([origin], |row| {
         Ok(BookSeed {
             title: row_str(row, "title")?,
@@ -817,10 +841,7 @@ pub fn search(
         where_parts.push("category = ?".to_string());
         params.push(SqlValue::Text(tag));
     } else if !include_hidden && !HIDDEN_CATEGORIES.is_empty() {
-        let mut hidden: Vec<String> = HIDDEN_CATEGORIES
-            .iter()
-            .map(|c| c.to_string())
-            .collect();
+        let mut hidden: Vec<String> = HIDDEN_CATEGORIES.iter().map(|c| c.to_string()).collect();
         hidden.sort();
         let placeholders = vec!["?"; hidden.len()].join(", ");
         where_parts.push(format!("category NOT IN ({placeholders})"));
@@ -1011,10 +1032,7 @@ mod tests {
             zlib_url_default("三体"),
             "https://z-lib.by/s/%E4%B8%89%E4%BD%93?"
         );
-        assert_eq!(
-            zlib_url_default("a b"),
-            "https://z-lib.by/s/a%20b?"
-        );
+        assert_eq!(zlib_url_default("a b"), "https://z-lib.by/s/a%20b?");
         assert_eq!(
             zlib_url_with("三体", "https://example.org"),
             "https://example.org/s/%E4%B8%89%E4%BD%93?"
@@ -1072,7 +1090,13 @@ mod tests {
         let conn = mem();
         // 第一次：只有书名，其余空
         let first = import_lib(&conn, &json!([{"title": "三体"}]));
-        assert_eq!(first, ImportResult { imported: 1, skipped: 0 });
+        assert_eq!(
+            first,
+            ImportResult {
+                imported: 1,
+                skipped: 0
+            }
+        );
         let before = row_by_title(&conn, "三体");
         assert_eq!(before.author, "");
         assert_eq!(before.year, "");
@@ -1102,7 +1126,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(second, ImportResult { imported: 0, skipped: 1 });
+        assert_eq!(
+            second,
+            ImportResult {
+                imported: 0,
+                skipped: 1
+            }
+        );
         let filled = row_by_title(&conn, "三体");
         assert_eq!(filled.title, "三体"); // 已入库标题不被覆盖
         assert_eq!(filled.author, "刘慈欣");
@@ -1140,7 +1170,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(third, ImportResult { imported: 0, skipped: 1 });
+        assert_eq!(
+            third,
+            ImportResult {
+                imported: 0,
+                skipped: 1
+            }
+        );
         let kept = row_by_title(&conn, "三体");
         assert_eq!(kept.author, "刘慈欣");
         assert_eq!(kept.year, "2008");
@@ -1247,7 +1283,8 @@ mod tests {
     fn import_download_duplicate_of_library_is_skipped() {
         let conn = mem();
         let library = json!([{"title": "三体", "author": "刘慈欣"}]);
-        let downloads = json!([{"title": "三体（全三册）", "author": "另一人", "extension": "epub"}]);
+        let downloads =
+            json!([{"title": "三体（全三册）", "author": "另一人", "extension": "epub"}]);
         let res = import_snapshot(
             &conn,
             library.as_array().unwrap(),
@@ -1255,7 +1292,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(res, ImportResult { imported: 1, skipped: 1 });
+        assert_eq!(
+            res,
+            ImportResult {
+                imported: 1,
+                skipped: 1
+            }
+        );
         let row = row_by_title(&conn, "三体");
         assert_eq!(row.origin, "library");
         // 下载条目补空字段，但不覆盖已有作者
@@ -1352,8 +1395,13 @@ mod tests {
             )]),
             ..Default::default()
         };
-        import_snapshot(&conn, &json!([{"title": "三体"}]).as_array().unwrap(), &[], Some(&meta))
-            .unwrap();
+        import_snapshot(
+            &conn,
+            &json!([{"title": "三体"}]).as_array().unwrap(),
+            &[],
+            Some(&meta),
+        )
+        .unwrap();
         import_lib(&conn, &json!([{"title": "诡秘之主"}]));
         let snap = snapshot(&conn).unwrap();
         assert_eq!(snap.library.len(), 1);
@@ -1384,7 +1432,10 @@ mod tests {
         assert_eq!(items.last().unwrap().count, 5);
         assert_eq!(
             items.last().unwrap().count,
-            items[..items.len() - 1].iter().map(|t| t.count).sum::<i64>()
+            items[..items.len() - 1]
+                .iter()
+                .map(|t| t.count)
+                .sum::<i64>()
         );
         // 男频网文 2 本排第一；其余数量相同（1），按 tag 升序
         assert_eq!(items[0].tag, "男频网文");
@@ -1405,11 +1456,17 @@ mod tests {
         let conn = mem();
         assert_eq!(
             tags(&conn).unwrap(),
-            vec![TagCount { tag: "全部".into(), count: 0 }]
+            vec![TagCount {
+                tag: "全部".into(),
+                count: 0
+            }]
         );
         assert_eq!(
             formats(&conn, &[]).unwrap(),
-            vec![FormatCount { ext: String::new(), count: 0 }]
+            vec![FormatCount {
+                ext: String::new(),
+                count: 0
+            }]
         );
     }
 
@@ -1440,20 +1497,38 @@ mod tests {
         assert_eq!(
             no_epub,
             vec![
-                FormatCount { ext: "pdf".into(), count: 2 },
-                FormatCount { ext: String::new(), count: 2 },
+                FormatCount {
+                    ext: "pdf".into(),
+                    count: 2
+                },
+                FormatCount {
+                    ext: String::new(),
+                    count: 2
+                },
             ]
         );
         let no_pdf = formats(&conn, &[".Pdf".to_string()]).unwrap();
         assert_eq!(
             no_pdf,
             vec![
-                FormatCount { ext: "epub".into(), count: 2 },
-                FormatCount { ext: String::new(), count: 2 },
+                FormatCount {
+                    ext: "epub".into(),
+                    count: 2
+                },
+                FormatCount {
+                    ext: String::new(),
+                    count: 2
+                },
             ]
         );
         let none = formats(&conn, &[".epub".to_string(), "PDF".to_string()]).unwrap();
-        assert_eq!(none, vec![FormatCount { ext: String::new(), count: 0 }]);
+        assert_eq!(
+            none,
+            vec![FormatCount {
+                ext: String::new(),
+                count: 0
+            }]
+        );
     }
 
     // ---------------------------------------------------------- 检索
@@ -1490,7 +1565,12 @@ mod tests {
         assert_eq!(scifi.books[0].title, "三体");
 
         // 标题 / 作者模糊搜索
-        assert_eq!(search(&conn, "", "斗破", 1, 24, false, "", None).unwrap().total, 1);
+        assert_eq!(
+            search(&conn, "", "斗破", 1, 24, false, "", None)
+                .unwrap()
+                .total,
+            1
+        );
         let by_author = search(&conn, "", "刘慈欣", 1, 24, false, "", None).unwrap();
         assert_eq!(by_author.total, 1);
         assert_eq!(by_author.books[0].title, "三体");
@@ -1505,8 +1585,16 @@ mod tests {
         assert!(epub.books.iter().all(|b| b.extension == "epub"));
         let epub_upper = search(&conn, "", "", 1, 24, false, "EPUB", None).unwrap();
         assert_eq!(epub_upper.total, 2);
-        assert_eq!(search(&conn, "", "", 1, 24, false, "all", None).unwrap().total, 5);
-        assert_eq!(search(&conn, "", "", 1, 24, false, "", None).unwrap().total, 5);
+        assert_eq!(
+            search(&conn, "", "", 1, 24, false, "all", None)
+                .unwrap()
+                .total,
+            5
+        );
+        assert_eq!(
+            search(&conn, "", "", 1, 24, false, "", None).unwrap().total,
+            5
+        );
 
         // 组合：标签 + 关键字 + 格式
         let combo = search(&conn, "男频网文", "斗", 1, 24, false, "epub", None).unwrap();
@@ -1541,8 +1629,18 @@ mod tests {
         assert_eq!(neg_page.books.len(), 2);
 
         // page_size 夹在 1..=120；0 按 Python 语义回退 24
-        assert_eq!(search(&conn, "", "", 1, 999, false, "", None).unwrap().page_size, 120);
-        assert_eq!(search(&conn, "", "", 1, 0, false, "", None).unwrap().page_size, 24);
+        assert_eq!(
+            search(&conn, "", "", 1, 999, false, "", None)
+                .unwrap()
+                .page_size,
+            120
+        );
+        assert_eq!(
+            search(&conn, "", "", 1, 0, false, "", None)
+                .unwrap()
+                .page_size,
+            24
+        );
         let tiny = search(&conn, "", "", 2, -3, false, "", None).unwrap();
         assert_eq!(tiny.page_size, 1);
         assert_eq!(tiny.pages, 5);
@@ -1594,14 +1692,27 @@ mod tests {
         assert_eq!(book.zlib_url, "https://z-lib.by/s/%E4%B8%89%E4%BD%93?");
 
         // 自定义 base
-        let custom = search(&conn, "", "三体", 1, 24, false, "", Some("https://mirror.example")).unwrap();
+        let custom = search(
+            &conn,
+            "",
+            "三体",
+            1,
+            24,
+            false,
+            "",
+            Some("https://mirror.example"),
+        )
+        .unwrap();
         assert_eq!(
             custom.books[0].zlib_url,
             "https://mirror.example/s/%E4%B8%89%E4%BD%93?"
         );
         // 空 base 回退默认
         let empty_base = search(&conn, "", "三体", 1, 24, false, "", Some("")).unwrap();
-        assert_eq!(empty_base.books[0].zlib_url, "https://z-lib.by/s/%E4%B8%89%E4%BD%93?");
+        assert_eq!(
+            empty_base.books[0].zlib_url,
+            "https://z-lib.by/s/%E4%B8%89%E4%BD%93?"
+        );
 
         // rating 保留两位小数
         conn.execute(
@@ -1630,7 +1741,11 @@ mod tests {
         let s = stats(&conn).unwrap();
         assert!(s.ok);
         assert_eq!(s.total, 5); // 隐藏分类不计入
-        let by: HashMap<&str, i64> = s.by_category.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let by: HashMap<&str, i64> = s
+            .by_category
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
         assert_eq!(by.get("男频网文"), Some(&2));
         assert_eq!(by.get("悬疑盗墓推理"), Some(&1));
         assert_eq!(by.get("科幻"), Some(&1));

@@ -225,6 +225,12 @@ pub struct BookshelfPatch {
     pub file_path: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
+    /// 换源：新的书源 id（`bookshelf.update` 用）。
+    #[serde(default)]
+    pub source_id: Option<String>,
+    /// 换源：新书源里的书页地址。
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 /// 某个分组里的书数量。
@@ -639,7 +645,9 @@ pub fn update_book(
         || patch.author.is_some()
         || patch.cover.is_some()
         || patch.file_path.is_some()
-        || patch.format.is_some();
+        || patch.format.is_some()
+        || patch.source_id.is_some()
+        || patch.source_url.is_some();
     if !any_field {
         return Ok(old);
     }
@@ -699,6 +707,16 @@ pub fn update_book(
         .as_deref()
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| old.format.clone());
+    let new_source_id = patch
+        .source_id
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| old.source_id.clone());
+    let new_source_url = patch
+        .source_url
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| old.source_url.clone());
 
     let now = now_secs();
     let new_finished_at = if new_status == "finished" {
@@ -714,7 +732,7 @@ pub fn update_book(
     conn.execute(
         "UPDATE bookshelf SET title = ?1, author = ?2, cover = ?3, file_path = ?4, format = ?5, \
          group_name = ?6, status = ?7, starred = ?8, rating = ?9, tags = ?10, total_chapters = ?11, \
-         updated_at = ?12, finished_at = ?13 WHERE id = ?14",
+         updated_at = ?12, finished_at = ?13, source_id = ?15, source_url = ?16 WHERE id = ?14",
         params![
             new_title,
             new_author,
@@ -730,6 +748,8 @@ pub fn update_book(
             now,
             new_finished_at,
             id,
+            new_source_id,
+            new_source_url,
         ],
     )?;
     get_book(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("书架条目不存在（id={id}）")))

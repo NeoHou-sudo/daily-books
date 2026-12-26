@@ -5,6 +5,10 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
+**v3.3.0（2026-12-26）**：推荐页不再空白（自动同步 Z-Library 公开推荐 / 个人书库 / 下载历史，登录后换成「为你推荐」）；
+新增授权与隐私开关、18+ 与 CBZ 过滤、豆瓣简介与高赞短评；下载后台化并加反爬诱饵页检测与换入口重试；
+阅读与听书补齐书内搜索、EPUB / PDF 听书、音色 / 引擎、定时关闭、锁屏控制、换源、自定义字体。
+
 **v3.2.1（2026-12-26 修复）**：Z-Library 给网页加了「浏览器检查」（不跑网页脚本的客户端一律 503），
 导致登录 / 搜索一直报「当前入口被人机验证拦截」、换了最新网址也没用。现在 App 会自己按网页脚本的规则解出这道题再请求，
 并补上之前没存下来的官方备用域名列表。
@@ -25,6 +29,36 @@
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.3.0 新增（2026-12-26）：推荐页不再空白 + 阅读听书对齐多看 / 开源阅读
+
+推荐页以前在安卓上是空白的（没有任何代码往书目 / 书架 / 下载记录里写数据）。现在打开推荐页会先在后台同步
+Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你推荐」（个人书库 + 下载历史 + Z-Recommend + 热门，
+中文优先、已下载的不再出现）。同时新增授权与隐私开关（书库 / 下载历史 / 搜索词记录）、18+ 与 CBZ 漫画过滤、
+豆瓣简介与高赞短评；下载改成后台任务，被反爬诱饵页拦住时自动换入口重试。
+阅读与听书补上：书内全文搜索、EPUB / PDF 听书、音色与朗读引擎选择、听书定时关闭、锁屏 / 通知栏控制、
+在线书换源、自定义字体。
+
+验收记录：[`docs/ship/2026-12-26-zlib-feed-evidence/`](docs/ship/2026-12-26-zlib-feed-evidence/)
+（需要真实 Z-Library 账号的路径没有实机验证，明细见该目录 README）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/01-feed-online.png" width="230"><br>推荐页：Z-Library 首页推荐（带来源标识）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/02-zlib-privacy.png" width="230"><br>授权与隐私：5 个开关</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/03-clear-dialog.png" width="230"><br>清除已保存的历史（二次确认）</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/05-detail-douban.png" width="230"><br>详情页：豆瓣简介 + 高赞短评</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/07-search-panel.png" width="230"><br>书内全文搜索（写明搜索范围）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/08-tts-menu.png" width="230"><br>听书：音色 / 朗读引擎 / 定时关闭</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/09-sleep-timer.png" width="230"><br>听书定时关闭</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/10-font-import.png" width="230"><br>自定义字体导入</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/04-cleared-snack.png" width="230"><br>清除后的结果提示</td>
+  </tr>
+</table>
 
 ## v3.2.1 修复（2026-12-26）：Z-Library 503「人机验证拦截」
 
@@ -143,7 +177,7 @@
 | **后台管理** | 网页后台：登录 Z-Library、绑邮箱、配大模型、改进度、看历史 |
 | **自动找入口** | Z-Library 域名老变，内置入口探测；配合 Magic Email 可用邮箱自动取新地址 |
 | **大模型接入** | 支持任意 OpenAI 兼容接口（DeepSeek / Kimi / 通义 / Ollama…）和 Anthropic，用来生成推荐理由 |
-| **安卓客户端** | Flutter 原生 App + **Rust 核心（FFI）**，完全离线运行、不依赖任何服务器；三栏界面（书架 / 推荐图书 / 我的）、开源阅读样式书架、照开源阅读重做的阅读器（五种翻页、目录、书签、进度、夜间、自动阅读、听书）、推荐卡片点开书籍详情（豆瓣简介 / 当当价格 / 一键从 Z-Library 下载）、设置里可登录 Z-Library 与配置大模型 |
+| **安卓客户端** | Flutter 原生 App + **Rust 核心（FFI）**，完全离线运行、不依赖任何服务器；三栏界面（书架 / 推荐图书 / 我的）、开源阅读样式书架、照开源阅读重做的阅读器（五种翻页、目录、书签、进度、夜间、自动阅读、听书）、书内全文搜索、EPUB / PDF 听书、音色与朗读引擎选择、听书定时关闭、锁屏 / 通知栏控制、在线书换源、自定义字体、推荐卡片点开书籍详情（豆瓣简介 / 高赞短评 / 当当价格 / 一键从 Z-Library 下载）、推荐页自动同步 Z-Library 推荐与个人书库、授权与隐私开关（书库 / 下载历史 / 搜索词）与 18+ / CBZ 过滤、设置里可登录 Z-Library 与配置大模型 |
 
 ---
 

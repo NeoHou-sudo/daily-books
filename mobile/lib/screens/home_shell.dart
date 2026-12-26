@@ -31,6 +31,7 @@ class _HomeShellState extends State<HomeShell> {
   int _index = 0;
   final GlobalKey<BookshelfScreenState> _shelfKey =
       GlobalKey<BookshelfScreenState>();
+  final GlobalKey<FeedScreenState> _feedKey = GlobalKey<FeedScreenState>();
   final List<Widget?> _pages = <Widget?>[
     for (int i = 0; i < _tabCount; i++) null,
   ];
@@ -69,13 +70,13 @@ class _HomeShellState extends State<HomeShell> {
         client: widget.client,
         bridge: widget.bridge,
         onLoggedOut: () {},
+        // 登录成功后推荐页自动重拉（第 1 页懒建，未建过则忽略）。
+        onLoggedIn: () => _feedKey.currentState?.refresh(),
         onOpenCatalog: _openCatalog,
         onOpenSources: _openSources,
       );
     }
-    return FeedScreen(
-      bridge: widget.bridge,
-    );
+    return FeedScreen(key: _feedKey, bridge: widget.bridge);
   }
 
   void _select(int index) {

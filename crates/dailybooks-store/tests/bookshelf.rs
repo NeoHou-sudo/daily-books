@@ -336,6 +336,7 @@ fn update_batch_and_remove() {
             cover: Some("cover".into()),
             file_path: Some("/tmp/a.epub".into()),
             format: Some("epub".into()),
+            ..Default::default()
         },
     )
     .unwrap();

@@ -12,6 +12,7 @@ const Color kPrimary = Color(0xFFB9632B);
 Color get kLine => kIsDark ? kDarkLine : const Color(0xFFE3D8C4);
 Color get kMuted => kIsDark ? kDarkMuted : const Color(0xFF6B746C);
 const Color kDanger = Color(0xFFB3261E);
+const Color kWarning = Color(0xFFE08A00);
 const Color kSuccess = Color(0xFF3F7A46);
 
 /// 深色主题配色（暖黑纸 + 琥珀主色）。

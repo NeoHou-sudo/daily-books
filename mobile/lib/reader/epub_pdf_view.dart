@@ -56,6 +56,46 @@ class ReaderLocation {
   final int totalPages;
 }
 
+/// 书内搜索的一个命中位置。
+class ReaderSearchHit {
+  const ReaderSearchHit({required this.index, required this.snippet});
+
+  /// 关键词命中的字符偏移（EPUB 是章节内偏移，PDF 是页内偏移）。
+  final int index;
+
+  /// 命中位置前后各 20 字左右的片段（已去掉多余空白）。
+  final String snippet;
+}
+
+/// 解析 `window.Reader.searchText` 返回的 JSON 数组成 [ReaderSearchHit] 列表。
+///
+/// 抽成纯函数便于单测；坏输入一律返回空列表，不抛异常。
+List<ReaderSearchHit> parseSearchHits(String raw) {
+  final String text = raw.trim();
+  if (!text.startsWith('[')) return const <ReaderSearchHit>[];
+  Object? decoded;
+  try {
+    decoded = jsonDecode(text);
+  } catch (_) {
+    return const <ReaderSearchHit>[];
+  }
+  if (decoded is! List) return const <ReaderSearchHit>[];
+  final List<ReaderSearchHit> out = <ReaderSearchHit>[];
+  for (final Object? item in decoded) {
+    if (item is! Map) continue;
+    final Object? indexRaw = item['index'];
+    final int index = indexRaw is int
+        ? indexRaw
+        : (indexRaw is num
+            ? indexRaw.toInt()
+            : (indexRaw is String ? (int.tryParse(indexRaw) ?? -1) : -1));
+    final String snippet = '${item['snippet'] ?? ''}'.trim();
+    if (snippet.isEmpty) continue;
+    out.add(ReaderSearchHit(index: index, snippet: snippet));
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ 资源准备
 
 class _ReaderAssets {
@@ -240,6 +280,36 @@ class EpubReaderViewState extends State<EpubReaderView> {
       'window.Reader && window.Reader.setTypography && '
       'window.Reader.setTypography($fontSize, $lineHeight)',
     );
+  }
+
+  /// 取当前展示章节的纯文本（听书 / 书内搜索用）；取不到时返回空串。
+  Future<String> currentText() async {
+    final WebViewController? web = _controller;
+    if (web == null) return '';
+    try {
+      final Object? result = await web.runJavaScriptReturningResult(
+        'window.Reader && window.Reader.getText ? window.Reader.getText() : ""',
+      );
+      return result is String ? result : (result == null ? '' : '$result');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 在当前章节里搜关键词，返回命中位置列表（最多 20 条）。
+  Future<List<ReaderSearchHit>> searchText(String keyword) async {
+    final WebViewController? web = _controller;
+    if (web == null) return const <ReaderSearchHit>[];
+    try {
+      final Object? raw = await web.runJavaScriptReturningResult(
+        'JSON.stringify(window.Reader && window.Reader.searchText ? '
+        'window.Reader.searchText(${jsonEncode(keyword)}) : [])',
+      );
+      final String text = raw is String ? raw : (raw == null ? '' : '$raw');
+      return parseSearchHits(text);
+    } catch (_) {
+      return const <ReaderSearchHit>[];
+    }
   }
 
   Future<void> _runJs(String script) async {
@@ -519,7 +589,44 @@ const String _epubTemplate = r'''<!DOCTYPE html>
             }
           } catch (e) {}
         },
-        getCfi: function () { return currentCfi; }
+        getCfi: function () { return currentCfi; },
+        // 取当前展示章节的纯文本（听书 / 书内搜索用）。
+        getText: function () {
+          try {
+            if (!rendition) return '';
+            var contents = rendition.getContents();
+            if (!contents || !contents.length) return '';
+            var doc = contents[0].document;
+            if (!doc || !doc.body) return '';
+            return String(doc.body.innerText || doc.body.textContent || '');
+          } catch (e) { return ''; }
+        },
+        // 在当前章节里找关键词，返回 [{index, snippet}]，最多 20 条。
+        searchText: function (keyword) {
+          var out = [];
+          try {
+            if (!rendition || !keyword) return out;
+            var contents = rendition.getContents();
+            if (!contents || !contents.length) return out;
+            var doc = contents[0].document;
+            var body = doc && doc.body;
+            if (!body) return out;
+            var text = String(body.innerText || body.textContent || '');
+            var needle = String(keyword).toLowerCase();
+            var lower = text.toLowerCase();
+            var from = 0;
+            while (out.length < 20) {
+              var pos = lower.indexOf(needle, from);
+              if (pos < 0) break;
+              var begin = Math.max(0, pos - 20);
+              var end = Math.min(text.length, pos + needle.length + 20);
+              var snippet = text.substring(begin, end).replace(/\s+/g, ' ');
+              out.push({ index: pos, snippet: (begin > 0 ? '…' : '') + snippet + (end < text.length ? '…' : '') });
+              from = pos + Math.max(1, needle.length);
+            }
+          } catch (e) {}
+          return out;
+        }
       };
       // 点击左右两侧 25% 区域翻页（保持中间可选中文字）。
       document.addEventListener('click', function (ev) {
@@ -611,6 +718,60 @@ class PdfReaderViewState extends State<PdfReaderView> {
   /// 跳到指定页码（从 1 开始，页面脚本会自动夹紧到合法范围）。
   Future<void> goToPage(int page) async {
     await _runJs('window.Reader && window.Reader.goTo && window.Reader.goTo($page)');
+  }
+
+  /// 取当前页的纯文本（听书 / 书内搜索用）；取不到时返回空串。
+  ///
+  /// PDF 的文本要走 worker 异步解析，所以 JS 侧把结果存进 `window.__pdfTextResult`
+  /// 再返回一个标记；Dart 侧轮询读取，最多等 3 秒（`getText` 内部也有 3 秒超时）。
+  Future<String> currentText() async {
+    final WebViewController? web = _controller;
+    if (web == null) return '';
+    try {
+      // 先置位「上一次的结果作废」，避免读到上一页的缓存文本。
+      await web.runJavaScript('window.__pdfTextResult = null');
+      await web.runJavaScript(
+        'window.Reader && window.Reader.getText ? window.Reader.getText() : null',
+      );
+      for (int i = 0; i < 14; i++) {
+        final Object? result = await web.runJavaScriptReturningResult(
+          'window.__pdfTextResult',
+        );
+        if (result is String) return result;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {
+      // WebView 还没就绪 / 脚本出错：返回空串，调用方按「没取到文字」处理。
+    }
+    return '';
+  }
+
+  /// 在当前页里搜关键词，返回命中位置列表（最多 20 条）。
+  ///
+  /// 页文本要异步解析，JS 侧把结果存进 `window.__pdfSearchResult`，
+  /// Dart 侧轮询读取（与 [currentText] 同一套取结果方式）。
+  Future<List<ReaderSearchHit>> searchText(String keyword) async {
+    final WebViewController? web = _controller;
+    if (web == null) return const <ReaderSearchHit>[];
+    final String word = keyword.trim();
+    if (word.isEmpty) return const <ReaderSearchHit>[];
+    try {
+      await web.runJavaScript('window.__pdfSearchResult = null');
+      await web.runJavaScript(
+        'window.Reader && window.Reader.searchText ? '
+        'window.Reader.searchText(${jsonEncode(word)}) : null',
+      );
+      for (int i = 0; i < 14; i++) {
+        final Object? raw = await web.runJavaScriptReturningResult(
+          'window.__pdfSearchResult',
+        );
+        if (raw is String) return parseSearchHits(raw);
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {
+      // 忽略：返回空结果由调用方按「没搜到」处理。
+    }
+    return const <ReaderSearchHit>[];
   }
 
   Future<void> _runJs(String script) async {
@@ -895,7 +1056,56 @@ window.onunhandledrejection = function (ev) {
     next: function () { if (pdf) renderPage(currentPage + 1); },
     prev: function () { if (pdf) renderPage(currentPage - 1); },
     goTo: function (page) { if (pdf) renderPage(page); },
-    getPage: function () { return currentPage; }
+    getPage: function () { return currentPage; },
+    // 取当前页的纯文本（听书 / 书内搜索用）。
+    getText: function () {
+      if (!pdf) { window.__pdfTextResult = ''; return ''; }
+      pdf.getPage(currentPage).then(function (page) {
+        return page.getTextContent();
+      }).then(function (content) {
+        var parts = [];
+        for (var i = 0; i < (content.items || []).length; i++) {
+          var it = content.items[i];
+          if (it && typeof it.str === 'string') parts.push(it.str);
+        }
+        window.__pdfTextResult = parts.join('\n');
+      }).catch(function () {
+        window.__pdfTextResult = '';
+      });
+      return '';
+    },
+    // 在当前页里找关键词，返回 [{index, snippet}]，最多 20 条。
+    // 页文本要异步取，所以结果异步写进 window.__pdfSearchResult（JSON 字符串）。
+    searchText: function (keyword) {
+      if (!pdf || !keyword) { window.__pdfSearchResult = '[]'; return []; }
+      pdf.getPage(currentPage).then(function (page) {
+        return page.getTextContent();
+      }).then(function (content) {
+        var parts = [];
+        for (var i = 0; i < (content.items || []).length; i++) {
+          var it = content.items[i];
+          if (it && typeof it.str === 'string') parts.push(it.str);
+        }
+        var result = parts.join('\n');
+        var needle = String(keyword).toLowerCase();
+        var lower = result.toLowerCase();
+        var out = [];
+        var from = 0;
+        while (out.length < 20) {
+          var pos = lower.indexOf(needle, from);
+          if (pos < 0) break;
+          var begin = Math.max(0, pos - 20);
+          var end = Math.min(result.length, pos + needle.length + 20);
+          var snippet = result.substring(begin, end).replace(/\s+/g, ' ');
+          out.push({ index: pos, snippet: (begin > 0 ? '…' : '') + snippet + (end < result.length ? '…' : '') });
+          from = pos + Math.max(1, needle.length);
+        }
+        window.__pdfSearchResult = JSON.stringify(out);
+      }).catch(function () {
+        window.__pdfSearchResult = '[]';
+      });
+      return [];
+    }
   };
 
   try {

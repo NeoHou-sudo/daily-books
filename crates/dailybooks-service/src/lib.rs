@@ -6,6 +6,7 @@
 //! - 未知方法返回中文错误；内部 panic 一律被捕获，不会冒泡给调用方。
 
 mod covers;
+mod download_jobs;
 mod feed;
 mod handlers_backup;
 mod handlers_bookshelf;
@@ -13,6 +14,7 @@ mod handlers_core;
 mod handlers_net;
 mod handlers_sources;
 mod handlers_tts;
+mod zlib_sync;
 
 use dailybooks_store as store;
 use dailybooks_tts::TtsManager;
@@ -176,9 +178,13 @@ pub struct AppService {
     /// Z-Library 会话客户端（登录后缓存；退出登录 / 刷新入口时清空）。
     pub(crate) zlib: Mutex<Option<Arc<dailybooks_net::zlib::ZlibClient>>>,
     /// 最近一次成功读取的下载额度（避免 `zlib.status` 联网）。
-    pub(crate) zlib_quota: Mutex<Option<dailybooks_net::zlib::Quota>>,
+    pub(crate) zlib_quota: Arc<Mutex<Option<dailybooks_net::zlib::Quota>>>,
     /// 推荐流会话（一次浏览一个，按 session_id 找）。
     pub(crate) feed_sessions: Mutex<std::collections::HashMap<String, feed::FeedSession>>,
+    /// Z-Library 同步状态（后台线程写，`zlib.sync_status` 读）。
+    pub(crate) zlib_sync: Arc<zlib_sync::SyncState>,
+    /// 后台下载任务表（`download.run` 起线程，`download.status` 查进度）。
+    pub(crate) download_jobs: download_jobs::JobMap,
 }
 
 impl AppService {
@@ -212,8 +218,10 @@ impl AppService {
             db_path,
             tts: TtsManager::new(),
             zlib: Mutex::new(None),
-            zlib_quota: Mutex::new(None),
+            zlib_quota: Arc::new(Mutex::new(None)),
             feed_sessions: Mutex::new(std::collections::HashMap::new()),
+            zlib_sync: Arc::new(zlib_sync::SyncState::default()),
+            download_jobs: download_jobs::new_job_map(),
         };
         svc.apply_tts_settings(&settings);
         Ok(svc)

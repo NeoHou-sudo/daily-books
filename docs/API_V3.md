@@ -27,6 +27,20 @@
 | `books.refill` | `{only_remove?}` | 剔除已踩并补位，`{ok, day, count, books, refilled}` |
 | `books.history` | `{limit?}` | `{ok, items: [{day, count, books}]}` |
 | `books.fill_llm_why` | `{day?}` | 用已启用的大模型给当天书单补推荐语，`{ok, updated}`（不启用/失败时 `updated: 0`，不报错） |
+| `books.detail` | `{title, url?}` | 豆瓣条目（简介 / 短评 / 出版信息 / 评分）+ 当当价格：`{ok, title, douban, dangdang, summary, reviews: [{author, rating, votes, date, url, text}], content_ready}`（v3.3 起 `summary` / `reviews` 有 30 天本地缓存） |
+| `books.enrich_content` | `{day?}` | 给当天书单补齐豆瓣简介 / 短评（缓存 30 天），`{ok, enriched, failed, total}` |
+
+## 推荐流（v3.1.1 起；v3.3 新增 `online` 阶段）
+
+| method | params | 返回 |
+|---|---|---|
+| `feed.start` | `{count?}` | `{ok, session_id, count, books, has_more, phase}`；`phase` ∈ `online`（Z-Library 公开推荐） / `today`（为你推荐） / `catalog` / `downloads` / `done` |
+| `feed.next` | `{session_id, count?}` | 同上（会话过期返回中文错误） |
+| `feed.reset` | — | `{ok, cleared}` |
+
+每本书字段：`title, author, category, rating, year, publisher, extension, language, zlib_url, source, source_label, why, cover`。
+`source_label`：`Z-Library 推荐` / `Z-Library 热门` / 为你推荐（算法）/ `书库` / `下载记录`。
+有今日算法书单时从 `today` 起步，否则从 `online` 起步；成人词表（`zlib_hide_adult`）与 CBZ（`zlib_hide_cbz`）在服务端过滤，已拥有的书不进 `online`。
 
 ## 口味反馈
 
@@ -85,12 +99,25 @@
 |---|---|---|
 | `zlib.status` | — | `{ok, configured, email, address, address_source, quota}` |
 | `zlib.login` | `{email, password}` | `{ok, email, address, quota}` |
-| `zlib.logout` | — | `{ok}` |
+| `zlib.logout` | — | `{ok, cleared: {catalog, search}}`（同时清 Z-Library 派生数据：目录行、公开推荐快照、搜索记录；书架 / 进度 / 已下载文件 / 下载记录不动） |
 | `zlib.quota` | — | `{ok, used, limit, remaining, reset_text, checked_at}` |
 | `zlib.address.refresh` | `{method?: "auto"\|"eapi"\|"mirror"}` | `{ok, address, source, candidates}` |
-| `zlib.search` | `{keyword}` | `{ok, cards: [...]}` |
-| `download.run` | `{titles: [...]}`（≤10） | `{ok, results: [{ok, title, file, ext, rating, size, error, seconds}], ok_count}` |
+| `zlib.search` | `{keyword}` | `{ok, cards: [...], hidden, switched?}`（`hidden` = 按开关过滤掉的成人 / CBZ 条数） |
+| `zlib.sync` | `{trigger?: "login"\|"manual"\|"feed", force?}` | 起后台线程立刻返回 `{ok, syncing: true, already}`；`trigger:"feed"` 且 6 小时内成功过 / 10 分钟内失败过时返回 `{ok, syncing:false, skipped:true}` |
+| `zlib.sync_status` | — | `{ok, syncing, step, percent, counts: {library, downloads, zrecommend, popular}, failed: [中文], truncated, last_at, age_secs, attempt_age_secs, sync_done, quota}` |
+| `zlib.search_history` | `{limit?}` | `{ok, items: [关键词]}`（最近搜索，新的在前） |
+| `download.run` | `{titles: [...]}`（≤10） | 立即返回 `{ok, job_id, queued}`（额度读缓存，用完直接报错） |
+| `download.status` | `{job_id}` | `{ok, job_id, state: "running"\|"done", done, total, results: [...], ok_count, error}` |
 | `download.history` | `{limit?}` | `{ok, items: [...]}` |
+
+## 隐私与授权（v3.3 新增）
+
+| method | params | 返回 |
+|---|---|---|
+| `privacy.clear_history` | `{targets: ["downloads"\|"booklists"\|"search"\|"reading_sessions"]}` | `{ok, removed: {downloads, booklists, search, reading_sessions}}`（只删点名的表；不碰书架 / 进度 / 已下载文件） |
+
+相关设置键（默认值）：`zlib_allow_library`(true)、`zlib_allow_downloads`(true)、`zlib_record_search`(false)、`zlib_hide_adult`(true)、`zlib_hide_cbz`(false)、`zlib_sync_done`(false)。
+这些键不进备份导出（`BUNDLE_SAFE_SETTING_KEYS` 白名单只有旧键）。
 
 ## 大模型 / 邮箱
 

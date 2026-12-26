@@ -1,19 +1,45 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 
-/// Z-Library：登录 / 退出、获取最新网址、搜索与下载、下载记录。
+/// Z-Library：登录 / 退出、获取最新网址、授权与隐私、搜索与下载、下载记录。
 ///
 /// 所有网络请求都在 Rust 引擎里完成；引擎不可用时只显示提示，不抛异常。
 class ZlibraryScreen extends StatefulWidget {
-  const ZlibraryScreen({super.key, this.bridge});
+  const ZlibraryScreen({super.key, this.bridge, this.onLoggedIn});
 
   final NativeBridge? bridge;
+
+  /// 登录成功后回调（推荐页据此自动重拉）。
+  final VoidCallback? onLoggedIn;
 
   @override
   State<ZlibraryScreen> createState() => _ZlibraryScreenState();
 }
+
+/// 成人 / 漫画过滤词表（只读展示用，真实判定在 Rust 引擎里）。
+const List<String> kAdultWordsZh = <String>[
+  '略', '绿帽', '调教', '淫', '偷香', '艳情', '欲望传说', '女神攻略',
+  '出卖女神', '如影逐形', '性能力', '八改版', '九流术士', '娱乐春秋',
+  '邪门歪道系统', '色无戒', '情妇', '高H', 'NP',
+];
+
+const List<String> kAdultWordsEn = <String>[
+  'erotica', 'erotic', 'nsfw', 'porn', 'pornographic',
+  'hentai', 'bdsm', 'xxx', 'smut', 'sexual',
+];
+
+/// 设置开关：显示名 → 设置键 → 默认值。
+const List<(String, String, bool)> kPrivacySwitches = <(String, String, bool)>[
+  ('读取我的书库', 'zlib_allow_library', true),
+  ('读取下载历史', 'zlib_allow_downloads', true),
+  ('记录搜索关键词', 'zlib_record_search', false),
+  ('隐藏 18+ 内容', 'zlib_hide_adult', true),
+  ('隐藏 CBZ 漫画', 'zlib_hide_cbz', false),
+];
 
 class _ZlibraryScreenState extends State<ZlibraryScreen> {
   final TextEditingController _emailController = TextEditingController();
@@ -48,6 +74,14 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
   bool _historyLoading = false;
   String _historyError = '';
 
+  /// 授权与隐私开关当前值（键 → 值）；没读到设置时取契约默认值。
+  final Map<String, bool> _privacy = <String, bool>{};
+  bool _showWordList = false;
+  List<String> _recentSearch = const <String>[];
+
+  /// 搜索时被过滤掉的本数（18+ / CBZ）。
+  int _hiddenCount = 0;
+
   NativeBridge? get _bridge {
     final NativeBridge? bridge = widget.bridge;
     if (bridge == null || !bridge.available) return null;
@@ -57,6 +91,9 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
   @override
   void initState() {
     super.initState();
+    _privacy.addAll(<String, bool>{
+      for (final (String _, String key, bool def) in kPrivacySwitches) key: def,
+    });
     _load();
   }
 
@@ -98,6 +135,7 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
     if (_configured) {
       await _refreshQuota();
     }
+    await _loadPrivacy();
   }
 
   Future<void> _refreshQuota() async {
@@ -113,6 +151,8 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       });
     }
   }
+
+  // ------------------------------------------------------ 授权与隐私
 
   String _addressSourceLabel(String source) {
     switch (source) {
@@ -130,6 +170,231 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
         return source.isEmpty ? '未知' : source;
     }
   }
+
+  /// 读五个开关的当前值（缺省用契约默认值），并刷新「最近搜索」。
+  Future<void> _loadPrivacy() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call('settings.get');
+      final Object? raw = res['ok'] == true ? res['settings'] : null;
+      final Map<String, dynamic> settings =
+          raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+      final Map<String, bool> next = <String, bool>{
+        for (final (String _, String key, bool def) in kPrivacySwitches)
+          key: _boolOf(settings[key], def),
+      };
+      if (mounted) setState(() => _privacy.addAll(next));
+    } catch (_) {
+      // 取不到设置时保持契约默认值。
+    }
+    await _loadRecentSearch();
+  }
+
+  bool _boolOf(Object? raw, bool fallback) {
+    if (raw is bool) return raw;
+    if (raw is num) return raw != 0;
+    if (raw is String) {
+      final String v = raw.trim().toLowerCase();
+      if (v == 'true' || v == '1') return true;
+      if (v == 'false' || v == '0') return false;
+    }
+    return fallback;
+  }
+
+  /// 「记录搜索关键词」打开且引擎支持时，显示可点的最近搜索。
+  Future<void> _loadRecentSearch() async {
+    if (!(_privacy['zlib_record_search'] ?? false)) {
+      if (mounted && _recentSearch.isNotEmpty) setState(() => _recentSearch = const <String>[]);
+      return;
+    }
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call('zlib.search_history');
+      final Object? raw = res['ok'] == true ? res['items'] : null;
+      if (raw is! List) return;
+      final List<String> words = <String>[
+        for (final Object? item in raw)
+          if (item is String) item
+          else if (item is Map) '${item['keyword'] ?? item['title'] ?? ''}',
+      ].where((String w) => w.trim().isNotEmpty).toList();
+      if (mounted && words.isNotEmpty) setState(() => _recentSearch = words);
+    } catch (_) {
+      // 老引擎没有 search_history：跳过「最近搜索」这一行。
+    }
+  }
+
+  Future<void> _setPrivacy(String key, bool value) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    final bool previous = _privacy[key] ?? false;
+    setState(() => _privacy[key] = value);
+    try {
+      final Map<String, dynamic> res = await bridge.call(
+        'settings.update',
+        <String, dynamic>{key: value},
+      );
+      if (!mounted) return;
+      if (res['ok'] != true) {
+        setState(() => _privacy[key] = previous);
+        _notify('${_privacyTitleOf(key)}：${res['error'] ?? '设置没保存下来'}');
+        return;
+      }
+      _showSnack('${_privacyTitleOf(key)}：已${value ? '开启' : '关闭'}');
+      if (key == 'zlib_record_search') await _loadRecentSearch();
+    } catch (_) {
+      if (mounted) setState(() => _privacy[key] = previous);
+    }
+  }
+
+  String _privacyTitleOf(String key) {
+    for (final (String title, String k, bool _) in kPrivacySwitches) {
+      if (k == key) return title;
+    }
+    return key;
+  }
+
+  /// 「清除已保存的历史」二次确认：勾选项 → `privacy.clear_history`。
+  Future<void> _clearHistory() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要本机引擎');
+      return;
+    }
+    final Map<String, bool> picked = <String, bool>{
+      'downloads': true,
+      'booklists': true,
+      'search': true,
+      'reading_sessions': false,
+    };
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => StatefulBuilder(
+        builder: (BuildContext dialogContext, StateSetter rebuild) => AlertDialog(
+          title: const Text('清除已保存的历史'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '只删下面的记录，已下载的文件、书架和阅读进度不受影响。',
+                  style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.5),
+                ),
+                const SizedBox(height: 10),
+                _clearCheckbox('下载记录', 'downloads', picked, rebuild),
+                _clearCheckbox('每日书单', 'booklists', picked, rebuild),
+                _clearCheckbox('搜索记录', 'search', picked, rebuild),
+                _clearCheckbox(
+                  '同时清空阅读生涯统计（时长、字数、连续天数会归零，不可恢复）',
+                  'reading_sessions',
+                  picked,
+                  rebuild,
+                ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: TextButton.styleFrom(foregroundColor: kDanger),
+              child: const Text('清除'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final List<String> targets = <String>[
+      for (final MapEntry<String, bool> e in picked.entries)
+        if (e.value) e.key,
+    ];
+    if (targets.isEmpty) {
+      // 空选不给调接口：原因同时写进提示条（SnackBar 会自己消失）。
+      if (mounted) setState(() => _message = '请至少勾选一项要清除的内容');
+      _showSnack('请至少勾选一项要清除的内容');
+      return;
+    }
+    final Map<String, dynamic> res = await bridge.call(
+      'privacy.clear_history',
+      <String, dynamic>{'targets': targets},
+    );
+    if (!mounted) return;
+    if (res['ok'] != true) {
+      _notify('${res['error'] ?? '清除失败'}');
+      return;
+    }
+    final Object? raw = res['removed'];
+    final Map<String, dynamic> removed =
+        raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+    final int total = removed.values
+        .whereType<num>()
+        .fold(0, (int sum, num v) => sum + v.toInt());
+    _showSnack('已清除：下载记录 ${_num(removed['downloads']).round()} 条、'
+        '每日书单 ${_num(removed['booklists']).round()} 条、'
+        '搜索记录 ${_num(removed['search']).round()} 条、'
+        '阅读记录 ${_num(removed['reading_sessions']).round()} 条（共 $total 条）');
+    await _loadRecentSearch();
+  }
+
+  Widget _clearCheckbox(
+    String label,
+    String key,
+    Map<String, bool> picked,
+    StateSetter rebuild,
+  ) {
+    return CheckboxListTile(
+      dense: true,
+      controlAffinity: ListTileControlAffinity.leading,
+      title: Text(label,
+          style: TextStyle(fontSize: 12.5, color: kInk, height: 1.5)),
+      value: picked[key] ?? false,
+      activeColor: kPrimary,
+      onChanged: (bool? value) =>
+          rebuild(() => picked[key] = value ?? false),
+    );
+  }
+
+  // ------------------------------------------------------------ 首次同步弹窗
+
+  /// 首次登录成功后：弹窗显示同步进度，完成后自动关闭并通知推荐页刷新。
+  Future<void> _runFirstSync() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    bool syncDone = true;
+    try {
+      final Map<String, dynamic> res = await bridge.call('settings.get');
+      final Object? raw = res['ok'] == true ? res['settings'] : null;
+      if (raw is Map) {
+        syncDone = _boolOf(Map<String, dynamic>.from(raw)['zlib_sync_done'], false);
+      }
+    } catch (_) {
+      // 读不到设置时不弹窗，直接同步。
+    }
+    if (syncDone) return;
+    await _showSyncDialog(bridge);
+  }
+
+  Future<void> _showSyncDialog(NativeBridge bridge) async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (BuildContext dialogContext) => _SyncProgressDialog(
+        bridge: bridge,
+        onDone: () {
+          Navigator.of(dialogContext).pop();
+          if (mounted) widget.onLoggedIn?.call();
+        },
+      ),
+    );
+  }
+
 
   // ------------------------------------------------------------ 登录 / 退出
 
@@ -174,6 +439,8 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
     }
     _showSnack('Z-Library 登录成功');
     await _load();
+    // 首次登录：弹窗同步一次 Z-Library 数据（书库 / 下载历史 / 公开推荐）。
+    await _runFirstSync();
   }
 
   Future<void> _logout() async {
@@ -182,7 +449,8 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
     if (bridge == null) return;
     final bool? confirmed = await _confirm(
       '退出 Z-Library',
-      '退出后将无法使用 Z-Library 搜索与下载，确定退出登录吗？',
+      '退出后会清除 Z-Library 推荐数据（书库快照、下载历史快照、搜索记录）；'
+      '书架、阅读进度和已下载文件不受影响。',
       '退出登录',
     );
     if (confirmed != true || !mounted) return;
@@ -288,6 +556,9 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       _cards = raw is List
           ? raw.whereType<Map>().map((Map e) => Map<String, dynamic>.from(e)).toList()
           : <Map<String, dynamic>>[];
+      // 被 18+ / CBZ 过滤掉的本数（可能不出现，按 0 处理）。
+      final Object? hidden = res['hidden'];
+      _hiddenCount = hidden is num ? hidden.toInt() : 0;
     });
   }
 
@@ -426,6 +697,10 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
 
   void _showSnack(String message) {
     if (!mounted) return;
+    setState(() {
+      _message = message;
+      _messageOk = true;
+    });
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
@@ -504,6 +779,7 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
           if (_loadError.isNotEmpty) _errorBox(_loadError),
           _statusCard(),
           _accountCard(),
+          _privacyCard(),
           _searchCard(),
           if (_downloadResults.isNotEmpty) _downloadResultsCard(),
           _historyCard(),
@@ -730,6 +1006,12 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
           child: Text('没有找到相关书籍，换一个关键词试试。',
               style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
         ),
+      if (_searched && !_searching && _hiddenCount > 0)
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text('已隐藏 $_hiddenCount 本（18+ 关键词）',
+              style: TextStyle(fontSize: 11, color: kMuted, height: 1.4)),
+        ),
       if (_cards.isNotEmpty) ...<Widget>[
         const SizedBox(height: 10),
         ..._cards.asMap().entries.map(_cardRow),
@@ -934,6 +1216,68 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
     );
   }
 
+  Widget _privacyCard() {
+    return _card('授权与隐私', <Widget>[
+      for (final (String title, String key, bool _) in kPrivacySwitches)
+        Material(
+          // 卡片自带背景：ListTile 需要自己的 Material 才能画出墨迹。
+          color: Colors.transparent,
+          child: SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: Text(title,
+                style: TextStyle(fontSize: 13, color: kInk)),
+            value: _privacy[key] ?? false,
+            activeColor: kPrimary,
+            onChanged: (bool value) => _setPrivacy(key, value),
+          ),
+        ),
+      const SizedBox(height: 6),
+      Text(
+        '成人内容按书名关键词判定（不是平台标记），CBZ 开关只对有格式信息的来源生效'
+        '（Z-Library 公开推荐没有格式信息）。',
+        style: TextStyle(fontSize: 11, color: kMuted, height: 1.5),
+      ),
+      TextButton(
+        onPressed: () => setState(() => _showWordList = !_showWordList),
+        child: Text(_showWordList ? '收起词表' : '查看词表'),
+      ),
+      if (_showWordList) ...<Widget>[
+        const SizedBox(height: 2),
+        Text('中文：${kAdultWordsZh.join('、')}',
+            style: TextStyle(fontSize: 11, color: kMuted, height: 1.6)),
+        const SizedBox(height: 4),
+        Text('英文：${kAdultWordsEn.join('、')}',
+            style: TextStyle(fontSize: 11, color: kMuted, height: 1.6)),
+      ],
+      if (_recentSearch.isNotEmpty) ...<Widget>[
+        const SizedBox(height: 8),
+        Text('最近搜索', style: TextStyle(fontSize: 11, color: kMuted)),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: <Widget>[
+            for (final String word in _recentSearch)
+              ActionChip(
+                label: Text(word, style: const TextStyle(fontSize: 12)),
+                onPressed: () {
+                  _keywordController.text = word;
+                  _search();
+                },
+              ),
+          ],
+        ),
+      ],
+      const SizedBox(height: 8),
+      OutlinedButton.icon(
+        onPressed: _busy ? null : _clearHistory,
+        icon: const Icon(Icons.delete_sweep_outlined, size: 17),
+        label: const Text('清除已保存的历史'),
+      ),
+    ]);
+  }
+
   Widget _card(String title, List<Widget> children) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -1010,6 +1354,156 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+/// 首次登录后的同步进度弹窗：不可点外面关掉，成功后自动关闭。
+class _SyncProgressDialog extends StatefulWidget {
+  const _SyncProgressDialog({
+    required this.bridge,
+    required this.onDone,
+  });
+
+  final NativeBridge bridge;
+
+  /// 同步结束（成功）时调用。
+  final VoidCallback onDone;
+
+  @override
+  State<_SyncProgressDialog> createState() => _SyncProgressDialogState();
+}
+
+class _SyncProgressDialogState extends State<_SyncProgressDialog> {
+  static const Duration _tick = Duration(milliseconds: 800);
+
+  String _step = '正在获取 Z-Library 网址，请稍后…';
+  String _failure = '';
+  bool _failed = false;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void dispose() {
+    _stopTimer();
+    super.dispose();
+  }
+
+  void _stopTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void _start() {
+    _stopTimer();
+    widget.bridge
+        .call('zlib.sync', <String, dynamic>{'trigger': 'login', 'force': true})
+        .catchError(
+            (Object _) => <String, dynamic>{'ok': false, 'error': '同步失败'});
+    _timer = Timer.periodic(_tick, (_) => _poll());
+    _poll();
+  }
+
+  Future<void> _poll() async {
+    final Map<String, dynamic> res = await widget.bridge
+        .call('zlib.sync_status')
+        .catchError((Object _) => <String, dynamic>{'ok': false});
+    if (!mounted) return;
+    if (res['ok'] != true) return;
+    final bool syncing = res['syncing'] == true;
+    final String step = '${res['step'] ?? ''}'.trim();
+    final Object? failed = res['failed'];
+    final List<String> failedText = failed is List
+        ? failed.whereType<String>().toList()
+        : <String>[];
+    final Object? counts = res['counts'];
+    final Map<String, dynamic> countMap = counts is Map
+        ? Map<String, dynamic>.from(counts)
+        : <String, dynamic>{};
+    setState(() {
+      if (step.isNotEmpty) _step = step;
+    });
+    if (syncing) return;
+    if (failedText.isEmpty) {
+      _stopTimer();
+      final int library = countMap['library'] is num
+          ? (countMap['library'] as num).toInt()
+          : 0;
+      final int downloads = countMap['downloads'] is num
+          ? (countMap['downloads'] as num).toInt()
+          : 0;
+      _showResult(library, downloads);
+      return;
+    }
+    _stopTimer();
+    setState(() {
+      _failed = true;
+      _failure = failedText.join('；');
+    });
+  }
+
+  void _showResult(int library, int downloads) {
+    _stopTimer();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已同步：书库 $library 本 · 下载记录 $downloads 条')),
+    );
+    widget.onDone();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Z-Library 网址获取中，请稍后'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const SizedBox(height: 4),
+            Center(
+              child: const CircularProgressIndicator(color: kPrimary),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              _failure.isEmpty ? _step : _failure,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                  fontSize: 12.5,
+                  color: _failure.isEmpty ? kMuted : kDanger,
+                  height: 1.5),
+            ),
+          ],
+        ),
+      ),
+      actions: _failed
+          ? <Widget>[
+              TextButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  widget.onDone();
+                },
+                child: const Text('稍后'),
+              ),
+              TextButton(
+                onPressed: () {
+                  // 重新发起一次同步（不关弹窗），直到成功或用户点「稍后」。
+                  setState(() {
+                    _failed = false;
+                    _failure = '';
+                    _step = '正在获取 Z-Library 网址，请稍后…';
+                  });
+                  _start();
+                },
+                child: const Text('重试'),
+              ),
+            ]
+          : <Widget>[],
     );
   }
 }

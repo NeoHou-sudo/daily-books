@@ -4,7 +4,7 @@
 //! 会话内按书名去重（与前端 `title.trim()` 同口径），同一次浏览不出现重复书名。
 
 use crate::{get_i64_or, require_str, AppService};
-use dailybooks_core::{catalog, recommender, Booklist, CatalogBook};
+use dailybooks_core::{catalog, recommender, taxonomy, Booklist, CatalogBook, Snapshot};
 use dailybooks_store as store;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -26,6 +26,7 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    Online,
     Today,
     Catalog,
     Downloads,
@@ -35,6 +36,7 @@ enum Phase {
 impl Phase {
     fn as_str(self) -> &'static str {
         match self {
+            Phase::Online => "online",
             Phase::Today => "today",
             Phase::Catalog => "catalog",
             Phase::Downloads => "downloads",
@@ -53,9 +55,14 @@ pub(crate) struct FeedSession {
     catalog_page: i64,
     catalog_pages: i64,
     catalog_loaded: bool,
+    /// 公开推荐池是否已装进 pending（一次浏览只装一次）。
+    online_loaded: bool,
+    /// 今日书单是否已装进 pending。
+    today_loaded: bool,
 }
 
 impl FeedSession {
+    /// 从今日书单开始（老行为，测试也用它）。
     fn new() -> Self {
         Self {
             phase: Phase::Today,
@@ -64,6 +71,22 @@ impl FeedSession {
             catalog_page: 0,
             catalog_pages: 0,
             catalog_loaded: false,
+            online_loaded: true,
+            today_loaded: true,
+        }
+    }
+
+    /// 从 Z-Library 公开推荐开始（今天还没有算法书单时）。
+    fn new_online() -> Self {
+        Self {
+            phase: Phase::Online,
+            used: HashSet::new(),
+            pending: VecDeque::new(),
+            catalog_page: 0,
+            catalog_pages: 0,
+            catalog_loaded: false,
+            online_loaded: false,
+            today_loaded: false,
         }
     }
 
@@ -132,6 +155,7 @@ fn catalog_item(book: &CatalogBook) -> Value {
         "year": book.year,
         "publisher": book.publisher,
         "extension": book.extension,
+        "language": book.language,
         "zlib_url": book.zlib_url,
         "source": "catalog",
         "source_label": "书库",
@@ -147,6 +171,7 @@ fn download_item(row: &store::DownloadRecord) -> Value {
         "category": "",
         "rating": row.rating,
         "extension": row.ext,
+        "language": "",
         "file": row.file,
         "source": "downloads",
         "source_label": "下载记录",
@@ -155,16 +180,146 @@ fn download_item(row: &store::DownloadRecord) -> Value {
     })
 }
 
+/// 把快照里的公开推荐拼成推荐卡片：Z-Recommend 在前、热门在后，中文优先。
+fn online_items(snap: &Snapshot, owned: &HashSet<String>) -> VecDeque<Value> {
+    let mut items: Vec<Value> = Vec::new();
+    for (source, list) in [
+        ("zrec", &snap.zrecommend),
+        (
+            "zhot",
+            &snap
+                .zlib_hot_queries
+                .get("popular")
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    ] {
+        for raw in list {
+            let Some(item) = online_item(raw, source, owned) else {
+                continue;
+            };
+            items.push(item);
+        }
+    }
+    // 中文优先（稳定排序：同档内保持原来的顺序）。
+    items.sort_by_key(|item| language_rank(item));
+    items.into_iter().collect()
+}
+
+fn online_item(raw: &Value, source: &str, owned: &HashSet<String>) -> Option<Value> {
+    let title = raw
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let key = taxonomy::core_key(&title);
+    if key.is_empty() || owned.contains(&key) {
+        return None;
+    }
+    let author = raw
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cover = raw
+        .get("cover")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let zlib_url = raw
+        .get("url")
+        .or_else(|| raw.get("href"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let language = raw
+        .get("language")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (source_label, why) = if source == "zrec" {
+        ("Z-Library 推荐", "Z-Library 首页推荐给你")
+    } else {
+        ("Z-Library 热门", "Z-Library 热门榜单")
+    };
+    Some(json!({
+        "title": title,
+        "author": author,
+        "category": "",
+        "rating": 0.0,
+        "year": "",
+        "publisher": "",
+        "extension": "",
+        "language": language,
+        "zlib_url": zlib_url,
+        "source": source,
+        "source_label": source_label,
+        "why": why,
+        "cover": cover,
+    }))
+}
+
+fn language_rank(item: &Value) -> u8 {
+    let language = item
+        .get("language")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    if matches!(language.as_str(), "chinese" | "zh" | "中文") {
+        return 0;
+    }
+    if language.is_empty() {
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+        if title
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        {
+            return 0;
+        }
+    }
+    if matches!(language.as_str(), "english" | "en") {
+        return 1;
+    }
+    2
+}
+
 /// 当前阶段没货了就换下一阶段；换到有货返回 `true`，彻底没有返回 `false`。
-fn refill(
-    session: &mut FeedSession,
-    conn: &Connection,
-    base: &str,
-) -> Result<bool, String> {
+fn refill(session: &mut FeedSession, conn: &Connection, base: &str) -> Result<bool, String> {
     loop {
         match session.phase {
+            Phase::Online => {
+                if !session.online_loaded {
+                    session.online_loaded = true;
+                    let snap = catalog::snapshot(conn).map_err(|e| e.to_string())?;
+                    let owned = store::owned_title_keys(conn).map_err(|e| e.to_string())?;
+                    session.pending = online_items(&snap, &owned);
+                }
+                if !session.pending.is_empty() {
+                    return Ok(true);
+                }
+                session.phase = Phase::Today;
+            }
             Phase::Today => {
-                // 今日候选池在 start 时已装进 pending；装完就去书库。
+                if !session.today_loaded {
+                    session.today_loaded = true;
+                    if let Some(list) = latest_booklist(conn) {
+                        let source = if list.pool.is_empty() {
+                            list.books
+                        } else {
+                            list.pool
+                        };
+                        session.pending = source
+                            .iter()
+                            .filter_map(|book| serde_json::to_value(book).ok())
+                            .filter(|value| value.is_object())
+                            .collect();
+                    }
+                }
                 if !session.pending.is_empty() {
                     return Ok(true);
                 }
@@ -205,8 +360,8 @@ fn refill(
                 return Ok(true);
             }
             Phase::Downloads => {
-                let rows = store::list_downloads(conn, DOWNLOAD_LIMIT)
-                    .map_err(|e| e.to_string())?;
+                let rows =
+                    store::list_downloads(conn, DOWNLOAD_LIMIT).map_err(|e| e.to_string())?;
                 session.pending = rows
                     .iter()
                     .filter(|row| row.ok && !row.title.trim().is_empty())
@@ -230,6 +385,15 @@ fn take(
     base: &str,
     want: usize,
 ) -> Result<Vec<Value>, String> {
+    let settings = store::load_settings(conn).unwrap_or(Value::Null);
+    let hide_adult = settings
+        .get("zlib_hide_adult")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let hide_cbz = settings
+        .get("zlib_hide_cbz")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut out: Vec<Value> = Vec::new();
     while out.len() < want {
         if session.pending.is_empty() && !refill(session, conn, base)? {
@@ -239,22 +403,31 @@ fn take(
             break;
         };
         let key = item_title(&item);
-        if key.is_empty() || !session.used.insert(key) {
+        if key.is_empty() || !session.used.insert(key.clone()) {
             continue;
+        }
+        if hide_adult && taxonomy::is_adult_title(&key) {
+            continue;
+        }
+        if hide_cbz {
+            let ext = item.get("extension").and_then(Value::as_str).unwrap_or("");
+            if taxonomy::is_cbz(ext) {
+                continue;
+            }
         }
         out.push(item);
     }
     Ok(out)
 }
 
-fn batch_value(session_id: &str, session: &FeedSession, books: Vec<Value>) -> Value {
+fn batch_value(session_id: &str, session: &FeedSession, books: Vec<Value>, phase: &str) -> Value {
     json!({
         "ok": true,
         "session_id": session_id,
         "count": books.len() as i64,
         "books": books,
         "has_more": session.has_more(),
-        "phase": session.phase.as_str(),
+        "phase": phase,
     })
 }
 
@@ -265,8 +438,14 @@ fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     let count = count_of(params)?;
     let base = zlib_base(&conn)?;
 
-    let mut session = FeedSession::new();
-    if let Some(list) = latest_booklist(&conn) {
+    let today = store::today_local();
+    let today_list = latest_booklist(&conn).filter(|list| list.day == today);
+    let mut session = if today_list.is_some() {
+        FeedSession::new()
+    } else {
+        FeedSession::new_online()
+    };
+    if let Some(list) = today_list {
         let source = if list.pool.is_empty() {
             list.books
         } else {
@@ -278,6 +457,7 @@ fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
             .filter(|value| value.is_object())
             .collect();
     }
+    let phase = session.phase.as_str().to_string();
     let books = take(&mut session, &conn, &base, count)?;
 
     let session_id = format!("feed-{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed));
@@ -288,7 +468,7 @@ fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     if sessions.len() >= MAX_SESSIONS {
         sessions.clear();
     }
-    let value = batch_value(&session_id, &session, books);
+    let value = batch_value(&session_id, &session, books, &phase);
     sessions.insert(session_id, session);
     Ok(value)
 }
@@ -306,8 +486,9 @@ fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
     let Some(session) = sessions.get_mut(&session_id) else {
         return Err("推荐会话已过期，请下拉刷新重新开始".to_string());
     };
+    let phase = session.phase.as_str().to_string();
     let books = take(session, &conn, &base, count)?;
-    Ok(batch_value(&session_id, session, books))
+    Ok(batch_value(&session_id, session, books, &phase))
 }
 
 fn feed_reset(svc: &AppService) -> Result<Value, String> {
@@ -441,5 +622,109 @@ mod tests {
         let titles: Vec<String> = items.iter().map(item_title).collect();
         assert_eq!(titles, vec!["丁", "庚"]);
         assert!(!session.has_more());
+    }
+
+    fn seed_snapshot(conn: &Connection, zrec: &[&str], popular: &[&str]) {
+        let snap = Snapshot {
+            zrecommend: zrec
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    json!({"title": t, "author": "作者", "cover": format!("https://c/{i}.jpg"),
+                           "url": format!("https://z/book/{i}"), "book_id": format!("{i}"),
+                           "language": if t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) { "chinese" } else { "english" }})
+                })
+                .collect(),
+            zlib_hot_queries: {
+                let mut map = std::collections::BTreeMap::new();
+                if !popular.is_empty() {
+                    map.insert(
+                        "popular".to_string(),
+                        popular
+                            .iter()
+                            .map(|t| json!({"title": t, "author": "作者", "cover": "", "url": "https://z/book/p", "book_id": "p", "language": "english"}))
+                            .collect(),
+                    );
+                }
+                map
+            },
+            ..Default::default()
+        };
+        catalog::import_snapshot(conn, &[], &[], Some(&snap)).unwrap();
+    }
+
+    #[test]
+    fn online_phase_serves_snapshot_before_any_algo_booklist() {
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["三体", "Dune"], &["Popular One"]);
+        insert_catalog(&conn, &["书库里的书"]);
+        let mut session = FeedSession::new_online();
+        let items = take(&mut session, &conn, "", 10).unwrap();
+        let titles: Vec<String> = items.iter().map(item_title).collect();
+        assert_eq!(titles, vec!["三体", "Dune", "Popular One", "书库里的书"]);
+        assert_eq!(items[0]["source_label"], "Z-Library 推荐");
+        assert_eq!(items[2]["source_label"], "Z-Library 热门");
+        assert_eq!(items[3]["source_label"], "书库");
+        assert!(!session.has_more());
+    }
+
+    #[test]
+    fn online_phase_is_chinese_first_and_stable() {
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["English A", "中文甲", "English B", "中文乙"], &[]);
+        let mut session = FeedSession::new_online();
+        let items = take(&mut session, &conn, "", 10).unwrap();
+        let titles: Vec<String> = items.iter().map(item_title).collect();
+        assert_eq!(titles, vec!["中文甲", "中文乙", "English A", "English B"]);
+    }
+
+    #[test]
+    fn adult_titles_are_skipped_and_next_book_fills_in() {
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["某本（略）", "正常书", "Erotic Tales"], &[]);
+        let mut session = FeedSession::new_online();
+        let items = take(&mut session, &conn, "", 10).unwrap();
+        let titles: Vec<String> = items.iter().map(item_title).collect();
+        assert_eq!(titles, vec!["正常书"]);
+
+        // 关掉隐藏 18+ 后，成人书重新出现
+        store::save_settings(&conn, &json!({"zlib_hide_adult": false})).unwrap();
+        let mut session2 = FeedSession::new_online();
+        let items2 = take(&mut session2, &conn, "", 10).unwrap();
+        assert_eq!(items2.len(), 3);
+    }
+
+    #[test]
+    fn owned_books_are_not_recommended_in_online_phase() {
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["三体", "剑来"], &[]);
+        conn.execute(
+            "INSERT INTO bookshelf(book_key, title) VALUES('k1', '三体')",
+            [],
+        )
+        .unwrap();
+        let mut session = FeedSession::new_online();
+        let items = take(&mut session, &conn, "", 10).unwrap();
+        let titles: Vec<String> = items.iter().map(item_title).collect();
+        assert_eq!(titles, vec!["剑来"]);
+    }
+
+    #[test]
+    fn cbz_is_skipped_only_when_switch_is_on() {
+        let conn = memory_conn();
+        insert_catalog(&conn, &["漫画甲"]);
+        conn.execute(
+            "UPDATE catalog_books SET extension = 'cbz' WHERE title = '漫画甲'",
+            [],
+        )
+        .unwrap();
+        let mut session = FeedSession::new_online();
+        let items = take(&mut session, &conn, "", 10).unwrap();
+        assert_eq!(items.len(), 1);
+
+        store::save_settings(&conn, &json!({"zlib_hide_cbz": true})).unwrap();
+        let mut session2 = FeedSession::new_online();
+        let items2 = take(&mut session2, &conn, "", 10).unwrap();
+        assert!(items2.is_empty());
     }
 }

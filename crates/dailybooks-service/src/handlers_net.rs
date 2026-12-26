@@ -20,7 +20,11 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "zlib.quota" => zlib_quota(svc),
         "zlib.address.refresh" => zlib_address_refresh(svc, params),
         "zlib.search" => zlib_search(svc, params),
+        "zlib.sync" => zlib_sync_start(svc, params),
+        "zlib.sync_status" => zlib_sync_status(svc),
+        "zlib.search_history" => zlib_search_history(svc, params),
         "download.run" => download_run(svc, params),
+        "download.status" => download_status(svc, params),
         "download.history" => download_history(svc, params),
         "llm.providers" => llm_providers(svc),
         "llm.provider.save" => llm_provider_save(svc, params),
@@ -50,10 +54,10 @@ fn load_zlib_creds(
     let email = store::get_secret_with_key(conn, &key, SECRET_ZLIB_EMAIL)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let password = store::get_secret_with_key(conn, &key, SECRET_ZLIB_PASSWORD)
-        .map_err(|e| e.to_string())?;
-    let configured = !email.trim().is_empty()
-        && password.as_deref().map(|p| !p.is_empty()).unwrap_or(false);
+    let password =
+        store::get_secret_with_key(conn, &key, SECRET_ZLIB_PASSWORD).map_err(|e| e.to_string())?;
+    let configured =
+        !email.trim().is_empty() && password.as_deref().map(|p| !p.is_empty()).unwrap_or(false);
     Ok((email.trim().to_string(), password, configured))
 }
 
@@ -171,9 +175,9 @@ fn cached_quota(svc: &AppService, conn: &Connection) -> Option<zlib::Quota> {
         }
     }
     let state = store::get_state(conn, "zlib_quota").ok().flatten()?;
-    serde_json::from_value::<zlib::Quota>(state).ok().filter(|q| {
-        q.limit > 0 || q.used > 0 || !q.checked_at.trim().is_empty()
-    })
+    serde_json::from_value::<zlib::Quota>(state)
+        .ok()
+        .filter(|q| q.limit > 0 || q.used > 0 || !q.checked_at.trim().is_empty())
 }
 
 fn set_session(svc: &AppService, client: Option<Arc<zlib::ZlibClient>>) {
@@ -298,8 +302,11 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let (address, source) = resolve_address(&conn)?;
-    let mut client =
-        Arc::new(zlib::ZlibClient::new(address.clone(), email.clone(), password.clone()));
+    let mut client = Arc::new(zlib::ZlibClient::new(
+        address.clone(),
+        email.clone(),
+        password.clone(),
+    ));
     apply_format_priority(&client, &settings);
     let mut tried: Vec<String> = vec![address.clone()];
     let mut used_address = address.clone();
@@ -335,8 +342,11 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
                         continue;
                     }
                     tried.push(candidate.clone());
-                    let retry_client =
-                        Arc::new(zlib::ZlibClient::new(candidate.clone(), email.clone(), password.clone()));
+                    let retry_client = Arc::new(zlib::ZlibClient::new(
+                        candidate.clone(),
+                        email.clone(),
+                        password.clone(),
+                    ));
                     apply_format_priority(&retry_client, &settings);
                     match retry_client.login() {
                         Ok(result) => {
@@ -394,7 +404,17 @@ fn zlib_logout(svc: &AppService) -> Result<Value, String> {
         *guard = None;
     }
     let _ = store::set_state(&conn, "zlib_quota", &Value::Null);
-    Ok(json!({"ok": true}))
+    // 退出登录时清掉 Z-Library 派生数据；书架、阅读进度、已下载文件、下载记录都不动。
+    let catalog_cleared =
+        dailybooks_core::catalog::delete_catalog_by_origins(&conn, &["library", "downloads"])
+            .unwrap_or(0);
+    let _ = dailybooks_core::catalog::clear_snapshot(&conn);
+    let search_cleared = store::clear_search_history(&conn).unwrap_or(0);
+    crate::zlib_sync::clear_state(&conn);
+    Ok(json!({
+        "ok": true,
+        "cleared": {"catalog": catalog_cleared, "search": search_cleared},
+    }))
 }
 
 fn zlib_quota(svc: &AppService) -> Result<Value, String> {
@@ -577,13 +597,12 @@ fn zlib_search(svc: &AppService, params: &Value) -> Result<Value, String> {
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let client = get_client(svc, &conn, &settings, true)?;
     match client.search(&keyword) {
-        Ok(cards) => Ok(json!({"ok": true, "cards": cards})),
+        Ok(cards) => Ok(finish_search(&conn, &settings, &keyword, cards, false)),
         Err(first_err) if is_entry_blocked(&first_err) => {
             // 入口被人机验证拦截（403/503）：换 last_good 里其它域名再试一次，
             // 成功后记住新入口并替换缓存的客户端。
             let (email, password, _) = load_zlib_creds(svc, &conn)?;
-            let mut tried: Vec<String> =
-                vec![client.base_url().trim_end_matches('/').to_string()];
+            let mut tried: Vec<String> = vec![client.base_url().trim_end_matches('/').to_string()];
             let mut last_err = first_err.to_string();
             if let Some(last) = store::get_state(&conn, "last_good").map_err(|e| e.to_string())? {
                 let domains: Vec<String> = last
@@ -623,7 +642,7 @@ fn zlib_search(svc: &AppService, params: &Value) -> Result<Value, String> {
                             let domains = last_good_domains(&conn);
                             record_last_good(&conn, &candidate, "mirror", &tried, &domains)?;
                             set_session(svc, Some(retry_client));
-                            return Ok(json!({"ok": true, "cards": cards, "switched": true}));
+                            return Ok(finish_search(&conn, &settings, &keyword, cards, true));
                         }
                         Err(err) => last_err = err.to_string(),
                     }
@@ -633,6 +652,169 @@ fn zlib_search(svc: &AppService, params: &Value) -> Result<Value, String> {
         }
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// 搜索成功后统一收尾：按开关过滤成人 / CBZ，并按开关记录搜索词。
+fn finish_search(
+    conn: &Connection,
+    settings: &Value,
+    keyword: &str,
+    cards: Vec<Value>,
+    switched: bool,
+) -> Value {
+    let hide_adult = settings
+        .get("zlib_hide_adult")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let hide_cbz = settings
+        .get("zlib_hide_cbz")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let total = cards.len();
+    let kept: Vec<Value> = cards
+        .into_iter()
+        .filter(|card| {
+            let title = card.get("title").and_then(Value::as_str).unwrap_or("");
+            let ext = card.get("extension").and_then(Value::as_str).unwrap_or("");
+            !(hide_adult && dailybooks_core::taxonomy::is_adult_title(title))
+                && !(hide_cbz && dailybooks_core::taxonomy::is_cbz(ext))
+        })
+        .collect();
+    let hidden = total.saturating_sub(kept.len());
+    if settings
+        .get("zlib_record_search")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let _ = store::add_search_history(conn, keyword);
+    }
+    let mut out = json!({"ok": true, "cards": kept, "hidden": hidden});
+    if switched {
+        out["switched"] = json!(true);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ 同步
+
+/// `zlib.sync`：起后台线程抓数据，立刻返回。真正干活在 `zlib_sync::run`。
+fn zlib_sync_start(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let trigger = get_opt_str(params, "trigger")?
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "manual".to_string());
+    let force = params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if svc.zlib_sync.is_running() {
+        return Ok(json!({"ok": true, "syncing": true, "already": true}));
+    }
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let persisted =
+        store::get_state(&conn, crate::zlib_sync::SYNC_STATE_KEY).map_err(|e| e.to_string())?;
+    let now = store::now_secs();
+    let last_at = persisted
+        .as_ref()
+        .and_then(|v| v.get("at"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let attempt_at = persisted
+        .as_ref()
+        .and_then(|v| v.get("attempt_at"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    // 推荐页自动触发：6 小时内成功过、或 10 分钟内刚试过，就不重复抓。
+    if trigger == "feed" && !force {
+        if last_at > 0.0 && now - last_at < crate::zlib_sync::SYNC_TTL_SECS as f64 {
+            return Ok(json!({"ok": true, "syncing": false, "skipped": true}));
+        }
+        if attempt_at > 0.0 && now - attempt_at < crate::zlib_sync::FEED_RETRY_SECS as f64 {
+            return Ok(json!({"ok": true, "syncing": false, "skipped": true}));
+        }
+    }
+    let (_email, password, configured) = load_zlib_creds(svc, &conn)?;
+    let client = get_client(svc, &conn, &settings, false)?;
+    if !svc.zlib_sync.try_begin() {
+        return Ok(json!({"ok": true, "syncing": true, "already": true}));
+    }
+    let job = crate::zlib_sync::SyncJob {
+        db_path: svc.db_path().to_path_buf(),
+        data_home: svc.data_home.clone(),
+        client,
+        password: password.unwrap_or_default(),
+        settings,
+        logged_in: configured,
+        state: svc.zlib_sync.clone(),
+    };
+    if !crate::zlib_sync::start(job) {
+        return Err("启动同步线程失败，请重试".to_string());
+    }
+    Ok(json!({"ok": true, "syncing": true, "already": false}))
+}
+
+/// `zlib.sync_status`：同步进度 / 上次成功时间 / 额度，只读内存与本地状态，不联网。
+fn zlib_sync_status(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let persisted =
+        store::get_state(&conn, crate::zlib_sync::SYNC_STATE_KEY).map_err(|e| e.to_string())?;
+    let now = store::now_secs();
+    let last_at = persisted
+        .as_ref()
+        .and_then(|v| v.get("at"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let attempt_at = persisted
+        .as_ref()
+        .and_then(|v| v.get("attempt_at"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let stored_counts = persisted
+        .as_ref()
+        .and_then(|v| v.get("counts"))
+        .cloned()
+        .unwrap_or_else(|| json!({"library": 0, "downloads": 0, "zrecommend": 0, "popular": 0}));
+    let stored_failed = persisted
+        .as_ref()
+        .and_then(|v| v.get("failed"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let stored_truncated = persisted
+        .as_ref()
+        .and_then(|v| v.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let live = svc.zlib_sync.snapshot();
+    let syncing = live["syncing"].as_bool().unwrap_or(false);
+    let quota = svc
+        .zlib_quota
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|q| quota_json(&q));
+    Ok(json!({
+        "ok": true,
+        "syncing": syncing,
+        "step": live["step"],
+        "percent": live["percent"],
+        "counts": if syncing { live["counts"].clone() } else { stored_counts },
+        "failed": if syncing { live["failed"].clone() } else { stored_failed },
+        "truncated": if syncing { live["truncated"].clone() } else { json!(stored_truncated) },
+        "last_at": last_at,
+        "age_secs": if last_at > 0.0 { json!((now - last_at).max(0.0)) } else { Value::Null },
+        "attempt_age_secs": if attempt_at > 0.0 { json!((now - attempt_at).max(0.0)) } else { Value::Null },
+        "sync_done": settings.get("zlib_sync_done").and_then(Value::as_bool).unwrap_or(false),
+        "quota": quota,
+    }))
+}
+
+/// `zlib.search_history`：最近搜索的关键词（开关打开时才会有内容）。
+fn zlib_search_history(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let limit = get_i64_or(params, "limit", 20)?.clamp(1, 100) as usize;
+    let items = store::list_search_history(&conn, limit).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "items": items}))
 }
 
 // ------------------------------------------------------------------ 下载
@@ -704,6 +886,12 @@ fn download_run(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let client = get_client(svc, &conn, &settings, true)?;
+    // 额度只读本地缓存（不联网），用完就直接拒绝，避免点了以后白等。
+    if let Some(quota) = cached_quota(svc, &conn) {
+        if quota.limit > 0 && quota.remaining <= 0 {
+            return Err("今日下载额度已用完，明天再试（额度按 Z-Library 每天 10 本计算）".to_string());
+        }
+    }
     let dest_dir = download_dir(svc, &settings);
     let prefer: Option<String> = settings
         .get("format_priority")
@@ -712,40 +900,80 @@ fn download_run(svc: &AppService, params: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let results = client.download(&titles, &dest_dir, prefer.as_deref());
-    let job_id = uuid::Uuid::new_v4().simple().to_string();
-    let mut out_results = Vec::with_capacity(results.len());
-    let mut ok_count = 0i64;
-    for item in &results {
-        if item.ok {
-            ok_count += 1;
+    // 备用入口：last_good 里记的官方域名列表（被反爬诱饵页 / 403 / 503 拦时换一个再试）。
+    let mut fallback_bases: Vec<String> = Vec::new();
+    if let Some(last) = store::get_state(&conn, "last_good").map_err(|e| e.to_string())? {
+        if let Some(domains) = last.get("domains").and_then(Value::as_array) {
+            for domain in domains.iter().filter_map(Value::as_str) {
+                let normalised = door::normalise_base(domain);
+                let candidate = if normalised.is_empty() {
+                    let host = door::clean_host(domain);
+                    if host.is_empty() {
+                        continue;
+                    }
+                    format!("https://{host}")
+                } else {
+                    normalised
+                };
+                let candidate = candidate.trim_end_matches('/').to_string();
+                if !candidate.is_empty() && !fallback_bases.contains(&candidate) {
+                    fallback_bases.push(candidate);
+                }
+            }
         }
-        out_results.push(json!({
-            "ok": item.ok,
-            "title": item.title,
-            "file": item.file,
-            "ext": item.ext,
-            "rating": item.rating,
-            "size": item.size,
-            "error": item.error,
-            "seconds": item.seconds,
-        }));
-        let _ = store::insert_download(
-            &conn,
-            &store::NewDownload {
-                job_id: job_id.clone(),
-                title: item.title.clone(),
-                ok: item.ok,
-                file: item.file.clone(),
-                ext: item.ext.clone(),
-                rating: item.rating,
-                size: item.size as i64,
-                error: item.error.clone(),
-                created_at: 0.0,
-            },
-        );
     }
-    Ok(json!({"ok": true, "results": out_results, "ok_count": ok_count}))
+    let format_order: Vec<String> = settings
+        .get("format_priority")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let disabled_formats: Vec<String> = settings
+        .get("format_disabled")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let (_email, password, _configured) = load_zlib_creds(svc, &conn)?;
+    let job_id = uuid::Uuid::new_v4().simple().to_string();
+    let quota_stamp = svc
+        .zlib_quota
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|q| q.checked_at.clone()))
+        .unwrap_or_default();
+    let handle = crate::download_jobs::insert_job(&svc.download_jobs, &job_id, titles.len());
+    crate::download_jobs::start(crate::download_jobs::DownloadJob {
+        job_id: job_id.clone(),
+        titles: titles.clone(),
+        client,
+        dest_dir,
+        prefer,
+        db_path: svc.db_path().to_path_buf(),
+        password: password.unwrap_or_default(),
+        quota: svc.zlib_quota.clone(),
+        quota_stamp,
+        handle,
+        fallback_bases,
+        format_order,
+        disabled_formats,
+    });
+    Ok(json!({"ok": true, "job_id": job_id, "queued": titles.len() as i64}))
+}
+
+/// `download.status`：查后台下载任务的进度与结果。
+fn download_status(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let job_id = require_str(params, "job_id", "缺少下载任务号 job_id")?;
+    crate::download_jobs::snapshot(&svc.download_jobs, &job_id)
+        .ok_or_else(|| "下载任务不存在或已过期，请重新点下载".to_string())
 }
 
 fn download_history(svc: &AppService, params: &Value) -> Result<Value, String> {
@@ -996,7 +1224,11 @@ fn mail_magic(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let id = get_opt_i64(params, "id")?.ok_or_else(|| "缺少邮箱账号 id".to_string())?;
     let wait_raw = get_i64_or(params, "wait_seconds", 180)?;
-    let wait = if wait_raw <= 0 { 180 } else { wait_raw.min(600) } as u64;
+    let wait = if wait_raw <= 0 {
+        180
+    } else {
+        wait_raw.min(600)
+    } as u64;
     let (account, password) = net_mail_account(&conn, id)?;
     let Some(password) = password else {
         return Err("请先填写邮箱授权码或密码".to_string());

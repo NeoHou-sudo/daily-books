@@ -42,6 +42,11 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   bool _downloading = false;
   String _downloadMsg = '';
 
+  /// 引擎返回的完整简介（`books.detail` 的 `summary`），优先于页面抓取。
+  String _summary = '';
+  /// 引擎返回的豆瓣短评（`books.detail` 的 `reviews`）。
+  List<Map<String, dynamic>> _reviews = const <Map<String, dynamic>>[];
+
   String get _title => widget.item.title;
   /// 豆瓣条目地址：优先用书单里的「豆瓣」购买链接，其次用豆瓣搜索建议接口查。
   String get _doubanUrl {
@@ -58,11 +63,31 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   }
 
   /// 没有豆瓣条目地址时，用 subject_suggest 查一条。
+  ///
+  /// Z-Library 的中文书名常带英文副标题（「挽救计划 = Project Hail Mary」），
+  /// 整串查不到时去掉等号/冒号后面的部分再查一次。
   Future<String> _lookupDoubanUrl() async {
+    final String full = _title.trim();
+    String url = await _suggestDoubanUrl(full);
+    if (url.isEmpty) {
+      final String head = full
+          .split(RegExp(r'[=＝:：]'))
+          .first
+          .trim();
+      if (head.isNotEmpty && head != full) {
+        url = await _suggestDoubanUrl(head);
+      }
+    }
+    return url;
+  }
+
+  Future<String> _suggestDoubanUrl(String query) async {
+    if (query.isEmpty) return '';
     try {
       final http.Response r = await http
           .get(
-            Uri.parse('https://book.douban.com/j/subject_suggest?q=${Uri.encodeComponent(_title)}'),
+            Uri.parse(
+                'https://book.douban.com/j/subject_suggest?q=${Uri.encodeComponent(query)}'),
             headers: _doubanHeaders,
           )
           .timeout(const Duration(seconds: 8));
@@ -124,6 +149,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           dangdang = _parseDangdang(utf8.decode(r.bodyBytes, allowMalformed: true));
         }
       }).catchError((Object _) {}));
+      // 引擎缓存里的完整简介与短评（失败不影响页面）。
+      jobs.add(_loadEngineContent(subjectUrl));
       await Future.wait(jobs);
     } catch (_) {
       // 详情抓取失败不阻塞页面。
@@ -134,6 +161,31 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       _dangdang = dangdang;
       _loadingDetail = false;
     });
+  }
+
+  /// 从引擎读完整简介与短评（`books.detail`）：缓存命中就不联网。
+  Future<void> _loadEngineContent(String url) async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) return;
+    if (!url.startsWith('http')) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call(
+        'books.detail',
+        <String, dynamic>{'title': _title, 'url': url},
+      );
+      if (res['ok'] != true) return;
+      final String summary = '${res['summary'] ?? ''}'.trim();
+      if (summary.isNotEmpty) _summary = summary;
+      final Object? raw = res['reviews'];
+      if (raw is List) {
+        _reviews = raw
+            .whereType<Map>()
+            .map((Map e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {
+      // 引擎没有 books.detail 或调用失败：只用页面抓取的内容。
+    }
   }
 
   static String _stripTags(String html) => stripBookHtml(html);
@@ -191,14 +243,16 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         setState(() => _downloadMsg = '下载失败：${run['error'] ?? '未知错误'}');
         return;
       }
-      final List<dynamic> results =
-          run['results'] is List ? run['results'] as List : <dynamic>[];
-      final Map<String, dynamic>? first = results.isEmpty || results.first is! Map
-          ? null
-          : Map<String, dynamic>.from(results.first as Map);
-      if (first == null || first['ok'] != true) {
-        final String err = first == null ? '没有返回下载结果' : '${first['error'] ?? '下载失败'}';
-        setState(() => _downloadMsg = '下载失败：$err');
+      final String jobId = '${run['job_id'] ?? ''}';
+      if (jobId.isEmpty) {
+        setState(() => _downloadMsg = '下载失败：引擎没有返回下载任务号');
+        return;
+      }
+      final Map<String, dynamic>? first = await _waitDownload(bridge, jobId, picked);
+      if (!mounted) return;
+      if (first == null) return;
+      if (first['ok'] != true) {
+        setState(() => _downloadMsg = '下载失败：${first['error'] ?? '下载失败'}');
         return;
       }
       final String file = '${first['file'] ?? ''}';
@@ -226,6 +280,40 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     } finally {
       if (mounted) setState(() => _downloading = false);
     }
+  }
+
+  /// 等后台下载任务结束（每 0.7 秒问一次，最多等 10 分钟）。
+  /// 返回第一条下载结果；出错时已经把原因写进 `_downloadMsg` 并返回 null。
+  Future<Map<String, dynamic>?> _waitDownload(
+    NativeBridge bridge,
+    String jobId,
+    String title,
+  ) async {
+    final DateTime started = DateTime.now();
+    final DateTime deadline = started.add(const Duration(minutes: 10));
+    while (mounted && DateTime.now().isBefore(deadline)) {
+      final Map<String, dynamic> res =
+          await bridge.call('download.status', <String, dynamic>{'job_id': jobId});
+      if (!mounted) return null;
+      if (res['ok'] != true) {
+        setState(() => _downloadMsg = '下载失败：${res['error'] ?? '未知错误'}');
+        return null;
+      }
+      if (res['state'] == 'done') {
+        final List<dynamic> results =
+            res['results'] is List ? res['results'] as List : <dynamic>[];
+        if (results.isEmpty || results.first is! Map) {
+          setState(() => _downloadMsg = '下载失败：没有返回下载结果');
+          return null;
+        }
+        return Map<String, dynamic>.from(results.first as Map);
+      }
+      final int secs = DateTime.now().difference(started).inSeconds;
+      setState(() => _downloadMsg = '正在下载《$title》…（已用 $secs 秒）');
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+    }
+    if (mounted) setState(() => _downloadMsg = '下载超时，请稍后在 Z-Library 页面查看');
+    return null;
   }
 
   /// 下载时把书价一起写进书架：豆瓣定价优先，取不到用当当价。
@@ -261,7 +349,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final FeedItem item = widget.item;
-    final String intro = feedTextOf(_douban['intro']);
     final String publisher = feedTextOf(_douban['publisher']);
     final String pubdate = feedTextOf(_douban['pubdate']);
     final String pages = feedTextOf(_douban['pages']);
@@ -331,9 +418,11 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           if (item.why.isNotEmpty) _block('推荐理由', <Widget>[
             Text(item.why, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
           ]),
-          if (_note.isNotEmpty) _block('编辑推荐', <Widget>[
-            Text(_note, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
-          ]),
+          // 有真实简介时不再显示模板推荐语（编辑推荐）。
+          if (_note.isNotEmpty && _realIntro().isEmpty)
+              _block('编辑推荐', <Widget>[
+                Text(_note, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
+              ]),
           _block('简介', <Widget>[
             if (_loadingDetail)
               Row(children: <Widget>[
@@ -346,16 +435,57 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ])
             else
               Text(
-                intro.isEmpty
+                _realIntro().isEmpty
                     ? (_doubanError.isNotEmpty
                         ? '简介获取失败：$_doubanError'
-                        : '豆瓣没有返回简介（可能被限流，稍后重进本页重试）')
-                    : intro,
+                        : '没有找到这本书的豆瓣条目，暂时看不到简介与短评')
+                    : _realIntro(),
                 style: TextStyle(
                     fontSize: 13,
-                    color: intro.isEmpty ? kMuted : kInk,
+                    color: _realIntro().isEmpty ? kMuted : kInk,
                     height: 1.75),
               ),
+          ]),
+          _block('豆瓣短评', <Widget>[
+            if (_reviews.isEmpty)
+              Text('豆瓣还没有短评',
+                  style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6))
+            else
+              ..._reviews.asMap().entries.map((MapEntry<int, Map<String, dynamic>> e) {
+                final Map<String, dynamic> review = e.value;
+                final String author = '${review['author'] ?? ''}'.trim();
+                final double? rating = review['rating'] is num
+                    ? (review['rating'] as num).toDouble()
+                    : null;
+                final int votes = review['votes'] is num
+                    ? (review['votes'] as num).toInt()
+                    : 0;
+                final String date = '${review['date'] ?? ''}'.trim();
+                final String text = '${review['text'] ?? ''}'.trim();
+                final String header = [
+                  author.isEmpty ? '豆瓣网友' : author,
+                  if (rating != null) ratingLabel(rating),
+                  if (votes > 0) '有用 $votes',
+                  if (date.isNotEmpty) date,
+                ].where((String s) => s.isNotEmpty).join(' · ');
+                return Padding(
+                  padding: EdgeInsets.only(
+                      bottom: e.key == _reviews.length - 1 ? 0 : 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(header,
+                          style:
+                              TextStyle(fontSize: 11.5, color: kMuted, height: 1.5)),
+                      const SizedBox(height: 3),
+                      Text(
+                        text.isEmpty ? '（短评内容为空）' : text,
+                        style: TextStyle(fontSize: 12.5, color: kInk, height: 1.6),
+                      ),
+                    ],
+                  ),
+                );
+              }),
           ]),
           _block('出版信息', <Widget>[
             _kv('出版社', publisher),
@@ -415,6 +545,20 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         ],
       ),
     );
+  }
+
+  /// 完整简介：优先用引擎给的 `summary`，没有就用页面抓到的豆瓣简介。
+  String _realIntro() {
+    final String summary = _summary.trim();
+    if (summary.isNotEmpty) return summary;
+    return feedTextOf(_douban['intro']);
+  }
+
+  /// 短评星级（1–5）→ 中文口径。
+  static String ratingLabel(double rating) {
+    if (rating >= 5) return '力荐';
+    if (rating >= 3.5) return '推荐';
+    return '还行';
   }
 
   Widget _chip(String text) => Container(

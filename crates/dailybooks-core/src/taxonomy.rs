@@ -63,6 +63,51 @@ pub static ADULT_WORDS: LazyLock<Regex> = LazyLock::new(|| {
         .expect("ADULT_WORDS 正则无法编译")
 });
 
+/// 英文成人词：整词匹配、忽略大小写。词表保持保守，避免误伤正常书名/作者。
+pub static ADULT_WORDS_EN: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"\b(erotica|erotic|nsfw|porn|pornographic|hentai|bdsm|xxx|smut|sexual)\b")
+        .case_insensitive(true)
+        .build()
+        .expect("ADULT_WORDS_EN 正则无法编译")
+});
+
+/// 中文成人词（不含英文），用于展示给用户看判定口径。
+pub const ADULT_WORDS_CN_TEXT: &[&str] = &[
+    "（略）",
+    "绿帽",
+    "调教",
+    "淫",
+    "偷香",
+    "艳情",
+    "欲望传说",
+    "女神攻略",
+    "出卖女神",
+    "如影逐形",
+    "性能力",
+    "八改版",
+    "九流术士",
+    "娱乐春秋",
+    "邪门歪道系统",
+    "色无戒",
+    "情妇",
+    "高H",
+    "NP",
+];
+
+/// 英文成人词（展示用）。
+pub const ADULT_WORDS_EN_TEXT: &[&str] = &[
+    "erotica",
+    "erotic",
+    "nsfw",
+    "porn",
+    "pornographic",
+    "hentai",
+    "bdsm",
+    "xxx",
+    "smut",
+    "sexual",
+];
+
 /// 杂志/教材/合订本等不适合放进每日书单的极端词。
 pub static HOT_BANNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -271,9 +316,8 @@ static CATEGORY_SEP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*[:：—–]\s*").expect("CATEGORY_SEP 正则无法编译"));
 
 /// `core_key` 第一步：去掉成对括号（含其中内容）。
-static CORE_BRACKETS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[（(【\[].*?[）)】\]]").expect("CORE_BRACKETS 正则无法编译")
-});
+static CORE_BRACKETS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[（(【\[].*?[）)】\]]").expect("CORE_BRACKETS 正则无法编译"));
 /// `core_key` 第二步：去掉卷数范围，如 `1-10`、`1至3`。
 static CORE_RANGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\d+\s*[-~–—至到]\s*\d+").expect("CORE_RANGE 正则无法编译"));
@@ -426,6 +470,16 @@ pub fn is_explicit_adult(title: &str) -> bool {
     ADULT_WORDS.is_match(title)
 }
 
+/// 书名是否命中成人词表（中文词 + 英文整词）。只匹配书名，不匹配作者。
+pub fn is_adult_title(title: &str) -> bool {
+    is_explicit_adult(title) || ADULT_WORDS_EN.is_match(title)
+}
+
+/// 格式是否为 CBZ 漫画（用于「隐藏 CBZ 漫画」开关）。
+pub fn is_cbz(extension: &str) -> bool {
+    extension.trim().eq_ignore_ascii_case("cbz")
+}
+
 /// 偏好权重归一化到 0~1，用于打分。
 pub fn family_weight(category: &str) -> f64 {
     let family = family_of(category);
@@ -519,8 +573,8 @@ pub fn hot_query_plan(
         if used.contains(query.as_str()) {
             continue;
         }
-        let allowed = hot_table_lookup(HOT_RELAXED, query)
-            .or_else(|| hot_table_lookup(HOT_ALLOWED, query));
+        let allowed =
+            hot_table_lookup(HOT_RELAXED, query).or_else(|| hot_table_lookup(HOT_ALLOWED, query));
         if let Some(allowed) = allowed {
             plan.push((query.clone(), to_vec(allowed), query.clone()));
         }
@@ -638,7 +692,10 @@ mod tests {
         assert_eq!(category_title(raw), "生命3.0");
         assert_eq!(primary_category(&category_title(raw)), "其他");
         assert_eq!(category_title("金瓶梅：崇祯本"), "金瓶梅");
-        assert_eq!(primary_category(&category_title("金瓶梅：崇祯本")), "经典文学");
+        assert_eq!(
+            primary_category(&category_title("金瓶梅：崇祯本")),
+            "经典文学"
+        );
         // display_title 保留副标题，供展示用
         assert_eq!(display_title(raw), raw);
         assert_eq!(display_title("金瓶梅：崇祯本"), "金瓶梅：崇祯本");
@@ -856,10 +913,7 @@ mod tests {
 
     #[test]
     fn category_from_tags_prefers_sections_and_strips_prefix() {
-        assert_eq!(
-            category_from_tags(&s(&["心理学"]), &[]),
-            "心理学自助"
-        );
+        assert_eq!(category_from_tags(&s(&["心理学"]), &[]), "心理学自助");
         // 栏目的优先级高于标签
         assert_eq!(
             category_from_tags(&s(&["商业"]), &s(&["心理学"])),
@@ -871,14 +925,8 @@ mod tests {
             "悬疑盗墓推理"
         );
         // 去掉「标签·」前缀
-        assert_eq!(
-            category_from_tags(&s(&["标签·历史"]), &[]),
-            "历史社科"
-        );
-        assert_eq!(
-            category_from_tags(&s(&["标签·商业"]), &[]),
-            "商业财会"
-        );
+        assert_eq!(category_from_tags(&s(&["标签·历史"]), &[]), "历史社科");
+        assert_eq!(category_from_tags(&s(&["标签·商业"]), &[]), "商业财会");
         assert_eq!(category_from_tags(&[], &s(&["社会纪实"])), "历史社科");
         assert_eq!(category_from_tags(&[], &[]), "其他");
         // DOUBAN_FAMILY 里没有「科幻」，认不出来就是其他
@@ -962,22 +1010,14 @@ mod tests {
         let plan = hot_query_plan(&queries);
         let expected: Vec<(String, Vec<String>, String)> = vec![
             ("玄幻".into(), s(&["男频网文"]), "玄幻".into()),
-            (
-                "悬疑".into(),
-                s(&["悬疑盗墓推理"]),
-                "悬疑".into(),
-            ),
+            ("悬疑".into(), s(&["悬疑盗墓推理"]), "悬疑".into()),
             ("历史".into(), s(&["历史社科"]), "历史".into()),
             ("商业".into(), s(&["商业财会"]), "商业".into()),
             // 以下按快照键（BTreeMap 字典序）补
             ("会计".into(), s(&["商业财会"]), "会计".into()),
             ("心理学".into(), s(&["心理学自助"]), "心理学".into()),
             ("文学".into(), s(&["经典文学"]), "文学".into()),
-            (
-                "武侠".into(),
-                s(&["男频网文", "经典文学"]),
-                "武侠".into(),
-            ),
+            ("武侠".into(), s(&["男频网文", "经典文学"]), "武侠".into()),
             ("重生".into(), s(&["男频网文"]), "重生".into()),
         ];
         assert_eq!(plan, expected);

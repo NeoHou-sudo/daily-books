@@ -18,6 +18,7 @@ class FeedCard extends StatefulWidget {
     this.why = '',
     this.cover = '',
     required this.aspect,
+    this.sourceLabel = '',
     this.verdict = '',
     this.shelved = false,
     this.bridge,
@@ -33,6 +34,9 @@ class FeedCard extends StatefulWidget {
 
   /// 宽 / 高（瀑布流错落比例）。
   final double aspect;
+
+  /// 来源标识（「Z-Library 推荐」「书库」等）；为空不显示。
+  final String sourceLabel;
 
   final String verdict;
   final bool shelved;
@@ -237,6 +241,15 @@ class _FeedCardState extends State<FeedCard> {
                       style: textTheme.bodySmall?.copyWith(color: kMuted),
                     ),
                   ],
+                  if (widget.sourceLabel.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 2),
+                    Text(
+                      widget.sourceLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: kMuted),
+                    ),
+                  ],
                   if (widget.why.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 6),
                     Text(
@@ -366,6 +379,7 @@ class FeedItem {
     this.why = '',
     this.cover = '',
     this.aspect = 2 / 3,
+    this.sourceLabel = '',
     this.verdict = '',
     this.shelved = false,
     this.raw = const <String, dynamic>{},
@@ -378,6 +392,10 @@ class FeedItem {
   final String why;
   final String cover;
   final double aspect;
+
+  /// 来源标识（`Z-Library 推荐` / `书库` 等），为空不显示。
+  final String sourceLabel;
+
   final String verdict;
   final bool shelved;
 
@@ -409,6 +427,7 @@ FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
     why: feedTextOf(json['why'], fallback: feedTextOf(json['meta'])),
     cover: feedTextOf(json['cover']),
     aspect: ratios[hash % ratios.length],
+    sourceLabel: feedTextOf(json['source_label']),
     raw: json,
   );
 }

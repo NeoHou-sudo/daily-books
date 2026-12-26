@@ -157,6 +157,8 @@ pub fn default_settings() -> Value {
         "tts_rate": 180.0,               // 词/分钟（say -r / SAPI Rate 映射）
         "tts_auto_next": true,
         "tts_backend": "auto",           // auto | say | sapi | spd | mock
+        "tts_engine": "",                // 安卓朗读引擎包名（空 = 系统默认）
+        "tts_voice_locale": "",          // 所选音色的语言区域，如 zh-CN
         // ---- v3: WebDAV ----
         "webdav_url": "",
         "webdav_username": "",
@@ -170,7 +172,14 @@ pub fn default_settings() -> Value {
         // ---- v3: 书架 / 书源 ----
         "bookshelf_default_group": "默认",
         "source_auto_cache": true,
-        "source_timeout_secs": 15
+        "source_timeout_secs": 15,
+        // ---- v3.3: Z-Library 授权与过滤 ----
+        "zlib_allow_library": true,
+        "zlib_allow_downloads": true,
+        "zlib_record_search": false,
+        "zlib_hide_adult": true,
+        "zlib_hide_cbz": false,
+        "zlib_sync_done": false
     })
 }
 
@@ -197,6 +206,8 @@ pub const SETTING_KEYS: &[&str] = &[
     "tts_rate",
     "tts_auto_next",
     "tts_backend",
+    "tts_engine",
+    "tts_voice_locale",
     "webdav_url",
     "webdav_username",
     "webdav_dir",
@@ -208,6 +219,12 @@ pub const SETTING_KEYS: &[&str] = &[
     "bookshelf_default_group",
     "source_auto_cache",
     "source_timeout_secs",
+    "zlib_allow_library",
+    "zlib_allow_downloads",
+    "zlib_record_search",
+    "zlib_hide_adult",
+    "zlib_hide_cbz",
+    "zlib_sync_done",
 ];
 
 /// 机密键：绝不出现在任何给前端 / 备份清单的响应里。
