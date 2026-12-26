@@ -21,6 +21,25 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // 可选：只打某个架构（如 DAILYBOOKS_ABI=arm64-v8a），安装包从 157MB 降到约 60MB。
+        def abiEnv = System.getenv("DAILYBOOKS_ABI")
+        if (abiEnv) {
+            ndk { abiFilters abiEnv }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // 两份 27MB 的同一份原生库：Dart 只加载 libdailybooks.so，_ffi 副本不打进包
+            excludes += ["**/libdailybooks_ffi.so"]
+            // 可选：只打某个架构（DAILYBOOKS_ABI=arm64-v8a / armeabi-v7a / x86_64）
+            def abiEnv = System.getenv("DAILYBOOKS_ABI")
+            if (abiEnv) {
+                ["armeabi-v7a", "arm64-v8a", "x86_64"].findAll { it != abiEnv }.each {
+                    excludes += ["lib/${it}/**"]
+                }
+            }
+        }
     }
 
     lint {
@@ -32,7 +51,11 @@ android {
         release {
             // 没有签名文件时也能直接 flutter build apk --release（用 debug 签名）。
             // 要正式分发时请配置自己的 keystore。
-            signingConfig = signingConfigs.debug
+            // v1 + v2 + v3 都签上：老系统 / 部分国产 ROM 的安装器只认 v1。
+            signingConfig signingConfigs.debug
+            signingConfig.enableV1Signing = true
+            signingConfig.enableV2Signing = true
+            signingConfig.enableV3Signing = true
         }
     }
 }
