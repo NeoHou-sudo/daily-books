@@ -146,6 +146,9 @@ fn seed_source(conn: &Connection) -> (i64, i64) {
             rating: 4.9,
             tags: json!(["克苏鲁", "蒸汽朋克"]),
             total_chapters: 100,
+            word_count: 800_000,
+            price: 42.5,
+            price_source: "dangdang".into(),
         },
     )
     .unwrap();
@@ -408,6 +411,7 @@ fn import_bundle_roundtrip_and_idempotent() {
             progress: 2,
             sources: 2,
             reading_sessions: 2,
+            achievements: 0,
         }
     );
 
@@ -682,6 +686,7 @@ fn import_minimal_v2_bundle_and_outer_wrapper() {
             progress: 0,
             sources: 0,
             reading_sessions: 0,
+            achievements: 0,
         }
     );
 

@@ -18,6 +18,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "settings.update" => settings_update(svc, params),
         "taste.list" => taste_list(svc),
         "taste.reset" => taste_reset(svc),
+        "app.check_update" => app_check_update(svc),
         "books.today" => books_today(svc, params),
         "books.refresh" => books_refresh(svc, params),
         "books.reshuffle" => books_reshuffle(svc, params),
@@ -42,6 +43,101 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         Ok(value) => value,
         Err(message) => err(message),
     })
+}
+
+/// GitHub 最新 Release（固定仓库，不跟用户数据走）。
+const GITHUB_LATEST_RELEASE: &str =
+    "https://api.github.com/repos/NeoHou-sudo/daily-books/releases/latest";
+
+/// `app.check_update`：查 GitHub 最新 Release，和当前版本比。
+///
+/// 只读、不下载：把新版本号、更新说明、安装包地址交给前端，由用户决定去不去下载页。
+fn app_check_update(_svc: &AppService) -> Result<Value, String> {
+    let data = dailybooks_net::http::get_json(GITHUB_LATEST_RELEASE, 8.0)
+        .map_err(|e| format!("连不上 GitHub，请检查网络后重试（{e}）"))?;
+    let tag = data
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tag.is_empty() {
+        let message = data
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("没有返回版本号");
+        return Err(format!("GitHub 没有返回版本号：{message}"));
+    }
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let latest = tag.trim_start_matches(['v', 'V']).to_string();
+    let url = data
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let notes = data
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 优先给 arm64 安装包（体积小、大多数手机都能装），没有就用第一个 apk。
+    let mut apk_url = String::new();
+    let mut apk_arm64 = String::new();
+    if let Some(assets) = data.get("assets").and_then(Value::as_array) {
+        for asset in assets {
+            let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+            let download = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !name.ends_with(".apk") || download.is_empty() {
+                continue;
+            }
+            if apk_url.is_empty() {
+                apk_url = download.to_string();
+            }
+            if name.contains("arm64") && apk_arm64.is_empty() {
+                apk_arm64 = download.to_string();
+            }
+        }
+    }
+    if !apk_arm64.is_empty() {
+        apk_url = apk_arm64;
+    }
+    Ok(json!({
+        "ok": true,
+        "current": current,
+        "latest": latest,
+        "tag": tag,
+        "has_update": version_newer(&latest, &current),
+        "url": url,
+        "notes": notes,
+        "apk_url": apk_url,
+    }))
+}
+
+/// 比较版本号：`latest` 比 `current` 新返回 true（按数字段比较，缺的段按 0）。
+fn version_newer(latest: &str, current: &str) -> bool {
+    fn parts(value: &str) -> Vec<u64> {
+        value
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(|c: char| c == '.' || c == '-' || c == '+' || c == ' ')
+            .map(|item| item.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let left = parts(latest);
+    let right = parts(current);
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let a = *left.get(index).unwrap_or(&0);
+        let b = *right.get(index).unwrap_or(&0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
 }
 
 fn platform_label() -> &'static str {
@@ -652,4 +748,19 @@ fn catalog_seed_douban(svc: &AppService) -> Result<Value, String> {
     }
     save_douban_pool(svc, &pool)?;
     Ok(json!({"ok": true, "count": pool.len() as i64}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_newer;
+
+    #[test]
+    fn version_newer_compares_numeric_parts() {
+        assert!(version_newer("3.2.0", "3.1.2"));
+        assert!(version_newer("v3.1.10", "3.1.9"));
+        assert!(!version_newer("3.1.2", "3.1.2.0"));
+        assert!(!version_newer("3.1.2", "3.1.2"));
+        assert!(!version_newer("v3.1.1", "3.1.2"));
+        assert!(!version_newer("", "3.1.2"));
+    }
 }

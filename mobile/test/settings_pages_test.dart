@@ -1,6 +1,7 @@
 import 'package:daily_books/core/engine.dart';
 import 'package:daily_books/core/store.dart';
 import 'package:daily_books/local/local_client.dart';
+import 'package:daily_books/rust/native_bridge.dart';
 import 'package:daily_books/screens/about_screen.dart';
 import 'package:daily_books/screens/data_screen.dart';
 import 'package:daily_books/screens/llm_screen.dart';
@@ -45,6 +46,37 @@ class _MemoryStore implements StateStore {
   }
 }
 
+/// 假引擎：只实现「检测更新」用到的 app.check_update。
+class _FakeBridge extends NativeBridge {
+  _FakeBridge({this.hasUpdate = false}) {
+    available = true;
+    info = <String, dynamic>{'version': '3.2.0'};
+  }
+
+  final bool hasUpdate;
+  final List<String> calls = <String>[];
+
+  @override
+  Future<Map<String, dynamic>> call(
+    String method, [
+    Map<String, dynamic> params = const <String, dynamic>{},
+  ]) async {
+    calls.add(method);
+    if (method == 'app.check_update') {
+      return <String, dynamic>{
+        'ok': true,
+        'current': '3.2.0',
+        'latest': hasUpdate ? '9.9.9' : '3.2.0',
+        'has_update': hasUpdate,
+        'url': 'https://github.com/NeoHou-sudo/daily-books/releases',
+        'apk_url': '',
+        'notes': '修了几个问题',
+      };
+    }
+    return <String, dynamic>{'ok': false, 'error': '未实现 $method'};
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -57,6 +89,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('设置'), findsOneWidget);
+    // 「我的阅读」分组在最上面，先断言（滚下去之后离屏会被回收）。
+    expect(find.text('我的阅读'), findsOneWidget);
+    expect(find.text('阅读生涯'), findsOneWidget);
     expect(find.text('阅读体验'), findsNWidgets(2));
     expect(find.text('内容与账号'), findsOneWidget);
     // 数据 / 关于 分组在首屏下方，向上滚动后再断言。
@@ -73,6 +108,51 @@ void main() {
     expect(find.text('书源管理'), findsOneWidget);
     // 引擎不可用时，Z-Library 与大模型的副标题给出中文提示。
     expect(find.text('需要本机引擎'), findsNWidgets(2));
+
+    // 新增入口：检测更新 / 给作者点个 Star（在「关于」下面）。
+    await tester.dragUntilVisible(
+      find.text('给作者点个 Star'),
+      find.byType(ListView),
+      const Offset(0, -500),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('检测更新'), findsOneWidget);
+    expect(find.text('给作者点个 Star'), findsOneWidget);
+  });
+
+  testWidgets('检测更新：有新版弹窗，无新版提示已是最新', (WidgetTester tester) async {
+    await tester.pumpWidget(_app(SettingsScreen(
+      client: _client(),
+      bridge: _FakeBridge(hasUpdate: true),
+    )));
+    await tester.pumpAndSettle();
+    await tester.dragUntilVisible(
+      find.text('检测更新'),
+      find.byType(ListView),
+      const Offset(0, -500),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('检测更新'));
+    await tester.pumpAndSettle();
+    expect(find.text('发现新版本 v9.9.9'), findsOneWidget);
+    expect(find.text('去下载'), findsOneWidget);
+    await tester.tap(find.text('以后再说'));
+    await tester.pumpAndSettle();
+
+    await tester.pumpWidget(_app(SettingsScreen(
+      client: _client(),
+      bridge: _FakeBridge(hasUpdate: false),
+    )));
+    await tester.pumpAndSettle();
+    await tester.dragUntilVisible(
+      find.text('检测更新'),
+      find.byType(ListView),
+      const Offset(0, -500),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('检测更新'));
+    await tester.pumpAndSettle();
+    expect(find.text('已经是最新版本 v3.2.0'), findsOneWidget);
   });
 
   testWidgets('Z-Library 页无引擎时显示提示而非崩溃', (WidgetTester tester) async {

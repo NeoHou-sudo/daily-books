@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-core"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "quick-xml",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-desktop"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "dailybooks-core",
  "dailybooks-service",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-ffi"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "dailybooks-service",
  "serde_json",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-net"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "chardetng",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-scraper"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "boa_engine",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-service"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-store"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "dailybooks-tts"
-version = "3.1.2"
+version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "serde",

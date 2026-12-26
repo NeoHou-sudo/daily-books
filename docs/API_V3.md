@@ -50,14 +50,14 @@
 
 ## 书架 / 阅读进度（v3 新增）
 
-`BookshelfEntry`：`{id, book_key, title, author, cover, category, family, format, file_path, source_id, source_url, group_name, status, starred, rating, tags, total_chapters, current_chapter, progress, added_at, updated_at, finished_at}`（tags 为 JSON 字符串或数组；以 store 序列化为准）。
+`BookshelfEntry`：`{id, book_key, title, author, cover, category, family, format, file_path, source_id, source_url, group_name, status, starred, rating, tags, total_chapters, current_chapter, progress, added_at, updated_at, finished_at, word_count, price, price_source}`（tags 为 JSON 字符串或数组；以 store 序列化为准）。
 
 | method | params | 返回 |
 |---|---|---|
 | `bookshelf.list` | `{group?, status?, starred?, q?, sort?, order?}` | `{ok, items, total}` |
 | `bookshelf.groups` | — | `{ok, items: [{name, count}]}` |
 | `bookshelf.stats` | — | `{ok, total, want, reading, finished, dropped, total_seconds, today_seconds}` |
-| `bookshelf.add` | `{title, author?, cover?, category?, family?, format?, file_path?, source_id?, source_url?, group_name?, status?, tags?, key?, total_chapters?}` | `{ok, item}`（按 book_key upsert） |
+| `bookshelf.add` | `{title, author?, cover?, category?, family?, format?, file_path?, source_id?, source_url?, group_name?, status?, tags?, key?, total_chapters?, price?, price_source?, word_count?}` | `{ok, item}`（按 book_key upsert） |
 | `bookshelf.get` | `{id}` | `{ok, item, progress}` |
 | `bookshelf.update` | `{id, ...patch}` | `{ok, item}` |
 | `bookshelf.remove` | `{id}` | `{ok}` |
@@ -66,8 +66,18 @@
 | `bookshelf.progress.get` | `{book_id}` | `{ok, progress}` |
 | `bookshelf.session.start` | `{book_id, chapter_index?}` | `{ok, session_id}` |
 | `bookshelf.session.end` | `{session_id, chapter_index?, seconds?}` | `{ok}` |
-| `bookshelf.import_local` | `{path, title?, author?}` | 把本地 epub/pdf/txt 文件加入书架（format 由扩展名推断），`{ok, item}` |
+| `bookshelf.import_local` | `{path, title?, author?}` | 把本地 epub/pdf/txt 文件加入书架（format 由扩展名推断，字数按扩展名统计），`{ok, item}` |
+| `bookshelf.fill_price` | `{id?, limit?}` | 给书架里缺价格的书按书名查当当补价，`{ok, updated, failed, skipped}` |
+| `stats.lifetime` | — | 阅读生涯：`{ok, total_seconds, today_seconds, streak_days, books_total, books_finished, books_reading, words_read, money_saved, achievements}` |
 | `reader.read_file` | `{path}` | `{ok, format, title, text?, base64?}`（txt 给 text，epub/pdf 给 base64） |
+
+`BookshelfEntry` 在 v3.2 起多了三列：`word_count`（全书字数，PDF 记 0）、`price`（书价，元，0 表示取不到）、`price_source`（`douban` / `dangdang` / 空）。
+`bookshelf.add` 可传 `price` / `price_source` / `word_count`；`price_source` 只在 `price > 0` 时保存，
+`word_count` 不传且 `file_path` 非空时由服务端按扩展名自己算。
+
+`stats.lifetime` 的 `achievements` 是 17 枚徽章（时长 / 读完本数 / 连续天数 / 节约金额 / 累计字数各若干），
+每枚带 `id`、中文 `title` / `desc`、`unlocked_at`（未解锁为 0）、`progress`（0~1）、`current` 与 `target`。
+调用时会自动评估并把新达成的徽章写进 `achievements` 表（幂等，不覆盖已有解锁时间）。
 
 ## Z-Library / 下载
 

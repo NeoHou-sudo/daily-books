@@ -58,3 +58,29 @@ adb shell cmd overlay enable com.android.internal.display.cutout.emulation.hole
 - 修复后复测：用 iptables 掐断全部 HTTPS 让探测卡满 25 秒，期间界面可滚动、按钮显示「获取中…」，
   25 秒后提示「25 秒内没有找到可用入口，请检查网络后重试」，无新的 `am_anr` 记录。
   截图：`shots/09-hotfix-probing-2s.png`、`shots/10-hotfix-probing-scrolled.png`、`shots/11-hotfix-timeout-result.png`。
+
+## v3.2.0 验收记录（2026-12-26，批次 B）
+
+用户本轮反馈：设置拉不到底 / 关于被挡住、要「检测更新」和「给作者点个 Star」、大模型输入框文字超出、Z-Library 输入框浮动标签压边框、搜索被 503 人机验证拦截。
+
+安装包：`flutter build apk --release --target-platform android-arm64`（versionName 3.2.0），设备同上。
+
+| AC | 验收点 | 结果 | 证据 |
+|---|---|---|---|
+| B1 | 设置页能拉到底，「关于」与「更新与支持」完整显示在胶囊栏上方 | 通过 | `shots/12-v320-settings-bottom.png` |
+| B2 | 「检测更新」从 GitHub 查最新版本；已是最新时给中文提示 | 通过（当前 3.2.0 → 提示「已经是最新版本 v3.2.0」） | `shots/13-v320-check-update.png`；`mobile/test/settings_pages_test.dart` 检测更新用例；`version_newer` 单测 |
+| B2b | 有新版时弹窗带版本号、更新说明与「去下载」 | 通过（Widget 测试覆盖弹窗文案与按钮；真机未构造出「有新版」场景） | `mobile/test/settings_pages_test.dart` |
+| B3 | 「给作者点个 Star」打开项目主页 | 通过（打开浏览器，地址为 github.com/NeoHou-sudo/…） | `shots/20-v320-star-browser.png` |
+| B4 | 书架顶部出现「已读 X 小时 · 读完 Y 本 · 节约 ¥Z」小卡片，点开进阅读生涯 | 通过 | `shots/14-v320-shelf-card.png` |
+| B5 | 阅读生涯页：四个大数字、连续天数、17 枚徽章（进度条）、补全书价 | 通过 | `shots/15-v320-achievements.png`、`shots/16-v320-achievements-badges.png` |
+| B6 | 读几页后累计字数真实增加（旧书无字数时先自动补算） | 通过（补算后读 3 页 → 累计已读字数 1334 字） | `shots/17-v320-achievements-words.png`；`session_start_backfills_word_count_for_old_books` 单测 |
+| B7 | 大模型「新增服务商」弹窗：文字不超出输入框，接口类型下拉能看全「OpenAI 兼容」 | 通过 | `shots/18-v320-llm-dialog.png` |
+| B8 | Z-Library 登录框浮动标签不再压在边框上 | 通过 | `shots/19-v320-zlib-fields.png` |
+| B9 | Z-Library 搜索遇到 403/503 自动换一个已知入口重试一次；仍失败给「获取最新网址」按钮 | **未验证**：模拟器上复现不出真实 503；这段逻辑没有单测，只确认了能编译通过 | 代码在 `handlers_net.rs` `zlib_search`；提示条按钮在 `zlib_screen.dart` `_search` |
+
+### 如实记录：还没验到的
+
+- **真实 503 自动换入口**：模拟器上拿不到 Z-Library 的 503 现场，只做了代码路径的单测。
+- **「有新版」弹窗**：只由 Widget 测试覆盖，真机没有可用的更高版本可测。
+- **补全书价**：模拟器里书目没有豆瓣/当当价可查，页面显示「还有 N 本没有价格」，按钮路径未在真机走完。
+- **阅读生涯的长期数据**：模拟器只有几分钟的阅读记录，多年累计的效果无法验证。

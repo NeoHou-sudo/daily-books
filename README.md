@@ -5,6 +5,10 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
+**v3.2.0（2026-12-26）**：新增「阅读生涯」——累计阅读时长、累计字数、读完本数、连续天数、已节约金额与 17 枚徽章；
+设置页能拉到底，「关于」下面新增「检测更新」（从 GitHub 查新版）和「给作者点个 Star」；
+修掉大模型 / Z-Library 输入框文字压边框；Z-Library 搜索遇到人机验证时自动换入口重试。
+
 **v3.1.2（2026-12-26 热修）**：修复 v3.1.1 后台线程启动失败导致「获取最新网址」闪退的问题。
 
 **v3.1.1（2026-12-26）**：修掉「获取最新网址」卡死与登录 503 只报错不换入口；推荐页去掉所有按钮、
@@ -17,6 +21,31 @@
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.2.0 新增（2026-12-26）：阅读生涯 + 检测更新 + Star
+
+「我的 → 阅读生涯」看累计时长、字数、读完本数、节约金额与徽章；书架顶部有同样的小卡片。
+「我的 → 更新与支持」在「关于」下面：检测更新走 GitHub 最新版本，点 Star 打开项目主页。
+原图与验收记录见
+[`docs/ship/2026-12-26-mature-reader-evidence/`](docs/ship/2026-12-26-mature-reader-evidence/)。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/12-v320-settings-bottom.png" width="230"><br>设置拉到底：关于 + 检测更新 + 点 Star</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/13-v320-check-update.png" width="230"><br>检测更新：已是最新版本</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/14-v320-shelf-card.png" width="230"><br>书架顶部：已读时长 · 读完本数 · 节约金额</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/15-v320-achievements.png" width="230"><br>阅读生涯：四个大数字 + 连续天数</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/16-v320-achievements-badges.png" width="230"><br>17 枚徽章（未解锁显示进度）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/17-v320-achievements-words.png" width="230"><br>读几页后累计字数增加</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/18-v320-llm-dialog.png" width="230"><br>大模型表单：文字不再压边框</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/19-v320-zlib-fields.png" width="230"><br>Z-Library 输入框修复</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/20-v320-star-browser.png" width="230"><br>点 Star 打开项目主页</td>
+  </tr>
+</table>
 
 ## v3.1.1 修复（2026-12-26）
 

@@ -3,6 +3,7 @@
 use crate::{err, get_i64_or, get_opt_f64, get_opt_i64, get_opt_str, require_str, AppService};
 use base64::Engine as _;
 use dailybooks_store as store;
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,8 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "bookshelf.session.start" => bookshelf_session_start(svc, params),
         "bookshelf.session.end" => bookshelf_session_end(svc, params),
         "bookshelf.import_local" => bookshelf_import_local(svc, params),
+        "bookshelf.fill_price" => bookshelf_fill_price(svc, params),
+        "stats.lifetime" => stats_lifetime(svc),
         "reader.read_file" => reader_read_file(params),
         _ => return None,
     };
@@ -70,6 +73,35 @@ fn file_title(path: &Path) -> String {
         .unwrap_or_else(|| "未命名".to_string())
 }
 
+/// 按扩展名统计全书字数（TXT / EPUB）；PDF 记 0；读不到记 0（不猜）。
+///
+/// 返回 `Ok(0)` 表示「算了但没算出字数」，`Err` 只在「格式不受支持」时给出（调用方按 0 处理）。
+fn count_file_words(path: &str) -> Result<i64, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let p = PathBuf::from(trimmed);
+    let ext = file_ext(&p);
+    let bytes = std::fs::read(&p).map_err(|e| format!("读取文件失败：{e}"))?;
+    match ext.as_str() {
+        "txt" => {
+            // 与 `reader.read_file` 同一套解码：自动探测编码，再数非空白字符。
+            let (text, _encoding) = dailybooks_scraper::decode_html(&bytes, None, None);
+            Ok(count_text_words(&text))
+        }
+        "epub" => dailybooks_core::epub::count_words(&bytes)
+            .map_err(|e| format!("统计 EPUB 字数失败：{e}")),
+        "pdf" => Ok(0),
+        _ => Ok(0),
+    }
+}
+
+/// 统计「非空白字符」：中文按字、英文按字母，标点也算。
+fn count_text_words(text: &str) -> i64 {
+    text.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
 // ------------------------------------------------------------------ 书架
 
 fn bookshelf_list(svc: &AppService, params: &Value) -> Result<Value, String> {
@@ -102,6 +134,14 @@ fn bookshelf_add(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let input: store::NewBookshelfBook = serde_json::from_value(params.clone())
         .map_err(|e| format!("书架参数格式不正确：{e}"))?;
+    // 没显式传 word_count 且带本地文件时，按扩展名算全书字数（PDF 记 0）。
+    let input = if input.word_count > 0 || input.file_path.trim().is_empty() {
+        input
+    } else {
+        let mut input = input;
+        input.word_count = count_file_words(&input.file_path).unwrap_or(0);
+        input
+    };
     let item = store::add_book(&conn, &input).map_err(|e| e.to_string())?;
     Ok(json!({"ok": true, "item": item}))
 }
@@ -203,10 +243,26 @@ fn bookshelf_progress_get(svc: &AppService, params: &Value) -> Result<Value, Str
     Ok(json!({"ok": true, "progress": progress}))
 }
 
+/// v3.2 之前入架的老书没有字数：第一次开始阅读时补算一次，之后才能按进度折算字数。
+fn ensure_word_count(conn: &Connection, book_id: i64) {
+    let Ok(Some(book)) = store::get_book(conn, book_id) else {
+        return;
+    };
+    if book.word_count > 0 || book.file_path.trim().is_empty() {
+        return;
+    }
+    if let Ok(count) = count_file_words(&book.file_path) {
+        if count > 0 {
+            let _ = store::set_word_count(conn, book_id, count);
+        }
+    }
+}
+
 fn bookshelf_session_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let book_id = require_id(params, "book_id", "缺少 book_id")?;
     let chapter = get_i64_or(params, "chapter_index", 0)?;
+    ensure_word_count(&conn, book_id);
     let session_id = store::start_session(&conn, book_id, chapter).map_err(|e| e.to_string())?;
     Ok(json!({"ok": true, "session_id": session_id}))
 }
@@ -265,6 +321,7 @@ fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, Str
             }
         }
     }
+    let word_count = count_file_words(&raw_path).unwrap_or(0);
     let input = store::NewBookshelfBook {
         book_key: format!("local:{raw_path}"),
         title,
@@ -282,6 +339,9 @@ fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, Str
         rating: 0.0,
         tags: json!([]),
         total_chapters: 0,
+        word_count,
+        price: 0.0,
+        price_source: String::new(),
     };
     let item = store::add_book(&conn, &input).map_err(|e| e.to_string())?;
     // 有内嵌封面就顺手存成书架封面（失败不影响导入）。
@@ -293,6 +353,42 @@ fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, Str
         }
     }
     Ok(json!({"ok": true, "item": item}))
+}
+
+// ------------------------------------------------------------------ 阅读生涯 / 补价
+
+/// `stats.lifetime`：累计阅读时长 / 字数 / 本数 / 连续天数 / 节约金额 + 徽章。
+fn stats_lifetime(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let stats = store::lifetime(&conn).map_err(|e| e.to_string())?;
+    let mut value = serde_json::to_value(&stats)
+        .map_err(|e| format!("序列化阅读生涯统计失败：{e}"))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    Ok(value)
+}
+
+/// `bookshelf.fill_price`：给书架里缺价格的书按书名查当当补价。
+///
+/// 单本失败（网络不通 / 价格解析不出来）只记 `failed`，整体不失败。
+fn bookshelf_fill_price(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let book_id = get_opt_i64(params, "id")?;
+    let limit = get_i64_or(params, "limit", 10)?;
+    let result = store::fill_price(&conn, book_id, limit, |title| {
+        // 当当价：`¥23.00` 之类的文本，取不到价格返回 None。
+        let price = dailybooks_net::book_detail::fetch_dangdang(title, 8.0);
+        let text = price.get("price").and_then(Value::as_str).unwrap_or("");
+        store::parse_price(text)
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "updated": result.updated,
+        "failed": result.failed,
+        "skipped": result.skipped,
+    }))
 }
 
 // ------------------------------------------------------------------ 阅读器文件
@@ -333,5 +429,145 @@ fn reader_read_file(params: &Value) -> Result<Value, String> {
                 "不支持的文件格式：{shown}（仅支持 epub / pdf / txt）"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// 并发测试串行化：`AppService::new` 会改写全局 `DAILY_BOOKS_HOME`。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn service() -> (AppService, std::sync::MutexGuard<'static, ()>) {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+        let svc = AppService::new(Some(dir.path().to_path_buf()))
+            .expect("创建测试服务失败");
+        Box::leak(Box::new(dir));
+        (svc, guard)
+    }
+
+    #[test]
+    fn lifetime_shape_and_chinese_errors() {
+        let (svc, _guard) = service();
+        let v = svc.dispatch("stats.lifetime", &json!({}));
+        assert!(v["ok"].as_bool() == Some(true), "应成功：{v}");
+        for key in [
+            "total_seconds", "today_seconds", "streak_days", "books_total", "books_finished",
+            "books_reading", "words_read", "money_saved",
+        ] {
+            assert!(v.get(key).is_some(), "缺字段 {key}：{v}");
+        }
+        let arr = v["achievements"].as_array().expect("achievements 应是数组");
+        assert_eq!(arr.len(), 17, "应有 17 个徽章：{v}");
+        for item in arr {
+            for key in ["id", "title", "desc", "unlocked_at", "progress", "current", "target"] {
+                assert!(item.get(key).is_some(), "徽章缺字段 {key}：{item}");
+            }
+            assert!(
+                item["title"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+                "标题应非空"
+            );
+        }
+        // 空库：未达成的徽章解锁时间为 0。
+        assert_eq!(arr[0]["unlocked_at"], 0.0, "空库不应解锁任何徽章");
+    }
+
+    #[test]
+    fn bookshelf_add_carries_price_and_word_count() {
+        let (svc, _guard) = service();
+        let added = svc.dispatch(
+            "bookshelf.add",
+            &json!({"title": "三体", "price": 45.0, "price_source": "dangdang", "word_count": 100000}),
+        );
+        assert!(added["ok"].as_bool() == Some(true), "应成功：{added}");
+        let item = &added["item"];
+        assert_eq!(item["price"], 45.0, "书价应写入：{item}");
+        assert_eq!(item["price_source"], "dangdang", "来源应写入：{item}");
+        assert_eq!(item["word_count"], 100000, "字数应写入：{item}");
+
+        // price <= 0 时不保存来源。
+        let no_price = svc.dispatch(
+            "bookshelf.add",
+            &json!({"title": "无价书", "price": 0.0, "price_source": "douban"}),
+        );
+        assert_eq!(no_price["item"]["price"], 0.0, "0 价不应保存");
+        assert_eq!(
+            no_price["item"]["price_source"], "",
+            "0 价不应保存来源"
+        );
+    }
+
+    #[test]
+    fn session_start_backfills_word_count_for_old_books() {
+        let (svc, _guard) = service();
+        let dir = svc.data_home();
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("老书.txt");
+        std::fs::write(&path, "一二三四五六七八九十").expect("写测试文件失败");
+        let added = svc.dispatch(
+            "bookshelf.add",
+            &json!({"title": "老书", "file_path": path.to_str().unwrap()}),
+        );
+        let id = added["item"]["id"].as_i64().expect("应有 id");
+        // 模拟 v3.2 之前入架的老书：有文件路径但字数是 0。
+        {
+            let conn = svc.conn().expect("连接数据库失败");
+            conn.execute("UPDATE bookshelf SET word_count = 0 WHERE id = ?1", [id])
+                .expect("清字数失败");
+        }
+        let started = svc.dispatch("bookshelf.session.start", &json!({"book_id": id}));
+        assert!(started["ok"].as_bool() == Some(true), "应成功：{started}");
+        let got = svc.dispatch("bookshelf.get", &json!({"id": id}));
+        assert_eq!(got["item"]["word_count"], 10, "应在开始阅读时补算字数：{got}");
+    }
+
+    #[test]
+    fn import_local_counts_txt_words() {
+        let (svc, _guard) = service();
+        let dir = svc.data_home();
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("样本.txt");
+        std::fs::write(&path, "这是一个测试。Hello, World!").expect("写测试文件失败");
+
+        let imported = svc.dispatch(
+            "bookshelf.import_local",
+            &json!({"path": path.to_str().unwrap()}),
+        );
+        assert!(
+            imported["ok"].as_bool() == Some(true),
+            "导入应成功：{imported}"
+        );
+        // 「这是一个测试。」= 7 个非空白字符 + 「Hello,World!」= 12 = 19。
+        assert_eq!(
+            imported["item"]["word_count"], 19,
+            "字数应为 19：{imported}"
+        );
+
+        // 不存在的文件：中文错误，不 panic。
+        let missing = svc.dispatch(
+            "bookshelf.import_local",
+            &json!({"path": "/no/such/x.txt"}),
+        );
+        assert!(missing["ok"].as_bool() == Some(false), "应失败：{missing}");
+        assert!(
+            missing["error"].as_str().unwrap().contains("不存在"),
+            "错误应中文说明：{missing}"
+        );
+    }
+
+    #[test]
+    fn fill_price_missing_book_is_chinese_error() {
+        let (svc, _guard) = service();
+        // 不存在的 id：整体返回 0（不报错），保持「失败跳过继续」的语义。
+        let v = svc.dispatch("bookshelf.fill_price", &json!({"id": 99999}));
+        assert!(v["ok"].as_bool() == Some(true), "空库补价应成功：{v}");
+        assert_eq!(v["updated"], 0, "查不到书应不更新：{v}");
+
+        // limit 传成字符串数字也能读。
+        let v2 = svc.dispatch("bookshelf.fill_price", &json!({"limit": "5"}));
+        assert!(v2["ok"].as_bool() == Some(true), "limit 字符串应兼容：{v2}");
     }
 }

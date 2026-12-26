@@ -218,6 +218,20 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
 
 /// 增量迁移：给旧库补上新增列 / 回填。不清库、不重灌。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    // v3.2「阅读生涯」：书架字数 / 书价，阅读会话字数与进度区间。
+    ensure_column(conn, "bookshelf", "word_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "bookshelf", "price", "REAL NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "bookshelf", "price_source", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "reading_sessions", "words", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "reading_sessions", "percent_start", "REAL NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "reading_sessions", "percent_end", "REAL NOT NULL DEFAULT 0")?;
+    // 成就徽章（表不存在时建；已有则不动，幂等）。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS achievements (
+            id          TEXT PRIMARY KEY,
+            unlocked_at REAL NOT NULL
+        );",
+    )?;
     ensure_column(conn, "catalog_books", "dedupe_key", "TEXT NOT NULL DEFAULT ''")?;
     let missing: i64 = conn.query_row(
         "SELECT COUNT(*) FROM catalog_books WHERE dedupe_key = ''",

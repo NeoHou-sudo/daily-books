@@ -560,8 +560,62 @@ fn zlib_search(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let client = get_client(svc, &conn, &settings, true)?;
-    let cards = client.search(&keyword).map_err(|e| e.to_string())?;
-    Ok(json!({"ok": true, "cards": cards}))
+    match client.search(&keyword) {
+        Ok(cards) => Ok(json!({"ok": true, "cards": cards})),
+        Err(first_err) if is_entry_blocked(&first_err) => {
+            // 入口被人机验证拦截（403/503）：换 last_good 里其它域名再试一次，
+            // 成功后记住新入口并替换缓存的客户端。
+            let (email, password, _) = load_zlib_creds(svc, &conn)?;
+            let mut tried: Vec<String> =
+                vec![client.base_url().trim_end_matches('/').to_string()];
+            let mut last_err = first_err.to_string();
+            if let Some(last) = store::get_state(&conn, "last_good").map_err(|e| e.to_string())? {
+                let domains: Vec<String> = last
+                    .get("domains")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for domain in domains {
+                    let normalised = door::normalise_base(&domain);
+                    let candidate = if normalised.is_empty() {
+                        let host = door::clean_host(&domain);
+                        if host.is_empty() {
+                            continue;
+                        }
+                        format!("https://{host}")
+                    } else {
+                        normalised
+                    };
+                    let candidate = candidate.trim_end_matches('/').to_string();
+                    if tried.iter().any(|item| item == &candidate) {
+                        continue;
+                    }
+                    tried.push(candidate.clone());
+                    let retry_client = Arc::new(zlib::ZlibClient::new(
+                        candidate.clone(),
+                        email.clone(),
+                        password.clone().unwrap_or_default(),
+                    ));
+                    apply_format_priority(&retry_client, &settings);
+                    match retry_client.search(&keyword) {
+                        Ok(cards) => {
+                            record_last_good(&conn, &candidate, "mirror", &tried, &[])?;
+                            set_session(svc, Some(retry_client));
+                            return Ok(json!({"ok": true, "cards": cards, "switched": true}));
+                        }
+                        Err(err) => last_err = err.to_string(),
+                    }
+                }
+            }
+            Err(last_err)
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 // ------------------------------------------------------------------ 下载

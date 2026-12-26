@@ -19,7 +19,7 @@ pub const AUTO_FINISH_PERCENT: f64 = 0.995;
 const BOOK_COLUMNS: &str = "b.id, b.book_key, b.title, b.author, b.cover, b.category, b.family, \
      b.format, b.file_path, b.source_id, b.source_url, b.group_name, b.status, b.starred, \
      b.rating, b.tags, b.total_chapters, b.current_chapter, b.progress, b.added_at, \
-     b.updated_at, b.finished_at";
+     b.updated_at, b.finished_at, b.word_count, b.price, b.price_source";
 
 fn default_deserialize_bool<'de, D>(d: D) -> Result<bool, D::Error>
 where
@@ -129,6 +129,12 @@ pub struct BookshelfEntry {
     pub added_at: f64,
     pub updated_at: f64,
     pub finished_at: f64,
+    /// 全书字数（TXT / EPUB 统计；PDF 记 0）。
+    pub word_count: i64,
+    /// 书价（元）；0 表示取不到。
+    pub price: f64,
+    /// 书价来源：`douban` / `dangdang` / 空。
+    pub price_source: String,
 }
 
 /// 加入书架的入参。`book_key` 为空时用 `title` 兜底；`group_name`/`status` 为空用默认值。
@@ -166,6 +172,13 @@ pub struct NewBookshelfBook {
     pub tags: Value,
     #[serde(default)]
     pub total_chapters: i64,
+    #[serde(default)]
+    pub word_count: i64,
+    #[serde(default)]
+    pub price: f64,
+    /// 书价来源：`douban` / `dangdang` / 空；只在 `price > 0` 时保存。
+    #[serde(default)]
+    pub price_source: String,
 }
 
 /// 书架查询过滤 / 排序条件。
@@ -297,6 +310,9 @@ fn map_book(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookshelfEntry> {
         added_at: row.get(19)?,
         updated_at: row.get(20)?,
         finished_at: row.get(21)?,
+        word_count: row.get(22)?,
+        price: row.get(23)?,
+        price_source: row.get(24)?,
     })
 }
 
@@ -307,6 +323,15 @@ fn pick_str(new_value: &str, old_value: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// 写入全书字数（只补 0 的老书，已有字数不覆盖）。
+pub fn set_word_count(conn: &Connection, book_id: i64, word_count: i64) -> StoreResult<()> {
+    conn.execute(
+        "UPDATE bookshelf SET word_count = ?1 WHERE id = ?2 AND word_count <= 0",
+        params![word_count.max(0), book_id],
+    )?;
+    Ok(())
 }
 
 /// 按 `book_key` 把书加入书架（已存在则合并元数据，不重置分组/状态/进度）。
@@ -335,6 +360,14 @@ pub fn add_book(conn: &Connection, input: &NewBookshelfBook) -> StoreResult<Book
     };
     let tags = normalize_tags(&input.tags)?;
     let now = now_secs();
+    let word_count = input.word_count.max(0);
+    // 书价只在正数时落库，来源同步保存；取不到价格的按 0 / 空处理。
+    let (price, price_source) = if input.price.is_finite() && input.price > 0.0 {
+        let source = input.price_source.trim().to_string();
+        (input.price, source)
+    } else {
+        (0.0, String::new())
+    };
 
     with_savepoint(conn, |conn| {
         let existing_id: Option<i64> = conn
@@ -355,9 +388,10 @@ pub fn add_book(conn: &Connection, input: &NewBookshelfBook) -> StoreResult<Book
                 conn.execute(
                     "INSERT INTO bookshelf(book_key, title, author, cover, category, family, \
                      format, file_path, source_id, source_url, group_name, status, starred, \
-                     rating, tags, total_chapters, added_at, updated_at, finished_at) \
+                     rating, tags, total_chapters, added_at, updated_at, finished_at, \
+                     word_count, price, price_source) \
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                     ?17, ?18, ?19)",
+                     ?17, ?18, ?19, ?20, ?21, ?22)",
                     params![
                         book_key,
                         title,
@@ -378,6 +412,9 @@ pub fn add_book(conn: &Connection, input: &NewBookshelfBook) -> StoreResult<Book
                         now,
                         now,
                         finished_at,
+                        word_count,
+                        price,
+                        price_source,
                     ],
                 )?;
                 conn.last_insert_rowid()
@@ -420,11 +457,20 @@ pub fn add_book(conn: &Connection, input: &NewBookshelfBook) -> StoreResult<Book
                 } else {
                     0.0
                 };
+                // 重读时补字数 / 书价：传了正数才覆盖，否则沿用旧值（取不到不猜）。
+                let merged_word_count = if word_count > 0 { word_count } else { old.word_count };
+                let merged_price = if price > 0.0 { price } else { old.price };
+                let merged_price_source = if price > 0.0 {
+                    price_source.clone()
+                } else {
+                    old.price_source.clone()
+                };
                 conn.execute(
                     "UPDATE bookshelf SET title = ?1, author = ?2, cover = ?3, category = ?4, \
                      family = ?5, format = ?6, file_path = ?7, source_id = ?8, source_url = ?9, \
                      group_name = ?10, status = ?11, starred = ?12, rating = ?13, tags = ?14, \
-                     total_chapters = ?15, updated_at = ?16, finished_at = ?17 WHERE id = ?18",
+                     total_chapters = ?15, updated_at = ?16, finished_at = ?17, \
+                     word_count = ?18, price = ?19, price_source = ?20 WHERE id = ?21",
                     params![
                         pick_str(title, &old.title),
                         pick_str(&input.author, &old.author),
@@ -443,6 +489,9 @@ pub fn add_book(conn: &Connection, input: &NewBookshelfBook) -> StoreResult<Book
                         merged_chapters,
                         now,
                         merged_finished_at,
+                        merged_word_count,
+                        merged_price,
+                        merged_price_source,
                         id,
                     ],
                 )?;
@@ -852,6 +901,8 @@ pub fn save_progress(
 // ------------------------------------------------------------------ 阅读会话与统计
 
 /// 开始一次阅读会话，返回会话 id。
+///
+/// 同时把当前进度写进 `percent_start`，供结束时折算本次已读字数。
 pub fn start_session(conn: &Connection, book_id: i64, chapter: i64) -> StoreResult<i64> {
     let exists: Option<i64> = conn
         .query_row("SELECT 1 FROM bookshelf WHERE id = ?1", [book_id], |r| r.get(0))
@@ -863,30 +914,38 @@ pub fn start_session(conn: &Connection, book_id: i64, chapter: i64) -> StoreResu
     }
     let chapter = chapter.max(0);
     let now = now_secs();
+    let percent_start = get_progress(conn, book_id)?
+        .map(|p| p.percent)
+        .unwrap_or(0.0);
     conn.execute(
         "INSERT INTO reading_sessions(book_id, started_at, ended_at, seconds, chapter_start, \
-         chapter_end) VALUES(?1, ?2, 0, 0, ?3, ?3)",
-        params![book_id, now, chapter],
+         chapter_end, percent_start, percent_end, words) \
+         VALUES(?1, ?2, 0, 0, ?3, ?3, ?4, 0, 0)",
+        params![book_id, now, chapter, percent_start],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
 /// 结束一次阅读会话。`seconds <= 0` 时按当前时间与 `started_at` 的差值自动结算；
 /// `chapter <= 0` 时沿用 `chapter_start`。
+///
+/// 结束时把当前进度写进 `percent_end`，并按
+/// `words = max(0, round((percent_end - percent_start) * word_count))` 折算本次字数；
+/// 进度回退（读到更前）按 0 计，不扣分。
 pub fn end_session(
     conn: &Connection,
     session_id: i64,
     chapter: i64,
     seconds: i64,
 ) -> StoreResult<()> {
-    let row: Option<(f64, i64)> = conn
+    let row: Option<(f64, i64, f64)> = conn
         .query_row(
-            "SELECT started_at, chapter_start FROM reading_sessions WHERE id = ?1",
+            "SELECT started_at, chapter_start, percent_start FROM reading_sessions WHERE id = ?1",
             [session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((started_at, chapter_start)) = row else {
+    let Some((started_at, chapter_start, percent_start)) = row else {
         return Err(StoreError::NotFound(format!(
             "阅读会话不存在（id={session_id}）"
         )));
@@ -898,11 +957,38 @@ pub fn end_session(
         ((now - started_at).max(0.0)).round() as i64
     };
     let end_chapter = if chapter <= 0 { chapter_start } else { chapter };
+
+    // 会话所属书的当前进度与全书字数（缺行按 0 处理，不猜）。
+    let (percent_end, word_count): (f64, i64) = conn
+        .query_row(
+            "SELECT rp.percent, b.word_count FROM reading_sessions s \
+             JOIN bookshelf b ON b.id = s.book_id \
+             LEFT JOIN reading_progress rp ON rp.book_id = b.id WHERE s.id = ?1",
+            [session_id],
+            |r| Ok((r.get::<_, f64>(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0.0, 0));
+    let words = session_words(percent_start, percent_end, word_count);
     conn.execute(
-        "UPDATE reading_sessions SET ended_at = ?1, seconds = ?2, chapter_end = ?3 WHERE id = ?4",
-        params![now, secs, end_chapter, session_id],
+        "UPDATE reading_sessions SET ended_at = ?1, seconds = ?2, chapter_end = ?3, \
+         percent_end = ?4, words = ?5 WHERE id = ?6",
+        params![now, secs, end_chapter, percent_end, words, session_id],
     )?;
     Ok(())
+}
+
+/// 按「进度差 × 全书字数」折算本次会话的字数；进度回退按 0 计。
+fn session_words(percent_start: f64, percent_end: f64, word_count: i64) -> i64 {
+    if word_count <= 0 {
+        return 0;
+    }
+    let start = if percent_start.is_finite() {
+        percent_start
+    } else {
+        0.0
+    };
+    let end = if percent_end.is_finite() { percent_end } else { 0.0 };
+    ((end - start).max(0.0) * word_count as f64).round() as i64
 }
 
 fn local_day_start_secs() -> f64 {
@@ -1006,6 +1092,239 @@ pub fn stats(conn: &Connection) -> StoreResult<BookshelfStats> {
     })
 }
 
+// ------------------------------------------------------------------ 阅读生涯（v3.2）
+
+/// 一枚成就徽章（返回给前端展示）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Achievement {
+    pub id: String,
+    pub title: String,
+    pub desc: String,
+    /// 解锁时间（Unix 秒）；未解锁为 0。
+    pub unlocked_at: f64,
+    /// 进度 0~1；已解锁为 1。
+    pub progress: f64,
+    /// 当前值（秒 / 本 / 天 / 元 / 字）。
+    pub current: i64,
+    /// 目标值。
+    pub target: i64,
+}
+
+/// 累计阅读生涯统计（接口 `stats.lifetime` 的数据来源）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LifetimeStats {
+    pub total_seconds: i64,
+    pub today_seconds: i64,
+    pub streak_days: i64,
+    pub books_total: i64,
+    pub books_finished: i64,
+    pub books_reading: i64,
+    /// 累计已读字数（`reading_sessions.words` 之和；老会话为 0）。
+    pub words_read: i64,
+    /// 已节约金额（`bookshelf.price` 之和，单位元）。
+    pub money_saved: f64,
+    pub achievements: Vec<Achievement>,
+}
+
+/// 徽章定义（顺序即返回顺序）：`(id, 标题, 说明, 目标值)`。
+///
+/// 目标值的单位跟徽章类型走：时长是秒、书籍是本、连续是天、节约是元、字数是字。
+pub const ACHIEVEMENTS: &[(&str, &str, &str, i64)] = &[
+    ("time_1h", "初读一刻", "累计阅读满 1 小时", 3600),
+    ("time_10h", "小有坚持", "累计阅读满 10 小时", 36_000),
+    ("time_100h", "书海漫游", "累计阅读满 100 小时", 360_000),
+    ("time_500h", "半生书香", "累计阅读满 500 小时", 1_800_000),
+    ("books_1", "第一本", "读完 1 本书", 1),
+    ("books_10", "书虫入门", "读完 10 本书", 10),
+    ("books_50", "博览群书", "读完 50 本书", 50),
+    ("books_100", "百本达成", "读完 100 本书", 100),
+    ("streak_7", "七日不辍", "连续阅读 7 天", 7),
+    ("streak_30", "月读不倦", "连续阅读 30 天", 30),
+    ("streak_100", "百日长读", "连续阅读 100 天", 100),
+    ("money_100", "省下一本", "累计节约 100 元", 100),
+    ("money_500", "省下五本", "累计节约 500 元", 500),
+    ("money_1000", "省下十本", "累计节约 1000 元", 1000),
+    ("words_100k", "十万字", "累计阅读 10 万字", 100_000),
+    ("words_1m", "百万字", "累计阅读 100 万字", 1_000_000),
+    ("words_10m", "千万字", "累计阅读 1000 万字", 10_000_000),
+];
+
+/// 统计阅读生涯，并把本次新达成的徽章写进 `achievements`（幂等）。
+///
+/// 徽章达成且库里还没有记录时，用当前时间写一条 `unlocked_at`；
+/// 已有记录保留原时间，重复调用不覆盖。
+pub fn lifetime(conn: &Connection) -> StoreResult<LifetimeStats> {
+    let read = reading_stats(conn)?;
+    let books_total: i64 = conn.query_row("SELECT COUNT(*) FROM bookshelf", [], |r| r.get(0))?;
+    let books_reading: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bookshelf WHERE status = 'reading'",
+        [],
+        |r| r.get(0),
+    )?;
+    let words_read: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(words), 0) FROM reading_sessions",
+        [],
+        |r| r.get(0),
+    )?;
+    let money_saved: f64 = conn.query_row(
+        "SELECT COALESCE(SUM(price), 0) FROM bookshelf WHERE price > 0",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let now = now_secs();
+    // 五类指标：累计时长 / 连续天数 / 读完本数 / 节约金额 / 累计字数。
+    let counts: [(f64, f64); 5] = [
+        (read.total_seconds as f64, read.total_seconds as f64),
+        (read.streak_days as f64, read.streak_days as f64),
+        (read.finished_books as f64, read.finished_books as f64),
+        (money_saved, money_saved),
+        (words_read as f64, words_read as f64),
+    ];
+    let mut achievements = Vec::with_capacity(ACHIEVEMENTS.len());
+    for (id, title, desc, target) in ACHIEVEMENTS {
+        let reached: f64 = match *id {
+            "time_1h" | "time_10h" | "time_100h" | "time_500h" => counts[0].1,
+            "streak_7" | "streak_30" | "streak_100" => counts[1].1,
+            "books_1" | "books_10" | "books_50" | "books_100" => counts[2].1,
+            "money_100" | "money_500" | "money_1000" => counts[3].1,
+            _ => counts[4].1,
+        };
+        let unlocked_at: f64 = conn
+            .query_row(
+                "SELECT unlocked_at FROM achievements WHERE id = ?1",
+                [*id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0);
+        let unlocked = reached >= *target as f64 && *target > 0;
+        let (final_unlocked_at, progress) = if unlocked {
+            if unlocked_at > 0.0 {
+                // 已解锁过：保留首次时间，不覆盖。
+                (unlocked_at, 1.0)
+            } else {
+                // 首次达成：写入解锁时间（`OR IGNORE` 保证幂等，已有记录不覆盖）。
+                let ts = now;
+                conn.execute(
+                    "INSERT OR IGNORE INTO achievements(id, unlocked_at) VALUES(?1, ?2)",
+                    params![*id, ts],
+                )?;
+                (ts, 1.0)
+            }
+        } else {
+            let p = if *target > 0 {
+                (reached / *target as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (0.0, p)
+        };
+        achievements.push(Achievement {
+            id: (*id).to_string(),
+            title: (*title).to_string(),
+            desc: (*desc).to_string(),
+            unlocked_at: final_unlocked_at,
+            progress,
+            current: reached.round() as i64,
+            target: *target,
+        });
+    }
+
+    Ok(LifetimeStats {
+        total_seconds: read.total_seconds,
+        today_seconds: read.today_seconds,
+        streak_days: read.streak_days,
+        books_total,
+        books_finished: read.finished_books,
+        books_reading,
+        words_read,
+        money_saved,
+        achievements,
+    })
+}
+
+/// 补价结果：实际写入 / 失败 / 跳过（已有价格或书名取不到）的条数。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FillPriceResult {
+    pub updated: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+/// 把「价格文本」解析成元（纯函数，便于单测）。
+///
+/// 兼容 `¥23.00` / `23.00元` / `￥23` / `23.00` 等写法；取不到数字返回 `None`。
+/// 半角全角符号、常见空白都剥掉；逗号千分位会被去掉。
+pub fn parse_price(text: &str) -> Option<f64> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !matches!(c, '¥' | '￥' | '元' | '块' | ',' | '_' | ' ' | '\u{00a0}' | '\t'))
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let num: f64 = cleaned.parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    Some((num * 100.0).round() / 100.0)
+}
+
+/// 给书架里缺价格的书补价格。
+///
+/// `book_id` 为 `Some` 时只补这一本；`None` 时按 `added_at` 倒序取 `limit`（默认 10、最大 20）本。
+/// 只在「书名取不到」或「本来就有价格」时跳过，网络失败只记 `failed` 不中断。
+/// `fetch` 是查价的闭包（测试里可以传假的），避免本层直接依赖网络。
+pub fn fill_price<F>(conn: &Connection, book_id: Option<i64>, limit: i64, fetch: F) -> StoreResult<FillPriceResult>
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    let rows: Vec<(i64, String, f64)> = match book_id {
+        Some(id) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, price FROM bookshelf WHERE id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.filter_map(|r| r.ok()).collect()
+        }
+        None => {
+            let limit = limit.clamp(1, 20);
+            let mut stmt = conn.prepare(
+                "SELECT id, title, price FROM bookshelf \
+                 WHERE price <= 0 ORDER BY added_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(
+                [limit as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            rows.filter_map(|r| r.ok()).collect()
+        }
+    };
+
+    let mut result = FillPriceResult::default();
+    for (id, title, price) in rows {
+        let title = title.trim();
+        // 本来就有价格或书名取不到：跳过，不计入失败。
+        if price > 0.0 || title.is_empty() {
+            result.skipped += 1;
+            continue;
+        }
+        match fetch(title) {
+            Some(price) => {
+                conn.execute(
+                    "UPDATE bookshelf SET price = ?1, price_source = ?2 WHERE id = ?3",
+                    params![price, "dangdang", id],
+                )?;
+                result.updated += 1;
+            }
+            None => result.failed += 1,
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1367,153 @@ mod tests {
         assert_eq!(f.starred, Some(true));
         let f2 = BookshelfFilter::default();
         assert!(f2.sort.is_none());
+    }
+
+    // ------------------------------------------------------------------ v3.2 阅读生涯
+
+    fn add_book_with_words(
+        conn: &Connection,
+        title: &str,
+        word_count: i64,
+        price: f64,
+        status: &str,
+    ) -> i64 {
+        let input = NewBookshelfBook {
+            title: title.to_string(),
+            status: status.to_string(),
+            word_count,
+            price,
+            price_source: if price > 0.0 { "dangdang".into() } else { String::new() },
+            ..Default::default()
+        };
+        add_book(conn, &input).unwrap().id
+    }
+
+    #[test]
+    fn session_words_from_progress_delta_and_rollback() {
+        let conn = crate::in_memory().unwrap();
+        let book_id = add_book_with_words(&conn, "三体", 1000, 0.0, "reading");
+
+        // 进度 0.1 → 0.3：应折算 200 字。
+        save_progress(&conn, book_id, &ProgressInput { percent: Some(0.1), ..Default::default() })
+            .unwrap();
+        let session = start_session(&conn, book_id, 0).unwrap();
+        save_progress(&conn, book_id, &ProgressInput { percent: Some(0.3), ..Default::default() })
+            .unwrap();
+        end_session(&conn, session, 0, 3600).unwrap();
+
+        let words: i64 = conn
+            .query_row("SELECT words FROM reading_sessions WHERE id = ?1", [session], |r| r.get(0))
+            .unwrap();
+        assert_eq!(words, 200, "0.1→0.3 × 1000 字 = 200 字");
+
+        // 进度回退（0.3 → 0.2）：不扣分，按 0 计。
+        let session2 = start_session(&conn, book_id, 0).unwrap();
+        save_progress(&conn, book_id, &ProgressInput { percent: Some(0.2), ..Default::default() })
+            .unwrap();
+        end_session(&conn, session2, 0, 100).unwrap();
+        let words2: i64 = conn
+            .query_row("SELECT words FROM reading_sessions WHERE id = ?1", [session2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(words2, 0, "进度回退不扣分");
+
+        // percent_start / percent_end 落库。
+        let (ps, pe): (f64, f64) = conn
+            .query_row(
+                "SELECT percent_start, percent_end FROM reading_sessions WHERE id = ?1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!((ps - 0.1).abs() < 1e-9, "percent_start 应为 0.1：{ps}");
+        assert!((pe - 0.3).abs() < 1e-9, "percent_end 应为 0.3：{pe}");
+    }
+
+    /// 在徽章列表里取一枚徽章（测试用）。
+    fn find_achievement<'a>(list: &'a [Achievement], id: &str) -> &'a Achievement {
+        list.iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("徽章缺失：{id}"))
+    }
+
+    #[test]
+    fn lifetime_money_saved_and_achievement_idempotent() {
+        let conn = crate::in_memory().unwrap();
+        add_book_with_words(&conn, "A", 0, 30.0, "finished");
+        add_book_with_words(&conn, "B", 0, 45.5, "reading");
+        // 取不到价格的书不计入节约金额。
+        add_book_with_words(&conn, "C", 0, 0.0, "want");
+
+        let first = lifetime(&conn).unwrap();
+        assert!((first.money_saved - 75.5).abs() < 1e-9, "节约金额应为 75.5 元：{}", first.money_saved);
+        assert_eq!(first.books_total, 3);
+        assert_eq!(first.books_finished, 1);
+        assert_eq!(first.books_reading, 1);
+        assert_eq!(first.achievements.len(), ACHIEVEMENTS.len(), "17 个徽章");
+
+        // money_100 未达成（75.5 < 100）；books_1 已达成（读完 1 本）。
+        let money = find_achievement(&first.achievements, "money_100");
+        assert_eq!(money.unlocked_at, 0.0, "未达成不应解锁");
+        assert!((money.progress - 75.5 / 100.0).abs() < 1e-6, "进度应为 0.755：{}", money.progress);
+        let books1 = find_achievement(&first.achievements, "books_1");
+        assert!(books1.unlocked_at > 0.0, "读完 1 本应解锁");
+        assert!((books1.progress - 1.0).abs() < 1e-9, "已解锁进度应为 1");
+        let books1_unlocked_at = books1.unlocked_at;
+
+        // 幂等：重复调用不重复写、解锁时间不变。
+        let second = lifetime(&conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM achievements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "同一天调用两次只应写一条");
+        let again = find_achievement(&second.achievements, "books_1");
+        assert_eq!(again.unlocked_at, books1_unlocked_at, "解锁时间不应被覆盖");
+    }
+
+    #[test]
+    fn parse_price_accepts_yuan_and_bare_numbers() {
+        assert!((parse_price("¥23.00").unwrap() - 23.0).abs() < 1e-9);
+        assert!((parse_price("23.00元").unwrap() - 23.0).abs() < 1e-9);
+        assert!((parse_price("￥23").unwrap() - 23.0).abs() < 1e-9);
+        assert!((parse_price("1,299.00").unwrap() - 1299.0).abs() < 1e-9);
+        assert!((parse_price("  45.5  ").unwrap() - 45.5).abs() < 1e-9);
+        assert!(parse_price("").is_none());
+        assert!(parse_price("暂无价格").is_none());
+        assert!(parse_price("0").is_none(), "0 元不算取到价格");
+        assert!(parse_price("-3").is_none(), "负数不算取到价格");
+    }
+
+    #[test]
+    fn fill_price_updates_missing_and_skips_existing() {
+        let conn = crate::in_memory().unwrap();
+        let a = add_book_with_words(&conn, "A", 0, 0.0, "want");
+        // 「查不到」的书名 → failed（不算跳过）。
+        add_book_with_words(&conn, "查不到", 0, 0.0, "want");
+
+        // fetch：只认识「A」，其它查不到价格。
+        let result = fill_price(&conn, None, 10, |title| {
+            if title == "A" { Some(19.9) } else { None }
+        })
+        .unwrap();
+        assert_eq!(result.updated, 1, "应补上 A 的价格：{result:?}");
+        assert_eq!(result.failed, 1, "查不到价格的应记 failed：{result:?}");
+
+        let (price, source): (f64, String) = conn
+            .query_row("SELECT price, price_source FROM bookshelf WHERE id = ?1", [a], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!((price - 19.9).abs() < 1e-9, "A 的价格应为 19.9：{price}");
+        assert_eq!(source, "dangdang", "来源应标 dangdang：{source}");
+
+        // 再次补价：A 已有价格，不在待补名单里 → 只处理「查不到」。
+        let second = fill_price(&conn, None, 10, |_t| None).unwrap();
+        assert_eq!(second.updated, 0);
+        assert_eq!(second.failed, 1, "已有价格的不算 failed：{second:?}");
+
+        // 指定单本（已有价格）：跳过，不重复查价。
+        let only = fill_price(&conn, Some(a), 10, |t| panic!("不应再查价：{t}")).unwrap();
+        assert_eq!(only.updated, 0);
+        assert_eq!(only.skipped, 1, "已有价格应跳过：{only:?}");
     }
 }

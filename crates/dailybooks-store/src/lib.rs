@@ -235,6 +235,55 @@ mod tests {
     }
 
     #[test]
+    fn v32_columns_and_achievements_table_exist_after_migration() {
+        let conn = in_memory().unwrap();
+        // 用「旧库」建表：只跑 v3 原始 SCHEMA（不含 v3.2 新列），再走一遍迁移。
+        conn.execute_batch(dailybooks_core::schema::SCHEMA).unwrap();
+        // 迁移是幂等的：跑两遍不报错、不丢列。
+        dailybooks_core::schema::migrate(&conn).unwrap();
+        dailybooks_core::schema::migrate(&conn).unwrap();
+        dailybooks_core::schema::init(&conn).unwrap();
+
+        for (table, column) in [
+            ("bookshelf", "word_count"),
+            ("bookshelf", "price"),
+            ("bookshelf", "price_source"),
+            ("reading_sessions", "words"),
+            ("reading_sessions", "percent_start"),
+            ("reading_sessions", "percent_end"),
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"
+                    ),
+                    [column],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{table} 应补上新列 {column}");
+        }
+
+        // 成就表存在，且能写入。
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='achievements'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "应建 achievements 表");
+        conn.execute("INSERT INTO achievements(id, unlocked_at) VALUES('books_1', 100.0)", [])
+            .unwrap();
+        let unlocked_at: f64 = conn
+            .query_row("SELECT unlocked_at FROM achievements WHERE id = ?1", ["books_1"], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(unlocked_at, 100.0, "成就应能读写");
+    }
+
+    #[test]
     fn default_conn_creates_data_home_and_db() {
         let home = test_support::temp_home();
         let path = home.path().join("nested").join("daily-books.db");

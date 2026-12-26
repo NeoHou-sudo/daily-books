@@ -263,11 +263,25 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
     final Map<String, dynamic> res =
         await bridge.call('zlib.search', <String, dynamic>{'keyword': keyword});
     if (!mounted) return;
+    if (res['ok'] != true) {
+      final String error = '${res['error'] ?? '搜索失败'}';
+      setState(() {
+        _searching = false;
+        _searched = true;
+        _searchError = error;
+      });
+      if (error.contains('拦截') || error.contains('503') || error.contains('403')) {
+        // 入口被拦：后端已自动换过一次入口，仍失败就一键换入口。
+        _notifyWithAction(error, '获取最新网址', _refreshAddress);
+      }
+      return;
+    }
     setState(() {
       _searching = false;
       _searched = true;
       if (res['ok'] != true) {
-        _searchError = '${res['error'] ?? '搜索失败'}';
+        final String error = '${res['error'] ?? '搜索失败'}';
+        _searchError = error;
         return;
       }
       final Object? raw = res['cards'];
@@ -957,11 +971,11 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       decoration: InputDecoration(
         labelText: label,
         hintText: hint,
-        isDense: true,
         labelStyle: TextStyle(fontSize: 13, color: kMuted),
         hintStyle: TextStyle(fontSize: 12, color: kMuted),
+        // 不用 isDense：紧凑模式下浮动标签会压到输入框边框上（文字超出文本框）。
         contentPadding:
-            const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            const EdgeInsets.fromLTRB(12, 16, 12, 12),
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),

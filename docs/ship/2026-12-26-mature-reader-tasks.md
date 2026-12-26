@@ -42,14 +42,23 @@
   - [x] A6b 多看阅读式页脚（时间 + 页码/百分比）、章节标题居中
   - [x] A7 胶囊栏改版（高亮占满整格、图标 24、字号 11）+ 列表底部留白
   - [x] A 批次模拟器截图验收（`docs/ship/2026-12-26-mature-reader-evidence/`）
-- [ ] 6.2 批次 B：生涯成就（时长 / 字数 / 书籍量 / 节约金额）
+- [x] 6.2 批次 B：生涯成就（时长 / 字数 / 书籍量 / 节约金额）+ 用户追加的四条（设置拉到底、检测更新与 Star、Z-Library 输入框、大模型输入框、搜索 503 自动换入口）（v3.2.0 已发版）
+  - [x] B1 数据结构：`bookshelf.word_count/price/price_source`、`reading_sessions.words/percent_start/percent_end`、`achievements` 表（`schema.rs`）
+  - [x] B2 统计与徽章：`lifetime()`、17 枚徽章、会话字数折算、旧书字数补算（`bookshelf.rs`、`handlers_bookshelf.rs`）
+  - [x] B3 阅读生涯页 + 书架小卡片（`achievements_screen.dart`、`bookshelf_screen.dart`）
+  - [x] B4 书价：下载加入书架时带豆瓣/当当价；「补全书价」（`book_detail_screen.dart`、`bookshelf.fill_price`）
+  - [x] B5 设置页底部留白 + 「更新与支持」分组：检测更新（GitHub 最新版本）、给作者点个 Star（`settings_screen.dart`、`app.check_update`）
+  - [x] B6 输入框浮动标签压边框修复（`zlib_screen.dart`、`llm_screen.dart`）
+  - [x] B7 搜索遇到 403/503 自动换入口重试一次（`handlers_net.rs` `zlib_search`）
+  - [x] B 批次模拟器截图验收（`docs/ship/2026-12-26-mature-reader-evidence/shots/12-…20-…png`）
 - [ ] 6.3 批次 C：推荐闭环（越推越懂我）
 - [ ] 6.4 批次 D：开源阅读功能对齐（按批准的清单）
 
 ## 阶段 5 验收
 
-- [ ] 7.1 每条 AC 的测试或截图证据（批次 A 已完成：模拟器截图 + Rust/Flutter 单测；B/C/D 待做）
+- [ ] 7.1 每条 AC 的测试或截图证据（批次 A、B 已完成：模拟器截图 + Rust/Flutter 单测；C/D 待做）
 
 ## 阶段 9 收尾
 
 - [x] 8.1 批次 A 版本号 3.1.1、CHANGELOG、README 截图、发版（2026-12-26）
+- [x] 8.2 批次 B 版本号 3.2.0、CHANGELOG、README 截图、发版（2026-12-26）

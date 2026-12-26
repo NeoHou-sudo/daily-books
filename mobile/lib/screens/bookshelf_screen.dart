@@ -10,6 +10,7 @@ import '../theme/app_theme.dart';
 import '../widgets/shelf_board.dart';
 import '../widgets/info_pill.dart';
 import '../widgets/tag_chip.dart';
+import 'achievements_screen.dart';
 import 'reader_screen.dart';
 
 /// 书架：分组 chips + 状态筛选 + 排序 + 搜索，支持批量操作与本地导入。
@@ -53,6 +54,9 @@ class BookshelfScreenState extends State<BookshelfScreen> {
   bool _busy = false;
   String _error = '';
 
+  /// 「阅读生涯」小卡片的数据；取不到就不显示这张卡片。
+  Map<String, dynamic> _lifetime = const <String, dynamic>{};
+
   bool _selectionMode = false;
   final Set<int> _selected = <int>{};
 
@@ -91,11 +95,13 @@ class BookshelfScreenState extends State<BookshelfScreen> {
   Future<void> _loadAll() async {
     await _loadGroups();
     await _loadItems();
+    await _loadLifetime();
   }
 
   Future<void> _refresh() async {
     await _loadGroups();
     await _loadItems();
+    await _loadLifetime();
   }
 
   Future<void> _loadGroups() async {
@@ -152,6 +158,67 @@ class BookshelfScreenState extends State<BookshelfScreen> {
         _loading = false;
       });
     }
+  }
+
+  /// 书架顶部的「阅读生涯」小卡片数据；失败时清空，整张卡片不显示。
+  Future<void> _loadLifetime() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    final Map<String, dynamic> res = await bridge.call('stats.lifetime');
+    if (!mounted) return;
+    setState(() {
+      _lifetime = res['ok'] == true ? res : const <String, dynamic>{};
+    });
+  }
+
+  void _openAchievements() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (BuildContext context) => AchievementsScreen(bridge: widget.bridge),
+    ));
+  }
+
+  /// 顶部小卡片：已读时长 / 读完本数 / 节约金额。
+  Widget _buildLifetimeCard() {
+    final Map<String, dynamic> stats = _lifetime;
+    if (stats.isEmpty) return const SizedBox.shrink();
+    final int seconds = _intOf(stats['total_seconds']);
+    final int hours = seconds ~/ 3600;
+    final int minutes = (seconds ~/ 60) % 60;
+    final int finished = _intOf(stats['books_finished']);
+    final double saved = _doubleOf(stats['money_saved']);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: _openAchievements,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: kCard,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: kLine),
+            ),
+            child: Row(
+              children: <Widget>[
+                Icon(Icons.emoji_events_outlined, size: 20, color: kPrimary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '已读 $hours 小时$minutes 分 · 读完 $finished 本 · 节约 ¥${saved.toStringAsFixed(1)}',
+                    style: TextStyle(fontSize: 13, color: kInk),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Text('查看', style: TextStyle(fontSize: 12, color: kMuted)),
+                Icon(Icons.chevron_right, size: 18, color: kMuted),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _retryBridge() async {
@@ -806,6 +873,7 @@ class BookshelfScreenState extends State<BookshelfScreen> {
   Widget _buildBody() {
     return Column(
       children: <Widget>[
+        if (!_lifetime.isEmpty) _buildLifetimeCard(),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
           child: TextField(

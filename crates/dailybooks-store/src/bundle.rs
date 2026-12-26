@@ -51,6 +51,8 @@ pub struct ImportCounts {
     pub sources: usize,
     #[serde(default)]
     pub reading_sessions: usize,
+    #[serde(default)]
+    pub achievements: usize,
 }
 
 // ------------------------------------------------------------------ 通用小工具
@@ -301,7 +303,7 @@ fn export_progress(conn: &Connection) -> StoreResult<Vec<Value>> {
 fn export_reading_sessions(conn: &Connection) -> StoreResult<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT s.id, s.book_id, COALESCE(b.book_key, ''), s.started_at, s.ended_at, \
-         s.seconds, s.chapter_start, s.chapter_end \
+         s.seconds, s.chapter_start, s.chapter_end, s.words, s.percent_start, s.percent_end \
          FROM reading_sessions s LEFT JOIN bookshelf b ON b.id = s.book_id \
          ORDER BY s.id",
     )?;
@@ -315,6 +317,25 @@ fn export_reading_sessions(conn: &Connection) -> StoreResult<Vec<Value>> {
             "seconds": row.get::<_, i64>(5)?,
             "chapter_start": row.get::<_, i64>(6)?,
             "chapter_end": row.get::<_, i64>(7)?,
+            "words": row.get::<_, i64>(8)?,
+            "percent_start": row.get::<_, f64>(9)?,
+            "percent_end": row.get::<_, f64>(10)?,
+        }))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 导出成就徽章；老库里没有这张表时返回空数组（不算错）。
+fn export_achievements(conn: &Connection) -> StoreResult<Vec<Value>> {
+    let mut stmt = conn.prepare("SELECT id, unlocked_at FROM achievements ORDER BY unlocked_at")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "unlocked_at": row.get::<_, f64>(1)?,
         }))
     })?;
     let mut out = Vec::new();
@@ -396,6 +417,7 @@ pub fn build_bundle_with_pool(
         "bookshelf": export_bookshelf(conn)?,
         "progress": export_progress(conn)?,
         "reading_sessions": export_reading_sessions(conn)?,
+        "achievements": export_achievements(conn)?,
         "sources": export_sources(conn)?,
     }))
 }
@@ -885,6 +907,13 @@ fn import_bookshelf(conn: &Connection, rows: &Value) -> StoreResult<(usize, Hash
         let progress = f64_field(obj, "progress")
             .map(|p| p.clamp(0.0, 1.0))
             .unwrap_or(0.0);
+        // v3.2 新增列：老备份里没有这些字段时按 0 / 空串导入，不报错。
+        let word_count = i64_field(obj, "word_count").unwrap_or(0).max(0);
+        let price = f64_field(obj, "price").filter(|p| *p > 0.0 && p.is_finite()).unwrap_or(0.0);
+        let price_source = {
+            let s = str_field(obj, "price_source");
+            if price > 0.0 { s } else { String::new() }
+        };
         let now = now_secs();
         let added_at = f64_field(obj, "added_at")
             .filter(|t| *t > 0.0)
@@ -914,7 +943,8 @@ fn import_bookshelf(conn: &Connection, rows: &Value) -> StoreResult<(usize, Hash
                      family = ?5, format = ?6, file_path = ?7, source_id = ?8, source_url = ?9, \
                      group_name = ?10, status = ?11, starred = ?12, rating = ?13, tags = ?14, \
                      total_chapters = ?15, current_chapter = ?16, progress = ?17, added_at = ?18, \
-                     updated_at = ?19, finished_at = ?20 WHERE id = ?21",
+                     updated_at = ?19, finished_at = ?20, word_count = ?21, price = ?22, \
+                     price_source = ?23 WHERE id = ?24",
                     params![
                         title,
                         author,
@@ -936,6 +966,9 @@ fn import_bookshelf(conn: &Connection, rows: &Value) -> StoreResult<(usize, Hash
                         added_at,
                         updated_at,
                         finished_at,
+                        word_count,
+                        price,
+                        price_source,
                         id
                     ],
                 )?;
@@ -946,9 +979,9 @@ fn import_bookshelf(conn: &Connection, rows: &Value) -> StoreResult<(usize, Hash
                     "INSERT INTO bookshelf(book_key, title, author, cover, category, family, \
                      format, file_path, source_id, source_url, group_name, status, starred, \
                      rating, tags, total_chapters, current_chapter, progress, added_at, \
-                     updated_at, finished_at) \
+                     updated_at, finished_at, word_count, price, price_source) \
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                     ?16, ?17, ?18, ?19, ?20, ?21)",
+                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                     params![
                         book_key,
                         title,
@@ -970,7 +1003,10 @@ fn import_bookshelf(conn: &Connection, rows: &Value) -> StoreResult<(usize, Hash
                         progress,
                         added_at,
                         updated_at,
-                        finished_at
+                        finished_at,
+                        word_count,
+                        price,
+                        price_source
                     ],
                 )?;
                 conn.last_insert_rowid()
@@ -1098,6 +1134,10 @@ fn import_reading_sessions(
         let seconds = i64_field(obj, "seconds").unwrap_or(0).max(0);
         let chapter_start = i64_field(obj, "chapter_start").unwrap_or(0).max(0);
         let chapter_end = i64_field(obj, "chapter_end").unwrap_or(chapter_start).max(0);
+        // v3.2 新增列：老备份缺失按 0 处理（老会话不折算字数）。
+        let words = i64_field(obj, "words").unwrap_or(0).max(0);
+        let percent_start = f64_field(obj, "percent_start").unwrap_or(0.0).clamp(0.0, 1.0);
+        let percent_end = f64_field(obj, "percent_end").unwrap_or(0.0).clamp(0.0, 1.0);
         let dup: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM reading_sessions WHERE book_id = ?1 AND ABS(started_at - ?2) < 0.000001 \
@@ -1111,15 +1151,45 @@ fn import_reading_sessions(
         }
         conn.execute(
             "INSERT INTO reading_sessions(book_id, started_at, ended_at, seconds, chapter_start, \
-             chapter_end) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+             chapter_end, words, percent_start, percent_end) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 book_id,
                 started_at,
                 ended_at,
                 seconds,
                 chapter_start,
-                chapter_end
+                chapter_end,
+                words,
+                percent_start,
+                percent_end
             ],
+        )?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// 导入成就徽章；老备份没有这一项时 `rows` 为空，计 0（不算错）。
+fn import_achievements(conn: &Connection, rows: &Value) -> StoreResult<usize> {
+    let Some(items) = rows.as_array() else {
+        return Ok(0);
+    };
+    let mut count = 0usize;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = str_field(obj, "id");
+        let unlocked_at = f64_field(obj, "unlocked_at").unwrap_or(0.0);
+        if id.is_empty() || unlocked_at <= 0.0 {
+            continue;
+        }
+        // `ON CONFLICT DO NOTHING`：本机已解锁的徽章保留原时间，不被导入覆盖。
+        conn.execute(
+            "INSERT INTO achievements(id, unlocked_at) VALUES(?1, ?2) \
+             ON CONFLICT(id) DO NOTHING",
+            params![id, unlocked_at],
         )?;
         count += 1;
     }
@@ -1175,7 +1245,8 @@ fn import_sources(conn: &Connection, rows: &Value) -> StoreResult<usize> {
 ///
 /// 支持 v2 `daily-books-bundle-v1`（无 v3 字段时对应块计 0）与 v3 扩展：
 /// `settings`、`catalog`、`snapshot`、`feedback`、`tag_taste`、`booklists`、
-/// `search_cache`、`bookshelf`、`progress`、`reading_sessions`、`sources`。
+/// `search_cache`、`bookshelf`、`progress`、`reading_sessions`、`achievements`、`sources`。
+/// 老备份缺 `word_count` / `price` / `words` / `achievements` 等块时按默认值处理，不报错。
 /// 所有写入在单个 SAVEPOINT 内，任一步失败整体回滚。
 pub fn import_bundle(conn: &Connection, bundle: &Value) -> StoreResult<ImportCounts> {
     let root = bundle
@@ -1235,6 +1306,9 @@ pub fn import_bundle(conn: &Connection, bundle: &Value) -> StoreResult<ImportCou
         {
             counts.reading_sessions = import_reading_sessions(conn, sessions, &id_map)?;
         }
+        if let Some(achievements) = root.get("achievements") {
+            counts.achievements = import_achievements(conn, achievements)?;
+        }
         if let Some(sources) = root.get("sources") {
             counts.sources = import_sources(conn, sources)?;
         }
@@ -1281,5 +1355,64 @@ mod tests {
         assert_eq!(d.len(), 10);
         assert_eq!(&d[4..5], "-");
         assert_eq!(day_from_unix(0.0), today_local());
+    }
+
+    /// v3.2 新列随导出包往返：字数 / 书价 / 会话字数 / 成就徽章；老备份缺这些块也能导。
+    #[test]
+    fn bundle_roundtrip_carries_v32_columns() {
+        let conn = crate::in_memory().unwrap();
+        let input = crate::bookshelf::NewBookshelfBook {
+            title: "三体".into(),
+            word_count: 880_000,
+            price: 45.0,
+            price_source: "dangdang".into(),
+            ..Default::default()
+        };
+        let entry = crate::bookshelf::add_book(&conn, &input).unwrap();
+        let session_id = crate::bookshelf::start_session(&conn, entry.id, 0).unwrap();
+        crate::bookshelf::end_session(&conn, session_id, 0, 600).unwrap();
+        conn.execute("INSERT INTO achievements(id, unlocked_at) VALUES('books_1', 100.0)", [])
+            .unwrap();
+
+        let bundle = build_bundle_auto(&conn).unwrap();
+        let book = bundle["bookshelf"][0].clone();
+        assert_eq!(book["word_count"], 880_000, "字数应导出：{book}");
+        assert_eq!(book["price"], 45.0, "书价应导出：{book}");
+        assert_eq!(book["price_source"], "dangdang", "书价来源应导出：{book}");
+        assert_eq!(bundle["reading_sessions"][0]["words"], 0, "会话字数应导出：{bundle}");
+        assert_eq!(bundle["achievements"][0]["id"], "books_1", "成就应导出：{bundle}");
+
+        // 导入到另一个库：新列应原样还原。
+        let conn2 = crate::in_memory().unwrap();
+        let counts = import_bundle(&conn2, &bundle).unwrap();
+        assert_eq!(counts.achievements, 1, "应导入 1 枚成就");
+        let entry2 = crate::bookshelf::get_by_key(&conn2, "三体").unwrap().expect("应导入书架");
+        assert_eq!(entry2.word_count, 880_000, "导入后字数应还原");
+        assert_eq!(entry2.price, 45.0, "导入后书价应还原");
+        assert_eq!(entry2.price_source, "dangdang", "导入后来源应还原");
+
+        // 老备份：完全没有 v3.2 字段 → 按默认值导入，不报错。
+        let legacy = json!({
+            "format": BUNDLE_FORMAT,
+            "bookshelf": [{
+                "book_key": "旧书",
+                "title": "旧书",
+                "status": "want",
+                "added_at": 1.0
+            }],
+            "reading_sessions": [{
+                "book_key": "旧书",
+                "started_at": 1.0,
+                "seconds": 60
+            }]
+        });
+        let conn3 = crate::in_memory().unwrap();
+        let counts3 = import_bundle(&conn3, &legacy).unwrap();
+        assert_eq!(counts3.achievements, 0, "老备份无成就块应计 0");
+        let legacy_entry = crate::bookshelf::get_by_key(&conn3, "旧书")
+            .unwrap()
+            .expect("老备份书应能导入");
+        assert_eq!(legacy_entry.word_count, 0, "老备份缺字数应按 0 导入");
+        assert_eq!(legacy_entry.price, 0.0, "老备份缺书价应按 0 导入");
     }
 }

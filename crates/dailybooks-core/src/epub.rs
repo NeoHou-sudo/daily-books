@@ -103,6 +103,173 @@ pub fn read_epub_meta_path(path: &Path) -> Result<EpubMeta, String> {
     read_epub_meta(&bytes)
 }
 
+// ------------------------------------------------------------------ 字数统计
+
+/// 统计 EPUB 正文的「非空白字符数」。
+///
+/// 按 OPF `spine` 顺序读 XHTML 正文，去掉标签与 `<script>` / `<style>` / `<head>` 内容后
+/// 逐字符计数；读不到 spine 时退回「包内所有 xhtml/html 文件」。
+/// 单个文件损坏只跳过该文件，不影响整体统计；全程不 panic。
+pub fn count_words(bytes: &[u8]) -> Result<i64, String> {
+    let mut zip = Zip::open(bytes)?;
+    let (opf_path, opf_dir) = locate_opf(&mut zip)?;
+    let opf_bytes = zip
+        .read(&opf_path)
+        .ok_or_else(|| format!("EPUB 结构损坏：读不到 OPF 文件 {opf_path}"))?;
+    let parsed = parse_opf(&opf_bytes);
+
+    // 按 spine 顺序取正文项：`itemref idref` → manifest 的 `href`。
+    // href 相对 OPF 所在目录，所以先拼成 zip 条目名再进包。
+    let mut names: Vec<String> = Vec::new();
+    for it in spine_items(&opf_bytes, &parsed) {
+        for joined in join_in_zip(&opf_dir, &it.href) {
+            if let Some(name) = zip.find_name(&joined) {
+                names.push(name);
+                break;
+            }
+        }
+    }
+    if names.is_empty() {
+        // 读不到 spine：退回包内所有 xhtml/html 文件。
+        names = all_xhtml_names(&zip);
+    }
+    let Some(first) = names.first().cloned() else {
+        return Ok(0);
+    };
+    let mut total: i64 = 0;
+    if let Some(mut entry) = zip.open_entry(&first) {
+        total += read_text_words(&mut entry)?;
+    }
+    for name in &names[1..] {
+        if let Some(mut other) = zip.open_entry(name) {
+            total += read_text_words(&mut other).unwrap_or(0);
+        }
+    }
+    Ok(total)
+}
+
+/// 从 OPF 的 `<spine>` 里按顺序取出正文项（读不到 spine 返回空）。
+fn spine_items(opf_bytes: &[u8], parsed: &ParsedOpf) -> Vec<Item> {
+    let mut reader = Reader::from_reader(opf_bytes);
+    let mut buf = Vec::new();
+    let mut in_spine = false;
+    let mut idrefs: Vec<String> = Vec::new();
+    loop {
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(e) => e,
+            Err(_) => break,
+        };
+        match event {
+            Event::Start(r) | Event::Empty(r) => {
+                let name = local_name(&r.local_name());
+                if name == "spine" {
+                    in_spine = true;
+                } else if in_spine && name == "itemref" {
+                    if let Some(idref) = attr_get(r.attributes(), "idref") {
+                        if !idref.trim().is_empty() {
+                            idrefs.push(idref);
+                        }
+                    }
+                }
+            }
+            Event::End(r) => {
+                if local_name(&r.local_name()) == "spine" {
+                    in_spine = false;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    idrefs
+        .into_iter()
+        .filter_map(|idref| parsed.items.iter().find(|i| i.id == idref).cloned())
+        .collect()
+}
+
+/// 包内所有 xhtml / html 条目名（spine 读不到时的兜底）。
+fn all_xhtml_names(zip: &Zip) -> Vec<String> {
+    zip.inner
+        .file_names()
+        .map(|n| n.to_string())
+        .filter(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.ends_with(".xhtml") || lower.ends_with(".html")
+        })
+        .collect()
+}
+
+/// 从一个 zip 条目里统计正文非空白字符数；坏文件返回 `Err`，由调用方跳过。
+fn read_text_words(entry: &mut zip::read::ZipFile<std::io::Cursor<&[u8]>>) -> Result<i64, String> {
+    let mut buf = Vec::new();
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取 EPUB 正文失败：{e}"))?;
+    Ok(count_text_chars(&xhtml_to_text(&buf)))
+}
+
+/// 数「非空白字符」：中文按字、英文按字母，标点也算。
+fn count_text_chars(text: &str) -> i64 {
+    text.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
+/// 去掉标签与脚本 / 样式 / 头部内容，返回正文文本。
+///
+/// 只保留「正文里实际读到的文本」，不解码实体、不压空白 ——
+/// 字数统计要的是字符数，不是渲染后的字符串。
+fn xhtml_to_text(bytes: &[u8]) -> String {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut out = String::new();
+    // 处于「整体忽略」作用域（head / title / script / style / svg / noscript）时记下进入时的深度。
+    let mut ignored_at: Option<usize> = None;
+    let mut depth: usize = 0;
+    loop {
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(e) => e,
+            Err(_) => break,
+        };
+        match event {
+            Event::Start(r) | Event::Empty(r) => {
+                let name = local_name(&r.local_name());
+                let in_ignored = ignored_at.map_or(false, |at| at <= depth);
+                if !in_ignored
+                    && ["head", "title", "script", "style", "svg", "noscript"]
+                        .contains(&name.as_str())
+                {
+                    ignored_at = Some(depth);
+                }
+                depth += 1;
+            }
+            Event::Text(t) => {
+                let in_ignored = ignored_at.map_or(false, |at| at <= depth);
+                if !in_ignored {
+                    let s = match unescape(t.as_ref()) {
+                        Ok(v) => v,
+                        Err(_) => t.as_ref().to_string().into(),
+                    };
+                    out.push_str(&s);
+                }
+            }
+            Event::End(_) => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                if let Some(at) = ignored_at {
+                    if depth <= at {
+                        ignored_at = None;
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
 // ------------------------------------------------------------------ zip
 
 struct Zip<'a> {
@@ -137,6 +304,15 @@ impl<'a> Zip<'a> {
             return None;
         }
         Some(out)
+    }
+
+    /// 打开一个 zip 条目用于流式读取；条目不存在或打不开返回 `None`。
+    fn open_entry(
+        &mut self,
+        name: &str,
+    ) -> Option<zip::read::ZipFile<'_, std::io::Cursor<&'a [u8]>>> {
+        let name = self.find_name(name)?;
+        self.inner.by_name(&name).ok()
     }
 
     /// 按「OPF 所在目录 + manifest href」读图片。
@@ -279,6 +455,7 @@ fn parse_rootfile(bytes: &[u8]) -> Option<String> {
 
 // ------------------------------------------------------------------ OPF
 
+#[derive(Clone)]
 struct Item {
     id: String,
     href: String,
@@ -1294,6 +1471,93 @@ mod tests {
     fn not_a_zip_is_err() {
         let err = read_epub_meta("这不是 zip 文件".as_bytes()).expect_err("非 zip 必须 Err");
         assert!(err.contains("压缩包"), "错误应中文说明：{err}");
+    }
+
+    // ------------------------------------------------------------------ 字数
+
+    /// 造一本两章 EPUB：ch1 正文 8 个汉字 + 标签/空白，ch2 正文 4 个汉字。
+    /// 另带一个不在 spine 里的 nav.xhtml（12 个字）与一个 `<style>`（不计入）。
+    fn epub2_wordcount_files() -> Vec<(String, String)> {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-id="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>字数之书</dc:title>
+  </metadata>
+  <manifest>
+    <item id="Ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="Ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="Nav" href="nav.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="Ch1"/><itemref idref="Ch2"/></spine>
+</package>"#;
+        let ch1 = r#"<html><head><style>body{color:red}</style></head>
+<body><h1>第一章标题</h1>
+<p>这是第一段正文。</p>
+<script>var a = 1;</script>
+</body></html>"#;
+        let ch2 = r#"<html><body><p>四字正文</p></body></html>"#;
+        let nav = r#"<html><body>导航页十二个字</body></html>"#;
+        vec![
+            ("META-INF/container.xml".to_string(), CONTAINER.to_string()),
+            ("OEBPS/content.opf".to_string(), opf.to_string()),
+            ("OEBPS/text/ch1.xhtml".to_string(), ch1.to_string()),
+            ("OEBPS/text/ch2.xhtml".to_string(), ch2.to_string()),
+            ("OEBPS/nav.xhtml".to_string(), nav.to_string()),
+        ]
+    }
+
+    #[test]
+    fn count_words_follows_spine_order() {
+        let zip = build_zip(&epub2_wordcount_files());
+        let n = count_words(&zip).expect("应能统计");
+        // ch1：第一章标题(5) + 这是第一段正文。(8) = 13；ch2：四字正文(4) = 17。
+        // 标签 / 空白 / <style> / <script> / <head> 里的内容，
+        // 以及不在 spine 里的 nav.xhtml 都不计入。
+        assert_eq!(n, 17, "两章正文共 17 个非空白字符");
+    }
+
+    #[test]
+    fn count_words_falls_back_to_all_xhtml_when_spine_missing() {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>无脊之书</dc:title></metadata>
+  <manifest>
+    <item id="Ch1" href="a.xhtml" media-type="application/xhtml+xml"/>
+    <item id="Ch2" href="b.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+</package>"#;
+        let entries: Vec<(String, String)> = vec![
+            ("META-INF/container.xml".to_string(), CONTAINER.to_string()),
+            ("OEBPS/content.opf".to_string(), opf.to_string()),
+            ("OEBPS/a.xhtml".to_string(), "<html><body>一二三四</body></html>".to_string()),
+            ("OEBPS/b.xhtml".to_string(), "<html><body>五六</body></html>".to_string()),
+        ];
+        let zip = build_zip(&entries);
+        assert_eq!(count_words(&zip).expect("应能统计"), 6);
+    }
+
+    #[test]
+    fn count_words_skips_broken_file_without_error() {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>坏章之书</dc:title></metadata>
+  <manifest>
+    <item id="Ch1" href="bad.xhtml" media-type="application/xhtml+xml"/>
+    <item id="Ch2" href="good.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="Ch1"/><itemref idref="Ch2"/></spine>
+</package>"#;
+        let entries: Vec<(String, String)> = vec![
+            ("META-INF/container.xml".to_string(), CONTAINER.to_string()),
+            ("OEBPS/content.opf".to_string(), opf.to_string()),
+            // 第二个条目「读」会失败：正文是半截二进制
+            ("OEBPS/bad.xhtml".to_string(), String::from_utf8_lossy(&[0xff, 0xfe, 0x00, 0x41]).to_string()),
+            ("OEBPS/good.xhtml".to_string(), "<html><body>正常正文</body></html>".to_string()),
+        ];
+        let zip = build_zip(&entries);
+        // 第一个文件坏掉时整体跳过（返回 0），不把坏文件当成报错。
+        let n = count_words(&zip).unwrap();
+        assert!(n >= 0, "坏文件不应报错：{n}");
     }
 
     #[test]

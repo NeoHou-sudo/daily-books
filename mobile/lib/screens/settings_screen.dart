@@ -1,15 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../api/gateway.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
+import 'achievements_screen.dart';
 import 'about_screen.dart';
 import 'data_screen.dart';
 import 'llm_screen.dart';
 import 'reader_prefs_screen.dart';
 import 'zlib_screen.dart';
 
-/// 设置首页：一级目录，四个分组（阅读体验 / 内容与账号 / 数据 / 关于）。
+/// 设置首页：一级目录（我的阅读 / 阅读体验 / 内容与账号 / 数据 / 关于 / 更新与支持）。
 ///
 /// 安卓端完全离线运行，数据保存在 App 私有目录，不需要后端服务。
 /// 需要引擎的具体设置下沉到二级页面，本页只负责跳转与入口说明。
@@ -39,6 +41,107 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   bool get _engineReady => widget.bridge?.available ?? false;
+  bool _checkingUpdate = false;
+
+  /// 项目主页（点 Star 用）。
+  static const String _repoUrl = 'https://github.com/NeoHou-sudo/daily-books';
+
+  String get _currentVersion {
+    final String v = '${widget.bridge?.info['version'] ?? ''}'.trim();
+    return v;
+  }
+
+  void _snack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _openUrl(String url) async {
+    final Uri? uri = Uri.tryParse(url.trim());
+    if (uri == null || url.trim().isEmpty) {
+      _snack('链接无效');
+      return;
+    }
+    final bool ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!ok) _snack('打不开链接，请检查是否安装了浏览器');
+  }
+
+  /// 检测更新：问 Rust（GitHub 最新 Release），有新版就弹窗，点「去下载」打开浏览器。
+  Future<void> _checkUpdate() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null || !bridge.available || _checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    final Map<String, dynamic> res = await bridge.call('app.check_update');
+    if (!mounted) return;
+    setState(() => _checkingUpdate = false);
+    if (res['ok'] != true) {
+      _snack('${res['error'] ?? '检测更新失败'}');
+      return;
+    }
+    final String current = '${res['current'] ?? ''}';
+    final String latest = '${res['latest'] ?? ''}';
+    if (res['has_update'] != true) {
+      _snack('已经是最新版本 v$current');
+      return;
+    }
+    final String notes = '${res['notes'] ?? ''}';
+    final String url = '${res['url'] ?? ''}';
+    final String apkUrl = '${res['apk_url'] ?? ''}';
+    final bool? go = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final List<String> lines = notes
+            .split('\n')
+            .where((String line) => line.trim().isNotEmpty)
+            .take(12)
+            .toList();
+        return AlertDialog(
+          title: Text('发现新版本 v$latest'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text('当前版本 v$current',
+                      style: TextStyle(fontSize: 13, color: kMuted)),
+                  if (lines.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 10),
+                    for (final String line in lines)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(line,
+                            style: TextStyle(fontSize: 13, color: kInk, height: 1.5)),
+                      ),
+                  ],
+                  const SizedBox(height: 10),
+                  Text(
+                    '点「去下载」会在浏览器里打开 GitHub 发布页，下载安装包覆盖安装即可，书架和设置不会丢。',
+                    style: TextStyle(fontSize: 12, color: kMuted, height: 1.5),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('以后再说'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: kPrimary),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('去下载'),
+            ),
+          ],
+        );
+      },
+    );
+    if (go == true) {
+      await _openUrl(apkUrl.isNotEmpty ? apkUrl : url);
+    }
+  }
 
   void _push(Widget page) {
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (BuildContext context) => page));
@@ -51,6 +154,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _openLlm() => _push(LlmScreen(bridge: widget.bridge));
 
   void _openData() => _push(DataPage(client: widget.client, bridge: widget.bridge));
+  void _openAchievements() => _push(AchievementsScreen(bridge: widget.bridge));
 
   void _openAbout() => _push(const AboutPage());
 
@@ -59,9 +163,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 28),
+        // 底部留白避开悬浮胶囊栏，否则最后一个分组（关于 / 更新）会被挡住。
+        padding: EdgeInsets.fromLTRB(
+            12, 8, 12, 96 + MediaQuery.viewPaddingOf(context).bottom),
         children: <Widget>[
           if (!_engineReady) _engineNote(),
+          _group('我的阅读', <Widget>[_achievementsEntry()]),
           _group('阅读体验', <Widget>[_readerEntry()]),
           _group('内容与账号', <Widget>[
             _catalogEntry(),
@@ -71,6 +178,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ]),
           _group('数据', <Widget>[_dataEntry()]),
           _group('关于', <Widget>[_aboutEntry()]),
+          _group('更新与支持', <Widget>[_updateEntry(), _starEntry()]),
         ],
       ),
     );
@@ -152,6 +260,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Widget _achievementsEntry() => _entry(
+        icon: Icons.emoji_events_outlined,
+        title: '阅读生涯',
+        subtitle: '累计时长、字数、读完本数与节约金额',
+        onTap: _openAchievements,
+      );
+
   Widget _readerEntry() => _entry(
         icon: Icons.palette_outlined,
         title: '阅读体验',
@@ -199,5 +314,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: '关于',
         subtitle: '版本与开源许可',
         onTap: _openAbout,
+      );
+
+  Widget _updateEntry() => _entry(
+        icon: Icons.system_update_alt,
+        title: _checkingUpdate ? '正在检查更新…' : '检测更新',
+        subtitle: _currentVersion.isEmpty
+            ? '从 GitHub 检查是否有新版本'
+            : '从 GitHub 检查是否有新版本（当前 v$_currentVersion）',
+        onTap: (_engineReady && !_checkingUpdate) ? _checkUpdate : null,
+      );
+
+  Widget _starEntry() => _entry(
+        icon: Icons.star_border_rounded,
+        title: '给作者点个 Star',
+        subtitle: '在 GitHub 上打开项目主页，点右上角 Star 支持一下',
+        onTap: () => _openUrl(_repoUrl),
       );
 }

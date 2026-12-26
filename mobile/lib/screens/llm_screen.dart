@@ -179,25 +179,25 @@ class _LlmScreenState extends State<LlmScreen> {
                     decoration: const InputDecoration(
                       labelText: '名称',
                       hintText: '例如：DeepSeek / 本地 Ollama',
-                      isDense: true,
                     ),
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
                     initialValue: kindValue,
+                    // 选项文字较长，展开占满宽度，避免超出输入框。
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: '接口类型',
-                      isDense: true,
                       border: OutlineInputBorder(),
                     ),
                     items: const <DropdownMenuItem<String>>[
                       DropdownMenuItem<String>(
                         value: 'openai',
-                        child: Text('OpenAI 兼容（/chat/completions）'),
+                        child: Text('OpenAI 兼容'),
                       ),
                       DropdownMenuItem<String>(
                         value: 'anthropic',
-                        child: Text('Anthropic（/v1/messages）'),
+                        child: Text('Anthropic 兼容'),
                       ),
                     ],
                     onChanged: (String? value) {
@@ -211,7 +211,6 @@ class _LlmScreenState extends State<LlmScreen> {
                     decoration: const InputDecoration(
                       labelText: '接口地址 base_url',
                       hintText: 'https://api.deepseek.com/v1',
-                      isDense: true,
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -221,7 +220,6 @@ class _LlmScreenState extends State<LlmScreen> {
                     decoration: const InputDecoration(
                       labelText: '模型名 model',
                       hintText: 'deepseek-chat',
-                      isDense: true,
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -234,7 +232,6 @@ class _LlmScreenState extends State<LlmScreen> {
                       hintText: isEdit && hasKey
                           ? '已保存（$keyMask），留空保留原 Key'
                           : 'sk-…（本地服务可留空）',
-                      isDense: true,
                     ),
                   ),
                   const SizedBox(height: 6),

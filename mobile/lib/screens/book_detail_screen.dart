@@ -204,7 +204,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       final String file = '${first['file'] ?? ''}';
       final String ext = '${first['ext'] ?? ''}';
       setState(() => _downloadMsg = '下载完成，正在加入书架…');
-      final Map<String, dynamic> added = await bridge.call('bookshelf.add', <String, dynamic>{
+      final Map<String, dynamic> addParams = <String, dynamic>{
         'title': _title,
         'author': widget.item.author,
         'cover': widget.item.cover,
@@ -212,7 +212,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         'format': ext,
         'file_path': file,
         'status': 'reading',
-      });
+      };
+      _attachPrice(addParams);
+      final Map<String, dynamic> added = await bridge.call('bookshelf.add', addParams);
       if (added['ok'] == true) {
         setState(() => _downloadMsg = '已下载并加入书架：$file');
         _snack('已加入书架，可在「书架」里阅读');
@@ -223,6 +225,22 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       setState(() => _downloadMsg = '下载出错：$e');
     } finally {
       if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  /// 下载时把书价一起写进书架：豆瓣定价优先，取不到用当当价。
+  /// 两个来源都没有价格时不传 price，由「补全书价」以后再补。
+  void _attachPrice(Map<String, dynamic> addParams) {
+    final double? doubanPrice = parsePriceOf(_douban['price']);
+    if (doubanPrice != null) {
+      addParams['price'] = doubanPrice;
+      addParams['price_source'] = 'douban';
+      return;
+    }
+    final double? dangdangPrice = parsePriceOf(_dangdang['price']);
+    if (dangdangPrice != null) {
+      addParams['price'] = dangdangPrice;
+      addParams['price_source'] = 'dangdang';
     }
   }
 
@@ -465,6 +483,19 @@ String bookInfoField(String info, String label) {
           dotAll: true)
       .firstMatch(info);
   return m == null ? '' : stripBookHtml(m.group(1) ?? '');
+}
+
+/// 从价格文本里取出金额（元），供单测直接调用。
+///
+/// 认豆瓣定价（`23.00元` / `¥23.00`）与当当价（`¥71.00`）两种写法，
+/// 也认不带货币符号的纯数字。取不到时返回 null（不猜）。
+double? parsePriceOf(Object? raw) {
+  if (raw == null) return null;
+  final String text = '$raw';
+  final RegExpMatch? match =
+      RegExp(r'(\d+(?:\.\d+)?)').firstMatch(text);
+  if (match == null) return null;
+  return double.tryParse(match.group(1)!);
 }
 
 /// 解析豆瓣条目页（供单测直接调用）。
