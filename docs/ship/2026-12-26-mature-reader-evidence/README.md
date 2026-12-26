@@ -84,3 +84,41 @@ adb shell cmd overlay enable com.android.internal.display.cutout.emulation.hole
 - **「有新版」弹窗**：只由 Widget 测试覆盖，真机没有可用的更高版本可测。
 - **补全书价**：模拟器里书目没有豆瓣/当当价可查，页面显示「还有 N 本没有价格」，按钮路径未在真机走完。
 - **阅读生涯的长期数据**：模拟器只有几分钟的阅读记录，多年累计的效果无法验证。
+
+## v3.2.1 修复记录（2026-12-26）
+
+用户反馈：v3.2.0 上 Z-Library 仍然报 503「当前入口被人机验证拦截」，已经点过「获取最新网址」（当前 z-lib.by），连 zlib 都连不上。
+
+### 原因（实测复现）
+
+- 从本机直接请求 `https://z-lib.by/`、`/s/python?`：一律返回 **HTTP 503**，页面标题 `Checking your browser ...`。
+  页面里的脚本要求算一道题（对题目字符串 `c` 拼上数字做 SHA1，命中指定位数），算出来后把答案写进 `c_token` Cookie、
+  耗时写进 `c_time` Cookie，再刷新页面才放行。App 是不跑网页脚本的直连客户端，所以换哪个入口都只会拿到 503。
+- 只有 `/eapi/info/domains`、`/eapi/info/ok` 这两个接口不受影响，所以「获取最新网址」每次都成功返回 z-lib.by，
+  但登录 / 搜索仍然 503。
+- 另外发现 v3.2.0 的「换已知入口重试」实际没有入口可换：`last_good.domains` 一直是空数组
+  （`DoorResult` 没把 eapi 返回的官方域名传下去，且登录成功、换入口成功时又用空数组覆盖了它）。
+
+### 修法
+
+- `crates/dailybooks-net/src/zlib.rs`：新增 `solve_browser_check`（按网页脚本同一规则解出 `c_token` / `c_time`）；
+  `send_request` 收到 503「Checking your browser」时解出答案写进本会话 Cookie 并重发原请求（最多 2 次）。
+  登录、搜索、额度、下载都走 `send_request`，一起修好。
+- `crates/dailybooks-net/src/door.rs`：`DoorResult` 新增 `domains`，把 eapi 返回的官方域名一路带回；
+  `handlers_net.rs` 的地址刷新、登录成功、搜索换入口成功都不再清空 `domains`。
+- `crates/dailybooks-net/Cargo.toml`：加 `ring`（工作区已有依赖，用它的 SHA1，不新增第三方包）。
+
+### 核验
+
+| 验收点 | 结果 | 证据 |
+|---|---|---|
+| 本机直连 z-lib.by 搜索「python」 | 通过：3.07 秒返回 51 张书籍卡片（修复前 503） | 临时冒烟程序输出（已删，不进仓库） |
+| 模拟器上「获取最新网址」 | 通过：返回 z-lib.by（来源 探测），且 `door_state.last_good.domains` 现在有 5 个官方域名 | `shots/21-v321-zlib-page.png`；模拟器数据库查询 |
+| 模拟器上用错误账号登录 | 通过：界面先显示「登录中…」，约 10 秒后提示「登录未成功（没有跳到个人页），请检查邮箱密码或入口地址」——说明登录页 GET 和提交 POST 都已通过浏览器检查，不再 503 | `shots/22-v321-login-attempt.png`、`shots/23-v321-login-not-503.png` |
+| 新增单测 | 通过：挑战页解析（含换顺序的混淆数组）+ mock 服务器 503→解出→重试成功 | `cargo test -p dailybooks-net` 104 项通过 |
+
+### 如实记录：还没验到的
+
+- **用真实账号登录成功、搜索出结果**：模拟器上没有用户的 Z-Library 账号，只验证到「不再 503、走到正常的账号校验」；
+  搜索解析用本机直连真实 z-lib.by 验证过（51 张卡片）。
+- **下载**：需要登录后的额度与下载令牌，未在真机验证；代码走同一个 `send_request`，理论上一并修复。

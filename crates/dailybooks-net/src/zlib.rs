@@ -43,6 +43,8 @@ const DETAIL_TIMEOUT: f64 = 60.0;
 const DOWNLOAD_TIMEOUT: f64 = 180.0;
 const QUOTA_TIMEOUT: f64 = 30.0;
 const MAX_REDIRECTS: usize = 10;
+/// 单次请求里最多解几次「浏览器检查」挑战，防止死循环。
+const MAX_CHALLENGE_SOLVES: usize = 2;
 
 // ------------------------------------------------------------------ 错误类型
 
@@ -624,6 +626,7 @@ fn looks_blocked(html: &str) -> bool {
     let lowered = html.to_lowercase();
     [
         "just a moment",
+        "checking your browser",
         "cf-chl",
         "attention required",
         "captcha",
@@ -634,6 +637,89 @@ fn looks_blocked(html: &str) -> bool {
     ]
     .iter()
     .any(|marker| lowered.contains(marker))
+}
+
+// ------------------------------------------------------------------ 浏览器检查挑战（HTTP 503）
+
+/// 503 响应是不是「Checking your browser ...」的算力挑战页。
+///
+/// Z-Library 的防护（DiamWall）对不执行网页脚本的客户端统一返回 503：
+/// 页面里的脚本要求算出 `sha1(c + i)` 某两位等于固定值，然后把答案写进
+/// `c_token` Cookie、把耗时写进 `c_time` Cookie 再刷新。这里按同样的规则
+/// 解析题目并与网页脚本算出一致的答案。
+fn is_browser_check(html: &str) -> bool {
+    html.contains("Checking your browser")
+}
+
+/// 解出挑战答案：返回 `(Cookie 名, Cookie 值, c_time)`；解析不了或找不到答案返回 `None`。
+///
+/// `elapsed` 是从发出请求到拿到挑战页所用的时间，网页脚本写进 `c_time` 的也是这个耗时（秒）。
+fn solve_browser_check(html: &str, elapsed: Duration) -> Option<(String, String, String)> {
+    static ARRAY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"const\s+([A-Za-z0-9_$]+)\s*=\s*\[([^\]]*)\]").expect("ARRAY_RE 编译失败")
+    });
+    static ITEM_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"'([^']*)'").expect("ITEM_RE 编译失败"));
+    static HEX_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9A-Fa-f]{16,}$").expect("HEX_RE 编译失败"));
+
+    let caps = ARRAY_RE.captures(html)?;
+    let name = caps.get(1)?.as_str();
+    let mut items: Vec<String> = ITEM_RE
+        .captures_iter(caps.get(2)?.as_str())
+        .filter_map(|m| m.get(1).map(|v| v.as_str().to_string()))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+
+    // 混淆数组：脚本建好后左转 `(<数组名>, 次数)` 指定的次数，再按转过之后的顺序取用。
+    let rot_re = Regex::new(&format!(
+        r"\(\s*{}\s*,\s*(0x[0-9A-Fa-f]+|\d+)\s*\)",
+        regex::escape(name)
+    ))
+    .ok()?;
+    let rot = rot_re
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .and_then(|m| {
+            let raw = m.as_str();
+            match raw.strip_prefix("0x") {
+                Some(hex) => usize::from_str_radix(hex, 16).ok(),
+                None => raw.parse::<usize>().ok(),
+            }
+        })
+        .unwrap_or(0);
+    if rot > 0 {
+        let k = rot % items.len();
+        items.rotate_left(k);
+    }
+
+    // 转过之后：一个像「c_token=」的 Cookie 名前缀、一个 32 位十六进制串（题目 `c`）。
+    let prefix = items
+        .iter()
+        .find(|s| s.len() > 1 && s.ends_with('=') && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '='))?
+        .clone();
+    let cookie_name = prefix.trim_end_matches('=').to_string();
+    let c = items.iter().find(|s| HEX_RE.is_match(s))?.clone();
+    // 目标位置取自题目首字符的十六进制值（脚本里是 parseInt('0x' + c[0])）。
+    let n1 = usize::from_str_radix(&c[..1], 16).ok()?;
+    if n1 + 1 >= 20 {
+        return None;
+    }
+
+    let mut i: u64 = 0;
+    while i < 5_000_000 {
+        let input = format!("{c}{i}");
+        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes());
+        let bytes = digest.as_ref();
+        if bytes[n1] == 0xB0 && bytes[n1 + 1] == 0x0B {
+            let secs = elapsed.as_secs_f64().max(0.001);
+            return Some((cookie_name, format!("{c}{i}"), format!("{secs:.3}")));
+        }
+        i += 1;
+    }
+    None
 }
 
 // ------------------------------------------------------------------ 登录表单解析
@@ -1508,6 +1594,14 @@ impl ZlibClient {
         self.logged_in.store(false, Ordering::SeqCst);
     }
 
+    /// 写入一个 Cookie（给「浏览器检查」挑战的答案用）。
+    fn set_cookie(&self, name: &str, value: &str) {
+        self.cookies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), value.to_string());
+    }
+
     fn store_cookies(&self, headers: &HeaderMap) {
         let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
         for value in headers.get_all(SET_COOKIE).iter() {
@@ -1561,8 +1655,11 @@ impl ZlibClient {
         let mut current_method = method;
         let mut form_data: Option<Vec<(String, String)>> = form.map(|f| f.to_vec());
         let timeout = timeout_duration(timeout_secs);
+        let mut hop: usize = 0;
+        let mut solves: usize = 0;
+        let started = Instant::now();
 
-        for hop in 0..=MAX_REDIRECTS {
+        loop {
             let mut req = client
                 .request(current_method.clone(), &current_url)
                 .timeout(timeout)
@@ -1611,6 +1708,7 @@ impl ZlibClient {
                         form_data = None;
                     }
                     current_url = next;
+                    hop += 1;
                     continue;
                 }
             }
@@ -1620,6 +1718,20 @@ impl ZlibClient {
                 .bytes()
                 .map_err(|e| NetError::Network(short_reqwest_error(&e)))?
                 .to_vec();
+
+            // 503「Checking your browser」算力挑战：解出答案写进 Cookie 后重发同一请求。
+            if status == 503 && solves < MAX_CHALLENGE_SOLVES {
+                let html = String::from_utf8_lossy(&body);
+                if is_browser_check(&html) {
+                    if let Some((name, value, c_time)) = solve_browser_check(&html, started.elapsed()) {
+                        self.set_cookie(&name, &value);
+                        self.set_cookie("c_time", &c_time);
+                        solves += 1;
+                        continue;
+                    }
+                }
+            }
+
             return Ok(RawResponse {
                 status,
                 url: final_url,
@@ -1627,7 +1739,6 @@ impl ZlibClient {
                 body,
             });
         }
-        Err(NetError::Network("重定向次数过多".to_string()))
     }
 
     // -- 登录 ------------------------------------------------------------
@@ -2866,5 +2977,93 @@ mod tests {
         assert_eq!((quota.used, quota.limit, quota.remaining), (1, 5, 4));
         assert_eq!(quota.reset_text, "明天重置");
         assert!(logged_in.load(Ordering::SeqCst));
+    }
+
+    // ------------------------------------------------------------ 浏览器检查挑战
+
+    /// 真实 503 挑战页的精简版（结构与 z-lib.by 返回的一致：混淆数组 + 左转次数 + sha1 找答案）。
+    const BROWSER_CHECK_HTML: &str = r#"<!DOCTYPE html><html><head><title>Checking your browser ...</title></head><body><script>const a0_0x2a54=['96E89A71AC474AFC06B7284A1119A5204D557FD7','c_token=','array'];(function(_0x41abf3,_0x2a548e){const _0x4457dc=function(_0x804ad2){while(--_0x804ad2){_0x41abf3['push'](_0x41abf3['shift']());}};_0x4457dc(++_0x2a548e);}(a0_0x2a54,0x178));let i=0x0;let n1=parseInt('0x'+c[0x0]);while(!![]){let s=s1['array'](c+i);if((s[n1]===0xb0)&&(s[n1+0x1]===0xb)){document['cookie']='c_token='+c+i+'; path=/';window.location.reload();break;}i++;}}</script></body></html>"#;
+
+    #[test]
+    fn browser_check_challenge_is_solved() {
+        let (name, answer, c_time) = solve_browser_check(BROWSER_CHECK_HTML, Duration::from_millis(250))
+            .expect("应能解出挑战答案");
+        assert_eq!(name, "c_token");
+        assert!(answer.starts_with("96E89A71AC474AFC06B7284A1119A5204D557FD7"));
+        let digest =
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, answer.as_bytes());
+        assert_eq!(digest.as_ref()[9], 0xB0);
+        assert_eq!(digest.as_ref()[10], 0x0B);
+        assert_eq!(c_time, "0.250");
+
+        // 同一套字符串换一个初始顺序和左转次数，转完结果一致，答案也一样。
+        let rotated = BROWSER_CHECK_HTML
+            .replace(
+                "['96E89A71AC474AFC06B7284A1119A5204D557FD7','c_token=','array']",
+                "['array','96E89A71AC474AFC06B7284A1119A5204D557FD7','c_token=']",
+            )
+            .replace("a0_0x2a54,0x178", "a0_0x2a54,0x2");
+        let (_, answer2, _) =
+            solve_browser_check(&rotated, Duration::from_millis(250)).expect("换顺序也应解出");
+        assert_eq!(answer2, answer);
+
+        assert!(is_browser_check(BROWSER_CHECK_HTML));
+        assert!(solve_browser_check("<html>不是挑战页</html>", Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn mock_browser_check_is_solved_and_retried() {
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let server = MockServer::start(move |req| {
+            let url = req.url().to_string();
+            let cookie = header_value(&req, "Cookie");
+            cap.lock()
+                .unwrap()
+                .push(format!("{url} cookie={cookie}"));
+            let token = cookie
+                .split(';')
+                .filter_map(|part| part.trim().strip_prefix("c_token="))
+                .next()
+                .unwrap_or("");
+            let solved = token.starts_with("96E89A71AC474AFC06B7284A1119A5204D557FD7") && {
+                let d =
+                    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, token.as_bytes());
+                d.as_ref()[9] == 0xB0 && d.as_ref()[10] == 0x0B
+            };
+            if !solved {
+                respond(
+                    req,
+                    503,
+                    vec![
+                        ("Content-Type", "text/html; charset=utf-8".into()),
+                        ("Set-Cookie", "bsrv=abc123; path=/".into()),
+                    ],
+                    BROWSER_CHECK_HTML.as_bytes().to_vec(),
+                );
+                return;
+            }
+            respond_html(
+                req,
+                200,
+                r#"<html><body>
+                <z-bookcard href="/book/12345" extension="epub" rating="4.8" language="chinese">
+                  <div slot="title">假测试书</div><div slot="author">某作者</div>
+                </z-bookcard>
+                </body></html>"#,
+            );
+        });
+
+        let client = ZlibClient::new(&server.base, "", "");
+        let cards = client.search("假测试书").expect("解出浏览器检查后搜索应成功");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["title"], "假测试书");
+
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert!(!logs[0].contains("c_token="), "第一次不该带答案：{}", logs[0]);
+        assert!(logs[1].contains("c_token=96E8"), "重试应带答案：{}", logs[1]);
+        assert!(logs[1].contains("c_time="), "重试应带耗时：{}", logs[1]);
+        assert!(logs[1].contains("bsrv=abc123"), "重试应带上挑战页给的 Cookie：{}", logs[1]);
     }
 }

@@ -114,6 +114,21 @@ fn resolve_address(conn: &Connection) -> Result<(String, String), String> {
     Ok((zlib::DEFAULT_BASE.to_string(), "seed".to_string()))
 }
 
+/// 取上次保存的官方域名清单（`last_good.domains`）；没有时为空。
+fn last_good_domains(conn: &Connection) -> Vec<String> {
+    store::get_state(conn, "last_good")
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("domains").and_then(Value::as_array).cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn record_last_good(
     conn: &Connection,
     address: &str,
@@ -356,7 +371,8 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
         used_address = result.address.trim().trim_end_matches('/').to_string();
     }
     let candidates = tried.clone();
-    record_last_good(&conn, &used_address, &source, &candidates, &[])?;
+    let domains = last_good_domains(&conn);
+    record_last_good(&conn, &used_address, &source, &candidates, &domains)?;
     store_quota(svc, &conn, &result.quota);
     set_session(svc, Some(client));
 
@@ -541,7 +557,7 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
         } else {
             result.source.clone()
         };
-        record_last_good(&conn, &address, &source, &candidates, &last_domains)?;
+        record_last_good(&conn, &address, &source, &candidates, &result.domains)?;
         set_session(svc, None);
         return Ok(json!({
             "ok": true, "address": address, "source": source, "candidates": candidates,
@@ -604,7 +620,8 @@ fn zlib_search(svc: &AppService, params: &Value) -> Result<Value, String> {
                     apply_format_priority(&retry_client, &settings);
                     match retry_client.search(&keyword) {
                         Ok(cards) => {
-                            record_last_good(&conn, &candidate, "mirror", &tried, &[])?;
+                            let domains = last_good_domains(&conn);
+                            record_last_good(&conn, &candidate, "mirror", &tried, &domains)?;
                             set_session(svc, Some(retry_client));
                             return Ok(json!({"ok": true, "cards": cards, "switched": true}));
                         }

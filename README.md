@@ -5,6 +5,10 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
+**v3.2.1（2026-12-26 修复）**：Z-Library 给网页加了「浏览器检查」（不跑网页脚本的客户端一律 503），
+导致登录 / 搜索一直报「当前入口被人机验证拦截」、换了最新网址也没用。现在 App 会自己按网页脚本的规则解出这道题再请求，
+并补上之前没存下来的官方备用域名列表。
+
 **v3.2.0（2026-12-26）**：新增「阅读生涯」——累计阅读时长、累计字数、读完本数、连续天数、已节约金额与 17 枚徽章；
 设置页能拉到底，「关于」下面新增「检测更新」（从 GitHub 查新版）和「给作者点个 Star」；
 修掉大模型 / Z-Library 输入框文字压边框；Z-Library 搜索遇到人机验证时自动换入口重试。
@@ -21,6 +25,19 @@
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.2.1 修复（2026-12-26）：Z-Library 503「人机验证拦截」
+
+原因与验收记录见
+[`docs/ship/2026-12-26-mature-reader-evidence/`](docs/ship/2026-12-26-mature-reader-evidence/)。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/21-v321-zlib-page.png" width="230"><br>Z-Library 页：获取最新网址返回 z-lib.by</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/22-v321-login-attempt.png" width="230"><br>点登录：界面不卡，显示「登录中…」</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/23-v321-login-not-503.png" width="230"><br>错误账号：提示「邮箱密码不对」而不是 503</td>
+  </tr>
+</table>
 
 ## v3.2.0 新增（2026-12-26）：阅读生涯 + 检测更新 + Star
 

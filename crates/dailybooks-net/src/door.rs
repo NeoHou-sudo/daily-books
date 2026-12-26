@@ -269,6 +269,8 @@ pub struct DoorResult {
     pub source: String,
     /// 试过的候选地址（`https://host` 形式，保序去重）。
     pub candidates: Vec<String>,
+    /// eapi 探测顺带拿到的官方域名清单（保序去重；拿不到为空）。
+    pub domains: Vec<String>,
     /// 探测完成时间（ISO 8601）。
     pub checked_at: String,
     /// 是否找到可用入口。
@@ -664,6 +666,7 @@ pub fn discover_with_hosts(
     };
     let checked_at = now_iso();
     let mut candidates: Vec<String> = Vec::new();
+    let mut domains: Vec<String> = Vec::new();
 
     // `mail` 个人入口需要邮件模块与 door_state，由上层处理。
     if method == "mail" {
@@ -671,6 +674,7 @@ pub fn discover_with_hosts(
             address: String::new(),
             source: String::new(),
             candidates,
+            domains,
             checked_at,
             ok: false,
             error: "邮件入口由上层处理".to_string(),
@@ -687,6 +691,13 @@ pub fn discover_with_hosts(
         let probed =
             probe_in_chunks_with_budget(&hosts, |host| probe_eapi(host, probe_timeout_secs), Some(deadline));
         extend_candidates(&mut candidates, &probed);
+        for item in &probed {
+            for domain in &item.domains {
+                if !domains.contains(domain) {
+                    domains.push(domain.clone());
+                }
+            }
+        }
         if let Some(item) = probed.iter().find(|item| item.ok) {
             let host = if item.final_host.is_empty() {
                 &item.host
@@ -697,6 +708,7 @@ pub fn discover_with_hosts(
                 address: format!("https://{host}"),
                 source: "eapi".to_string(),
                 candidates,
+                domains,
                 checked_at,
                 ok: true,
                 error: String::new(),
@@ -722,6 +734,7 @@ pub fn discover_with_hosts(
                 address: format!("https://{host}"),
                 source: "mirror".to_string(),
                 candidates,
+                domains,
                 checked_at,
                 ok: true,
                 error: String::new(),
@@ -742,6 +755,7 @@ pub fn discover_with_hosts(
         address: String::new(),
         source: String::new(),
         candidates,
+        domains,
         checked_at,
         ok: false,
         error: error.to_string(),

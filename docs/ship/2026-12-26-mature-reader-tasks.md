@@ -51,6 +51,7 @@
   - [x] B6 输入框浮动标签压边框修复（`zlib_screen.dart`、`llm_screen.dart`）
   - [x] B7 搜索遇到 403/503 自动换入口重试一次（`handlers_net.rs` `zlib_search`）
   - [x] B 批次模拟器截图验收（`docs/ship/2026-12-26-mature-reader-evidence/shots/12-…20-…png`）
+- [x] 6.2b Z-Library 503 根治：解「Checking your browser」算力挑战 + 保住 eapi 官方域名列表（v3.2.1 已发版）
 - [ ] 6.3 批次 C：推荐闭环（越推越懂我）
 - [ ] 6.4 批次 D：开源阅读功能对齐（按批准的清单）
 
@@ -62,3 +63,4 @@
 
 - [x] 8.1 批次 A 版本号 3.1.1、CHANGELOG、README 截图、发版（2026-12-26）
 - [x] 8.2 批次 B 版本号 3.2.0、CHANGELOG、README 截图、发版（2026-12-26）
+- [x] 8.3 v3.2.1 热修：Z-Library 503（2026-12-26）
