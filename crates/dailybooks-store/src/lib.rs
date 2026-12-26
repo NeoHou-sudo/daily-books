@@ -34,7 +34,10 @@ pub use bundle::*;
 pub use crypto::{decrypt, encrypt, mask, mask_secret};
 pub use door_state::{get_state, set_state};
 pub use providers::*;
-pub use secrets::{delete_secret, get_secret, has_secret, list_secret_names, set_secret};
+pub use secrets::{
+    delete_secret, get_secret, get_secret_with_key, has_secret, list_secret_names, set_secret,
+    set_secret_with_key,
+};
 pub use settings::{get_raw, load_settings, save_settings, set_raw};
 pub use sources::*;
 

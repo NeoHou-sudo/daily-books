@@ -17,8 +17,23 @@ fn check_name(name: &str) -> StoreResult<String> {
 
 /// 写入（或覆盖）一个机密。
 pub fn set_secret(conn: &Connection, name: &str, plaintext: &str) -> StoreResult<()> {
-    let name = check_name(name)?;
     let blob = crypto::encrypt(plaintext)?;
+    set_secret_blob(conn, name, blob)
+}
+
+/// 同 [`set_secret`]，但用指定路径的密钥文件（不依赖进程环境变量 `DAILY_BOOKS_HOME`）。
+pub fn set_secret_with_key(
+    conn: &Connection,
+    key_path: &std::path::Path,
+    name: &str,
+    plaintext: &str,
+) -> StoreResult<()> {
+    let blob = crypto::encrypt_with_key_path(plaintext, key_path)?;
+    set_secret_blob(conn, name, blob)
+}
+
+fn set_secret_blob(conn: &Connection, name: &str, blob: Vec<u8>) -> StoreResult<()> {
+    let name = check_name(name)?;
     conn.execute(
         "INSERT INTO secrets(name, value_enc, updated_at) VALUES(?1, ?2, ?3) \
          ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc, \
@@ -42,6 +57,27 @@ pub fn get_secret(conn: &Connection, name: &str) -> StoreResult<Option<String>> 
         None => Ok(None),
         Some(bytes) if bytes.is_empty() => Ok(None),
         Some(bytes) => crypto::decrypt(&bytes).map(Some),
+    }
+}
+
+/// 同 [`get_secret`]，但用指定路径的密钥文件。
+pub fn get_secret_with_key(
+    conn: &Connection,
+    key_path: &std::path::Path,
+    name: &str,
+) -> StoreResult<Option<String>> {
+    let name = check_name(name)?;
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value_enc FROM secrets WHERE name = ?1",
+            [&name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match blob {
+        None => Ok(None),
+        Some(bytes) if bytes.is_empty() => Ok(None),
+        Some(bytes) => crypto::decrypt_with_key_path(&bytes, key_path).map(Some),
     }
 }
 

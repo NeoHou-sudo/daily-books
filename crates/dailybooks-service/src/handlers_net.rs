@@ -42,11 +42,16 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
 
 // ------------------------------------------------------------------ Z-Library 通用辅助
 
-fn load_zlib_creds(conn: &Connection) -> Result<(String, Option<String>, bool), String> {
-    let email = store::get_secret(conn, SECRET_ZLIB_EMAIL)
+fn load_zlib_creds(
+    svc: &AppService,
+    conn: &Connection,
+) -> Result<(String, Option<String>, bool), String> {
+    let key = svc.secret_key_path();
+    let email = store::get_secret_with_key(conn, &key, SECRET_ZLIB_EMAIL)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let password = store::get_secret(conn, SECRET_ZLIB_PASSWORD).map_err(|e| e.to_string())?;
+    let password = store::get_secret_with_key(conn, &key, SECRET_ZLIB_PASSWORD)
+        .map_err(|e| e.to_string())?;
     let configured = !email.trim().is_empty()
         && password.as_deref().map(|p| !p.is_empty()).unwrap_or(false);
     Ok((email.trim().to_string(), password, configured))
@@ -181,7 +186,7 @@ fn get_client(
             return Ok(client.clone());
         }
     }
-    let (email, password, configured) = load_zlib_creds(conn)?;
+    let (email, password, configured) = load_zlib_creds(svc, conn)?;
     if require_credentials && !configured {
         return Err("请先登录 Z-Library 账号".to_string());
     }
@@ -209,7 +214,7 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 
 fn zlib_status(svc: &AppService) -> Result<Value, String> {
     let conn = svc.conn()?;
-    let (email, _password, configured) = load_zlib_creds(&conn)?;
+    let (email, _password, configured) = load_zlib_creds(svc, &conn)?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let (address, source) = match cached_address(&conn)? {
         Some(found) => found,
@@ -261,8 +266,11 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
     apply_format_priority(&client, &settings);
     let result = client.login().map_err(|e| e.to_string())?;
 
-    store::set_secret(&conn, SECRET_ZLIB_EMAIL, &email).map_err(|e| e.to_string())?;
-    store::set_secret(&conn, SECRET_ZLIB_PASSWORD, &password).map_err(|e| e.to_string())?;
+    let key = svc.secret_key_path();
+    store::set_secret_with_key(&conn, &key, SECRET_ZLIB_EMAIL, &email)
+        .map_err(|e| e.to_string())?;
+    store::set_secret_with_key(&conn, &key, SECRET_ZLIB_PASSWORD, &password)
+        .map_err(|e| e.to_string())?;
 
     let used_address = if result.address.trim().is_empty() {
         address
@@ -297,7 +305,7 @@ fn zlib_logout(svc: &AppService) -> Result<Value, String> {
 fn zlib_quota(svc: &AppService) -> Result<Value, String> {
     let conn = svc.conn()?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
-    let (_email, _password, configured) = load_zlib_creds(&conn)?;
+    let (_email, _password, configured) = load_zlib_creds(svc, &conn)?;
     if !configured {
         return Err("还没保存 Z-Library 账号，请先登录".to_string());
     }

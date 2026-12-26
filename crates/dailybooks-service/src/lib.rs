@@ -220,6 +220,11 @@ impl AppService {
         self.data_home.clone()
     }
 
+    /// 机密密钥文件路径（与数据目录绑定，不依赖进程环境变量）。
+    pub(crate) fn secret_key_path(&self) -> PathBuf {
+        self.data_home.join("secret.key")
+    }
+
     pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
     }

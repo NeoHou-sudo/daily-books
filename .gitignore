@@ -2,7 +2,8 @@
 archive/
 
 # ---- 运行数据（绝不可提交） ----
-data/
+# 只忽略仓库根目录的 data/；源码里的 lib/data/ 之类必须入库
+/data/
 *.db
 *.sqlite
 *.sqlite3

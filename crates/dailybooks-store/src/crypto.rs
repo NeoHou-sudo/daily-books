@@ -164,10 +164,25 @@ pub fn encrypt_raw(plaintext: &str) -> StoreResult<Vec<u8>> {
     encrypt_raw_with_key(&key, plaintext)
 }
 
+/// 用指定路径的密钥加密（服务层按自己的数据目录传密钥路径，不依赖进程环境变量）。
+pub fn encrypt_with_key_path(plaintext: &str, key_path: &Path) -> StoreResult<Vec<u8>> {
+    let key = load_or_create_key(key_path)?;
+    encrypt_raw_with_key(&key, plaintext)
+}
+
+/// 用指定路径的密钥解密（不会凭空生成新密钥）。
+pub fn decrypt_with_key_path(token: &[u8], key_path: &Path) -> StoreResult<String> {
+    let key = load_existing_key_at(key_path)?;
+    decrypt_blob_with_key(&key, token)
+}
+
 /// 仅读取已存在的密钥文件（解密时用，不会凭空生成新密钥）。
 fn load_existing_key() -> StoreResult<[u8; KEY_LEN]> {
-    let path = dailybooks_core::config::key_path();
-    match std::fs::read(&path) {
+    load_existing_key_at(&dailybooks_core::config::key_path())
+}
+
+fn load_existing_key_at(path: &Path) -> StoreResult<[u8; KEY_LEN]> {
+    match std::fs::read(path) {
         Ok(bytes) => {
             dailybooks_core::config::harden(&path);
             parse_key_bytes(&bytes)

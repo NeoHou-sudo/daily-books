@@ -98,8 +98,9 @@ fn backups_dir(svc: &AppService) -> PathBuf {
     svc.data_home().join("backups")
 }
 
-fn webdav_password(conn: &Connection) -> Result<Option<String>, String> {
-    store::get_secret(conn, SECRET_WEBDAV_PASSWORD).map_err(|e| e.to_string())
+fn webdav_password(svc: &AppService, conn: &Connection) -> Result<Option<String>, String> {
+    store::get_secret_with_key(conn, &svc.secret_key_path(), SECRET_WEBDAV_PASSWORD)
+        .map_err(|e| e.to_string())
 }
 
 fn setting_str(settings: &Value, key: &str) -> String {
@@ -135,7 +136,7 @@ fn webdav_view(conn: &Connection) -> Result<Value, String> {
 }
 
 /// 读取并校验 WebDAV 配置（含从 secrets 解出的密码，仅用于本次请求）。
-fn load_webdav_config(conn: &Connection) -> Result<webdav::WebDavConfig, String> {
+fn load_webdav_config(svc: &AppService, conn: &Connection) -> Result<webdav::WebDavConfig, String> {
     let settings = store::load_settings(conn).map_err(|e| e.to_string())?;
     let url = setting_str(&settings, "webdav_url");
     if url.is_empty() {
@@ -144,7 +145,7 @@ fn load_webdav_config(conn: &Connection) -> Result<webdav::WebDavConfig, String>
     let mut cfg = webdav::WebDavConfig {
         url,
         username: setting_str(&settings, "webdav_username"),
-        password: webdav_password(conn)?.unwrap_or_default(),
+        password: webdav_password(svc, conn)?.unwrap_or_default(),
         dir: setting_str(&settings, "webdav_dir"),
     };
     if cfg.dir.is_empty() {
@@ -304,7 +305,7 @@ fn webdav_set(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     // 空串 / 缺省：保留已保存的原密码，避免前端每次保存都清空密码。
     if let Some(password) = get_opt_raw_str(params, "password")?.filter(|p| !p.is_empty()) {
-        store::set_secret(&conn, SECRET_WEBDAV_PASSWORD, &password)
+        store::set_secret_with_key(&conn, &svc.secret_key_path(), SECRET_WEBDAV_PASSWORD, &password)
             .map_err(|e| format!("保存 WebDAV 密码失败：{e}"))?;
     }
 
@@ -326,7 +327,7 @@ fn webdav_set(svc: &AppService, params: &Value) -> Result<Value, String> {
 
 fn webdav_test(svc: &AppService) -> Result<Value, String> {
     let conn = svc.conn()?;
-    let cfg = load_webdav_config(&conn)?;
+    let cfg = load_webdav_config(svc, &conn)?;
     let info = webdav::test(&cfg)?;
     Ok(json!({
         "ok": true,
@@ -339,7 +340,7 @@ fn webdav_test(svc: &AppService) -> Result<Value, String> {
 fn webdav_upload(svc: &AppService, params: &Value) -> Result<Value, String> {
     let manual = get_bool_or(params, "manual", true)?;
     let conn = svc.conn()?;
-    let cfg = load_webdav_config(&conn)?;
+    let cfg = load_webdav_config(svc, &conn)?;
     let data = backup_data(svc)?;
     let db_path = include_db(&conn)?.then(|| svc.db_path().to_path_buf());
     let file = backup::create_local_backup(
@@ -368,7 +369,7 @@ fn webdav_upload(svc: &AppService, params: &Value) -> Result<Value, String> {
 
 fn webdav_download(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
-    let cfg = load_webdav_config(&conn)?;
+    let cfg = load_webdav_config(svc, &conn)?;
     let remote_name = get_opt_str(params, "remote_name")?;
     let name = match remote_name {
         Some(name) if !name.is_empty() => name,
@@ -415,7 +416,7 @@ fn latest_remote_name(cfg: &webdav::WebDavConfig) -> Result<String, String> {
 
 fn webdav_list(svc: &AppService) -> Result<Value, String> {
     let conn = svc.conn()?;
-    let cfg = load_webdav_config(&conn)?;
+    let cfg = load_webdav_config(svc, &conn)?;
     let files = webdav::list(&cfg)?;
     let items: Vec<Value> = files
         .iter()
@@ -649,7 +650,9 @@ mod tests {
         assert_eq!(kept["config"]["has_password"], true);
 
         let conn = svc.conn().unwrap();
-        let stored = store::get_secret(&conn, SECRET_WEBDAV_PASSWORD).unwrap().unwrap();
+        let stored = store::get_secret_with_key(&conn, &svc.secret_key_path(), SECRET_WEBDAV_PASSWORD)
+            .unwrap()
+            .unwrap();
         assert_eq!(stored, "s3cret", "留空应保留原密码");
         drop(conn);
 
