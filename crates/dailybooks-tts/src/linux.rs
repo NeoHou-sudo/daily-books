@@ -492,9 +492,10 @@ mod tests {
     }
 
     #[test]
-    fn espeak_with_explicit_bin_is_unavailable_off_linux_but_stop_is_safe() {
+    fn espeak_with_explicit_bin_availability_follows_os_but_stop_is_safe() {
         let espeak = EspeakBackend::with_bin(Path::new("/usr/bin/espeak"));
-        assert!(!espeak.available());
+        // 显式指定二进制时：Linux 上视为可用，其它系统一律不可用
+        assert_eq!(espeak.available(), cfg!(target_os = "linux"));
         assert!(espeak.stop().is_ok());
         assert!(espeak.prepare().is_ok());
     }
