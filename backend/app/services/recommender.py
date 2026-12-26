@@ -263,7 +263,9 @@ def build_online_candidates(library: list[dict],
         if cat == "其他":
             continue
         seen_rec.add(key)
-        author = clean_author(item.get("author", "")) or AUTHOR_HINTS.get(display_title(raw_title), "")
+        author = clean_author(item.get("author", ""))
+        if not author or author in ("某作者", "佚名", "未知作者"):
+            author = AUTHOR_HINTS.get(display_title(raw_title), "")
         score = 3.0 + 2.1 * family_weight(cat)
         zrec.append({
             "title": display_title(raw_title), "raw_title": raw_title, "author": author,
@@ -310,7 +312,8 @@ def build_online_candidates(library: list[dict],
             if key in excluded:
                 continue
             seen_hot.add(key)
-            author = author or AUTHOR_HINTS.get(title, "")
+            if not author or author in ("某作者", "佚名", "未知作者"):
+                author = AUTHOR_HINTS.get(title, "")
             rank_bonus = max(0.0, 0.45 - 0.025 * (raw_rank - 1))
             author_bonus = 0.08 if author and author in known_authors else 0.0
             score = (3.3 + 2.1 * family_weight(cat) + rank_bonus

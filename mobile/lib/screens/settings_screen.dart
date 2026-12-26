@@ -348,7 +348,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ]),
             _card('关于', <Widget>[
-              const Text('每日书单 App 2.1.3', style: TextStyle(fontSize: 14, color: kInk)),
+              const Text('每日书单 App 2.1.4', style: TextStyle(fontSize: 14, color: kInk)),
               const SizedBox(height: 6),
               const Text(
                 '完全本地运行：推荐引擎、多维标签、口味学习、书库检索全部在手机本机计算，不需要电脑或服务器。'
