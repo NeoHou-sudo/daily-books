@@ -17,6 +17,20 @@ import 'reader_screen.dart';
 /// - 数据源：优先 `feed.start` / `feed.next`（Rust 侧 feed 模块实现后自动启用），
 ///   未实现时用 `books.today` → 多轮 `books.reshuffle` 兜底；
 /// - 卡片自身高度固定，操作就地改状态，不重排、不丢滚动位置。
+/// 追加去重：只保留 [existing] 里还没有的 [incoming]（按书名）。
+///
+/// 同一批里自己重复的也只保留第一条。返回实际要追加的卡片。
+List<FeedItem> appendUniqueFeedItems(List<FeedItem> existing, List<FeedItem> incoming) {
+  final Set<String> seen = <String>{for (final FeedItem c in existing) c.title.trim()};
+  final List<FeedItem> out = <FeedItem>[];
+  for (final FeedItem item in incoming) {
+    final String key = item.title.trim();
+    if (key.isEmpty) continue;
+    if (seen.add(key)) out.add(item);
+  }
+  return out;
+}
+
 class FeedScreen extends StatefulWidget {
   const FeedScreen({super.key, this.bridge, this.onOpenShelf});
 
@@ -176,8 +190,16 @@ class _FeedScreenState extends State<FeedScreen> {
       if (!_exhausted) setState(() => _exhausted = true);
       return;
     }
+    // 同一次浏览内按书名去重：兜底链每一轮 reshuffle 都是从同一候选池抽，
+    // 不去重的话滑着滑着就会出现同一本书。
+    final List<FeedItem> fresh = appendUniqueFeedItems(_cards, items);
+    if (fresh.isEmpty) {
+      if (!_exhausted) setState(() => _exhausted = true);
+      return;
+    }
     final int start = _cards.length;
-    _cards.addAll(items);
+    _cards.addAll(fresh);
+    items = fresh;
     for (int i = 0; i < items.length; i++) {
       // 贪心均衡：放进较短的一列。
       final bool toLeft = _columnHeight(0) <= _columnHeight(1);
