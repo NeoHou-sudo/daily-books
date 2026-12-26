@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import threading
 import time
@@ -35,6 +36,22 @@ def _trim_locked() -> None:
         del _jobs[job_id]
 
 
+TRANSIENT_ERROR = re.compile(
+    r"Timeout|timed out|ERR_|net::|Target closed|browser has been closed|超时|断开|导航|异常页面|反爬|0 条结果",
+    re.I,
+)
+
+
+def _regenerate_after_downloads() -> None:
+    """下载成功后自动重算今日书单：刚下载的书立即从推荐里剔除。"""
+    try:
+        from ..services import recommender
+
+        recommender.generate()
+    except Exception:  # noqa: BLE001 - 重算失败不影响下载结果
+        log.exception("下载完成后重算今日书单失败")
+
+
 def _run(job_id: str, titles: list[str], prefer: str) -> None:
     global _current
     client = zlib_client.get_client()
@@ -46,6 +63,23 @@ def _run(job_id: str, titles: list[str], prefer: str) -> None:
             except Exception as exc:  # noqa: BLE001 - 单本失败不影响整批
                 result = {"ok": False, "title": title,
                           "error": f"{type(exc).__name__}: {exc}"}
+            if not isinstance(result, dict):
+                result = {"ok": False, "title": title, "error": "下载器返回异常"}
+            # 结果里的 title 是 Z-Library 实际书名（常与请求书名不同，如
+            # 「思考, 快与慢 = Thinking, Fast and Slow」），必须带上请求书名，
+            # 否则前端按 title 对不上行，会把已经下载成功的书误报成「没有返回结果」。
+            result["requested_title"] = title
+            if not result.get("ok") and TRANSIENT_ERROR.search(str(result.get("error") or "")):
+                time.sleep(1.5)
+                try:
+                    retry = client.download_best(title, prefer=prefer)
+                except Exception as exc:  # noqa: BLE001
+                    retry = {"ok": False, "title": title,
+                             "error": f"{type(exc).__name__}: {exc}"}
+                if isinstance(retry, dict):
+                    retry["requested_title"] = title
+                    retry["retried"] = True
+                    result = retry
             if result.get("ok"):
                 ok_count += 1
                 try:
@@ -61,6 +95,9 @@ def _run(job_id: str, titles: list[str], prefer: str) -> None:
                 job["results"].append(result)
                 job["finished"] = len(job["results"])
             _record(result, job_id)
+        # 先重算书单再标 done，保证前端收到 done 后重新拉取时已不含刚下载的书
+        if ok_count > 0:
+            _regenerate_after_downloads()
         with _lock:
             job = _jobs.get(job_id)
             if job is not None:

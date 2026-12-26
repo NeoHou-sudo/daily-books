@@ -98,3 +98,35 @@ def test_submit_never_opens_browser_to_read_quota(auth_client, fake_download, mo
     body = r.json()
     assert body["remaining"] == 8
     assert _wait(body["job_id"], auth_client)["state"] == "done"
+
+
+def test_result_keeps_requested_title_when_actual_book_name_differs(auth_client, fake_download, monkeypatch):
+    """实际书名带副标题/套装名时，结果也要带 requested_title，前端才不会再误报失败。"""
+    from app.api import download as download_api
+
+    class RenamedClient:
+        def download_best(self, title, dest=None, prefer="epub"):
+            return {"ok": True, "title": "思考, 快与慢 = Thinking, Fast and Slow",
+                    "file": "/tmp/thinking.epub", "ext": "epub", "rating": 5.0, "size": 100}
+
+    monkeypatch.setattr(download_api.zlib_client, "get_client", lambda: RenamedClient())
+    monkeypatch.setattr(download_api, "_regenerate_after_downloads", lambda: None)
+    body = auth_client.post("/api/download", json={"titles": ["思考，快与慢"]}).json()
+    result = _wait(body["job_id"], auth_client)
+    assert result["state"] == "done"
+    item = result["results"][0]
+    assert item["ok"] is True
+    assert item["title"].startswith("思考, 快与慢")
+    assert item["requested_title"] == "思考，快与慢"
+
+
+def test_successful_download_triggers_list_regeneration(auth_client, fake_download, monkeypatch):
+    """下载成功完成后要重算今日书单，刚下载的书不能继续留在推荐里。"""
+    from app.api import download as download_api
+
+    calls = []
+    monkeypatch.setattr(download_api, "_regenerate_after_downloads", lambda: calls.append("regen"))
+    body = auth_client.post("/api/download", json={"titles": ["好书A"]}).json()
+    result = _wait(body["job_id"], auth_client)
+    assert result["state"] == "done"
+    assert calls == ["regen"]

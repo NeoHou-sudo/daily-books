@@ -191,3 +191,14 @@
 - 最近一次同步状态在 `door_state["library_sync"]`：
   `{ok, started_at, finished_at, library, downloads, count, skipped, error}`。
 - 测试环境可用 `DAILY_BOOKS_NO_AUTO_SYNC=1` 关闭启动同步。
+
+## 推荐偏好与刷新（v2.1.3）
+
+- 设置项 `preferred_families`（字符串数组，默认 `[]`）：明确偏好的家族键，
+  可选 `webnovel`（男频网文）/`suspense`/`psychology`/`history`/`literature`/
+  `scifi`/`business`/`learning`。偏好的家族权重 ×2.2 且不会被历史 dislike 压到 1.0 以下；
+  搜索词优先该方向。本机设为 `["webnovel"]`。
+- `POST /api/books/refresh` 与 `POST /api/books/reshuffle`：重新选一批并避开当前书单
+  所有 key（刷新按钮 / 换一批）；返回 `{ok, day, count, books}`。
+- 下载任务 `POST /api/download` 返回的每条 result 增加 `requested_title`（用户请求的
+  书名），`title` 仍是 Z-Library 实际书名；结果成功后会先重算今日书单再标记 done。

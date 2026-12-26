@@ -456,10 +456,10 @@
         '</div>' +
         '<div class="feedback" aria-label="口味反馈">' +
         '<button class="fb-btn" type="button" data-verdict="like" data-title="' + esc(title) +
-        '" data-family="' + esc(book.category || '') + '" title="喜欢这本书，下次多推同类">' +
+        '" data-family="' + esc(book.family || book.category || '') + '" title="喜欢这本书，下次多推同类">' +
         '<span class="fb-ico" aria-hidden="true">👍</span><span>喜欢</span></button>' +
         '<button class="fb-btn" type="button" data-verdict="dislike" data-title="' + esc(title) +
-        '" data-family="' + esc(book.category || '') + '" title="不感兴趣，下次不再推荐这本">' +
+        '" data-family="' + esc(book.family || book.category || '') + '" title="不感兴趣，下次不再推荐这本">' +
         '<span class="fb-ico" aria-hidden="true">🚫</span><span>不感兴趣</span></button>' +
         '</div></li>';
     }
@@ -669,9 +669,12 @@
       const done = new Set();
       results.forEach(result => {
         if (!result) return;
-        const row = pick.rows.get(result.title);
+        // 服务端 result.title 是 Z-Library 实际书名（可能带副标题/套装名），
+        // 行是按用户请求的书名 key 的；必须优先用 requested_title 对齐。
+        const key = result.requested_title || result.title;
+        const row = pick.rows.get(key);
         if (!row) return;
-        done.add(result.title);
+        done.add(key);
         if (result.ok) {
           const bits = ['已保存'];
           if (result.ext) bits.push(String(result.ext).toUpperCase());
@@ -710,7 +713,7 @@
       const badList = [];
 
       pick.titles.forEach(title => {
-        const hits = results.filter(result => result && result.title === title);
+        const hits = results.filter(result => result && (result.requested_title || result.title) === title);
         const hit = hits.length ? hits[hits.length - 1] : null;
         if (hit && hit.ok) {
           okList.push(hit);
@@ -736,12 +739,14 @@
       else toast('下载完成，成功 ' + okList.length + ' 本', 'ok');
 
       okList.forEach(result => {
-        const row = pick.rows.get(result.title);
+        const row = pick.rows.get(result.requested_title || result.title);
         const box = row ? $('.pick-box', row) : null;
         if (box) box.checked = false;
       });
       syncPick();
       loadQuota();
+      // 下载成功后服务端已重算今日书单（刚下载的书会被剔除），自动刷新列表
+      if (okList.length) setTimeout(() => { loadBooks(); }, 1200);
     }
 
     async function pollJob() {
@@ -884,6 +889,8 @@
 
     const shuffle = $('#pick-shuffle');
     if (shuffle) shuffle.addEventListener('click', onShuffle);
+    const refreshBtn = $('#pick-refresh');
+    if (refreshBtn) refreshBtn.addEventListener('click', onRefreshList);
 
     loadTheme();
     loadQuota();
@@ -912,22 +919,34 @@
     goLogin
   };
 
-  async function onShuffle() {
-    const btn = $('#pick-shuffle');
+  async function refreshList(btn, busyLabel, url, okToast, failPrefix) {
     if (!btn || btn.disabled) return;
     const label = btn.textContent;
     btn.disabled = true;
-    btn.textContent = '换一批中…';
+    btn.textContent = busyLabel;
     try {
-      const data = await api('/api/books/reshuffle', { method: 'POST', body: {} });
+      const data = await api(url, { method: 'POST', body: {} });
       renderBooks(data);
-      toast('已从候选池换一批');
-  } catch (error) {
-      toast('换一批失败：' + error.message, 'error');
-  } finally {
+      loadQuota();
+      toast(okToast + '（' + (data.count || (data.books || []).length) + ' 本）');
+    } catch (error) {
+      toast(failPrefix + error.message, 'error');
+    } finally {
       btn.disabled = false;
       btn.textContent = label;
+    }
   }
+
+  function onShuffle() {
+    const btn = $('#pick-shuffle');
+    if (!btn || btn.disabled) return;
+    refreshList(btn, '换一批中…', '/api/books/reshuffle', '已换一批新书', '换一批失败：');
+  }
+
+  function onRefreshList() {
+    const btn = $('#pick-refresh');
+    if (!btn || btn.disabled) return;
+    refreshList(btn, '刷新推荐中…', '/api/books/refresh', '推荐已重新计算', '刷新推荐失败：');
   }
 
   if (document.readyState === 'loading') {

@@ -80,6 +80,16 @@ def _scrape_work(page) -> tuple[list[dict], list[dict], str]:
     while time.time() < deadline:
         if "/profile/" in page.url:
             break
+        try:
+            from urllib.parse import urlparse
+
+            host = (urlparse(page.url).hostname or "").lower()
+            if host and not any(tag in host for tag in ("z-lib", "z-library", "1lib", "libb", "zlibrary")):
+                raise RuntimeError(f"Z-Library 跳转到异常页面，可能触发反爬校验：{host}")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         time.sleep(1.0)
     if "/profile/" not in page.url:
         raise RuntimeError(f"登录态无效，没有跳到个人页（当前 {page.url[:80]}）")
@@ -225,13 +235,17 @@ def _warm_search_and_regenerate(state: dict[str, Any], phase: str) -> None:
     try:
         from . import feedback
 
+        preferred = recommender.preferred_families()
         keywords = recommender.search_keywords(
             [str(r.get("title") or "") for r in catalog.library_rows()],
             liked_authors=feedback.liked_authors(),
+            wanted_families=preferred or None,
             limit=recommender.SEARCH_MAX_QUERIES,
         )
+        focus = [word for fam in preferred for word in recommender.SEARCH_GENRES.get(fam, ())]
+        keywords = list(dict.fromkeys([*focus, *keywords]))[:12]
         warmed = recommender.warm_search_cache(
-            keywords, day=state.get("day") or recommender._today()
+            keywords, day=state.get("day") or recommender._today(), limit=12
         )
         state[f"warm_search_{phase}"] = warmed
         if warmed.get("searched"):

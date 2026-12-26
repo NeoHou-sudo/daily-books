@@ -18,6 +18,29 @@ from ..db import connect
 VALID_VERDICTS = {"like", "dislike"}
 BIAS_MIN = 0.5
 BIAS_MAX = 1.8
+FAMILY_KEYS = frozenset({
+    "webnovel", "suspense", "psychology", "history", "literature",
+    "learning", "business", "scifi",
+})
+
+
+def normalize_family(raw: str) -> str:
+    """把前端传来的家族键 / 中文分类（「经典文学」「历史社科」）统一成 family 键。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text in FAMILY_KEYS:
+        return text
+    try:
+        from .taxonomy import FAMILY_OF_CATEGORY, family_of, primary_category
+
+        if text in FAMILY_OF_CATEGORY:
+            fam = family_of(text)
+        else:
+            fam = family_of(primary_category(text))
+        return fam if fam in FAMILY_KEYS else ""
+    except Exception:
+        return ""
 
 
 def set_feedback(title: str, verdict: str, family: str = "", title_key: str = "") -> dict:
@@ -29,6 +52,20 @@ def set_feedback(title: str, verdict: str, family: str = "", title_key: str = ""
     key = title_key or core_key(title)
     if not key:
         raise ValueError("书名不能为空")
+    family = normalize_family(family)
+    if not family:
+        # 前端可能只传中文分类或没传：从书库/书单里查这本书的分类再归一化
+        try:
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT category FROM catalog_books WHERE title = ? LIMIT 1", (title,)
+                ).fetchone()
+            if row and row["category"]:
+                family = normalize_family(row["category"])
+        except Exception:
+            pass
+    if not family:
+        family = normalize_family(title)
     with connect() as conn:
         conn.execute(
             "INSERT INTO feedback(title_key, title, verdict, family, created_at) "
@@ -69,12 +106,29 @@ def family_bias() -> dict[str, float]:
     """
     with connect() as conn:
         rows = conn.execute(
-            "SELECT family, verdict, COUNT(*) AS n FROM feedback "
-            "WHERE family != '' GROUP BY family, verdict").fetchall()
-    bias: dict[str, float] = {}
+            "SELECT family, verdict, COUNT(*) AS n FROM feedback GROUP BY family, verdict"
+        ).fetchall()
+        # 老数据的 family 可能是中文分类或空；按书名分类补齐，避免降权/加权失效
+        if any(not normalize_family(r["family"]) for r in rows):
+            title_rows = conn.execute(
+                "SELECT family, verdict, title FROM feedback"
+            ).fetchall()
+        else:
+            title_rows = []
+    counts: dict[tuple[str, str], int] = {}
     for row in rows:
-        family = row["family"]
-        factor = 1.15 ** row["n"] if row["verdict"] == "like" else 0.8 ** row["n"]
+        fam = normalize_family(row["family"])
+        if fam:
+            counts[(fam, row["verdict"])] = counts.get((fam, row["verdict"]), 0) + int(row["n"])
+    for row in title_rows:
+        if normalize_family(row["family"]):
+            continue
+        fam = normalize_family(row["title"])
+        if fam:
+            counts[(fam, row["verdict"])] = counts.get((fam, row["verdict"]), 0) + 1
+    bias: dict[str, float] = {}
+    for (family, verdict), n in counts.items():
+        factor = 1.15 ** n if verdict == "like" else 0.8 ** n
         bias[family] = bias.get(family, 1.0) * factor
     return {k: max(BIAS_MIN, min(BIAS_MAX, v)) for k, v in bias.items()}
 

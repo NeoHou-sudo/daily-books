@@ -106,3 +106,11 @@ def test_sync_status_roundtrip(clean_db):
     data = library_sync.sync_status()
     assert data["ok"] is True and data["count"] == 30
     assert json.loads(json.dumps(data)) == data
+
+
+def test_boxed_set_download_excludes_contained_single_book(clean_db):
+    """下载了包含单本的套装，推荐里也不能再出现其中单本（如《如首无作祟之物》）。"""
+    _add_download("三津田信三经典推理小说集（套装共四册）包括如首无作祟之物、如水魑沉没之物", ok=1)
+    owned = recommender.owned_keys([], catalog.download_rows())
+    assert recommender.is_owned("如首无作祟之物", owned) is True
+    assert recommender.is_owned("钟表馆事件", owned) is False

@@ -25,7 +25,7 @@ def refresh(payload: BookRefreshPayload | None = None) -> dict:
     count = payload.count if payload else None
     if count is None:
         count = int(config.load_settings().get("book_count") or 10)
-    data = recommender.generate(count)
+    data = recommender.refresh(count)
     books = book_content.attach(data["books"])
     return {"ok": True, "day": data["day"], "count": data["count"], "books": books}
 

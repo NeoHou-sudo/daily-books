@@ -106,6 +106,8 @@ DEFAULTS: dict = {
     "format_priority": ["epub", "azw3", "mobi", "pdf", "fb2", "rtf", "docx", "txt"],
     "format_disabled": [],     # 后台关掉的格式，顺序仍保留但不再参与挑选
     "explore_ratio": 0.2,      # 留给非主力方向的坑位比例，避免书单总是同一类
+    # 明确偏好的家族（如 ["webnovel"] 男频网文）：权重乘 2.2 且优先按这些方向搜索候选
+    "preferred_families": [],
     # 点「不感兴趣」后是否立刻从候选池补一本上来。
     # 关掉后书单会变少，需要手动点「换一批」才补齐。
     "auto_refill": True,

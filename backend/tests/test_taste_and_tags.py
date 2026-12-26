@@ -159,6 +159,15 @@ def test_reshuffle_changes_the_list(seeded_with_pool):
     assert first != second or len(first) < 2
 
 
+def test_refresh_replaces_current_titles(seeded_with_pool):
+    r = seeded_with_pool
+    first = {b["title"] for b in r.generate(5)["books"]}
+    refreshed = r.refresh(5)
+    second = {b["title"] for b in refreshed["books"]}
+    assert second, "刷新推荐不能返回空书单"
+    assert first.isdisjoint(second), "刷新推荐后不应还是当前这批书"
+
+
 def test_refill_after_dislike_keeps_count(seeded_with_pool):
     """踩掉一本要立刻补一本上来，书单数量不能掉。"""
     from app.services import feedback

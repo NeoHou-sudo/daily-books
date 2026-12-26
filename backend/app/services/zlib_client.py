@@ -558,10 +558,25 @@ class ZlibClient:
         def work(page):
             base = base_url()
             q = urllib.parse.quote(title, safe="")
-            page.goto(f"{base}/s/{q}?", timeout=120000, wait_until="domcontentloaded")
-            # 搜索页同样可能先弹 503 的浏览器校验页，校验通过后才渲染结果；
-            # 旧代码只等 25 秒，常直接超时当「没搜到」。这里轮询到出现结果卡片，
-            # 或页面已正常加载且确定无结果再返回 []。
+            last_error: Exception | None = None
+            for attempt in range(2):
+                try:
+                    page.goto(f"{base}/s/{q}?", timeout=90000, wait_until="domcontentloaded")
+                    last_error = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    if attempt == 0:
+                        time.sleep(2.0)
+            if last_error is not None:
+                raise last_error
+            # Z-Library 反爬有时会把页面跳到不相干的域名（如 zh.fuckanthropic.ru），
+            # 这种页面没有 z-bookcard；必须报错触发上层重试，而不是误判成「0 条结果」。
+            host = (urllib.parse.urlparse(page.url).hostname or "").lower()
+            if not any(tag in host for tag in ("z-lib", "z-library", "1lib", "libb", "zlibrary")):
+                raise RuntimeError(f"Z-Library 跳转到异常页面（可能触发反爬校验）：{host}")
+            # 搜索页可能先弹 503 的浏览器校验页，校验通过后才渲染结果；
+            # 轮询到出现结果卡片，或页面正常加载且确定无结果再返回 []。
             deadline = time.time() + 100
             empty_since: float | None = None
             while time.time() < deadline:
@@ -581,7 +596,7 @@ class ZlibClient:
                 time.sleep(0.8)
             return []
 
-        return self.session.run(work, timeout=150)
+        return self.session.run(work, timeout=260)
 
     def find_best(self, title: str, prefer: str = "epub") -> dict | None:
         cards = self.search(title)

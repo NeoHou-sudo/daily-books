@@ -30,7 +30,7 @@ HIDDEN_CATEGORIES: frozenset[str] = frozenset({"成人向加料"})
 # 标题里的（略）用词：任何候选先过滤一遍。
 ADULT_WORDS = re.compile(
     r"（略）|绿帽|调教|淫|偷香|艳情|欲望传说|女神攻略|出卖女神|如影逐形|性能力|八改版|"
-    r"九流术士|娱乐春秋|邪门歪道系统|色无戒|情妇|高H|NP"
+    r"九流术士|娱乐春秋|邪门歪道系统|色无戒|情妇|高H|NP|NTL"
 )
 # 杂志/教材/合订本等不适合放进每日书单的极端词。
 HOT_BANNED = re.compile(

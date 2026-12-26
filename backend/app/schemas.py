@@ -23,6 +23,7 @@ class SettingsPayload(BaseModel):
     format_priority: list[str] | None = None
     format_disabled: list[str] | None = None
     explore_ratio: float | None = Field(default=None, ge=0.0, le=0.5)
+    preferred_families: list[str] | None = None
     auto_refill: bool | None = None
     content_auto_enrich: bool | None = None
     startup_sync: bool | None = None

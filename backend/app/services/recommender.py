@@ -79,14 +79,45 @@ COUNT_MIN, COUNT_MAX = 1, 50
 
 # 定向搜索：关键词按偏好家族分组（书库口味 + Z-Library 搜索补候选）。
 SEARCH_GENRES: dict[str, tuple[str, ...]] = {
-    "webnovel": ("无限流", "玄幻", "都市", "重生", "系统流", "高武",
-                 "仙侠", "无限游戏", "诸天", "热血", "官场"),
+    # 男频网文优先搜索词：把玄幻/仙侠/都市/系统流等放在前面；「无限流」在
+    # Z-Library 的结果大量是耽美/女频，且用户已连续踩过 4 本，不再作为默认方向。
+    "webnovel": ("玄幻", "仙侠", "修真", "修仙", "网游", "末世"),
     "suspense": ("盗墓", "悬疑", "克苏鲁"),
     "psychology": ("心理学",),
     "history": ("历史",),
     "literature": ("文学",),
     "scifi": ("科幻",),
 }
+# 明确是男频网文方向的搜索词：结果里书名不一定带「玄幻/仙侠」等字样（如《武动乾坤》
+# 《凡人修仙传》），按书名规则会归到「其他」；这种词下的结果必须按 男频网文 信任分类，
+# 否则整个男频方向永远没有候选。
+# 只有这些词在 Z-Library 的搜索结果基本确定是男频小说（玄幻/仙侠），书名的
+# 分类兜底可以信任；「高武/都市/系统流」等词会搜出《高宗武回忆录》《高等数学》，
+# 或大量非小说/女频内容，不信任。
+WEBNOVEL_QUERY_KEYWORDS = frozenset({"玄幻", "仙侠", "修真", "修仙"})
+# Z-Library 搜索「仙侠」等词会混入女频言情/耽美；偏好男频时过滤这些作者与标题
+FEMALE_WEBNOVEL_AUTHORS = frozenset({
+    "九鹭非香", "归鸿落雪", "妾在山阳", "随宇而安", "墨书白", "白鹭成双", "十四郎",
+    "匪我思存", "桐华", "辛夷坞", "顾漫", "吱吱", "关心则乱", "希行", "蒋胜男",
+    "蓝色狮", "一度君华", "蜀客", "月出云", "青青谁笑", "电线", "耳雅", "颜凉雨",
+    "巫哲", "木苏里", "墨香铜臭", "淮上", "水千丞", "唐七公子", "明月珰", "玖月晞",
+    "丁墨", "尾鱼", "青丘千夜", "壶鱼辣椒", "桑沃", "条纹花瓶", "居一木", "骑鲸南去",
+    "阿辞姑娘", "青竹叶", "千山茶客", "笑佳人",
+})
+FEMALE_WEBNOVEL_TITLE = re.compile(
+    r"嫡女|庶女|王妃|皇后|宠妃|娘娘|贵妃|世子妃|公主|娇妻|甜宠|虐恋|先婚后爱|"
+    r"豪门|千金|白月光|替身|女配|炮灰|宅斗|宫斗|穿成|穿书|快穿|嫡嫁|医女|毒妃|"
+    r"表妹|小娘子|将军夫人|首辅家的|摄政王|凤归|宫墙柳|折腰|将门毒后|夫人|女将星|守寡后|重生之"
+)
+
+
+def _looks_female_oriented(title: str, author: str, keyword: str) -> bool:
+    """男频方向搜索时，过滤明显女频/言情/耽美结果（作者名单 + 标题特征）。"""
+    if keyword not in SEARCH_GENRES.get("webnovel", ()):
+        return False
+    if author and any(name in author for name in FEMALE_WEBNOVEL_AUTHORS):
+        return True
+    return bool(FEMALE_WEBNOVEL_TITLE.search(title or ""))
 # 每次生成最多搜几个词：Z-Library 搜索要起浏览器，一次约 5 秒，必须限量。
 SEARCH_MAX_QUERIES = 6
 # 搜索结果缓存可跨天复用（不要求同一天）：书架变化很慢，7 天内都算有效。
@@ -166,6 +197,12 @@ def owned_keys(library: list[dict], downloads: list[dict]) -> set[str]:
         key = core_key(title)
         if key:
             keys.add(key)
+        # 套装/合集实际书名（如「三津田信三经典推理小说集（套装共四册）…包括如首无作祟之物…」）
+        # 的 core_key 会截掉括号内容；把原始书名也放进 owned，is_owned 的子串匹配
+        # 才能识别「用户下载的套装里包含推荐的单本《如首无作祟之物》」。
+        raw = clean_text(title)
+        if raw and raw != key:
+            keys.add(raw)
         # 「毛泽东选集（1-7卷…）」这类套装的不同写法：再按冒号前的主名收一次
         root_key = core_key(re.split(r"[:：]", clean_text(title))[0])
         if len(root_key) >= 3:
@@ -263,6 +300,8 @@ def build_online_candidates(library: list[dict],
             if author and any(name in author for name in COLLECTION_AUTHORS):
                 continue
             cat = primary_category(category_title(raw_title))
+            if cat == "其他" and query in WEBNOVEL_QUERY_KEYWORDS:
+                cat = "男频网文"
             if cat not in allowed:
                 continue
             key = core_key(raw_title)
@@ -477,8 +516,9 @@ def warm_search_cache(keywords: list[str], day: str | None = None,
         try:
             cards = searcher(keyword) or []
         except Exception as exc:  # noqa: BLE001
-            log.info("预热搜索「%s」失败：%s", keyword, exc)
-            cards = []
+            # 失败（反爬跳转/超时）不能写空缓存：否则 7 天内都会误以为该词没结果
+            log.info("预热搜索「%s」失败，不写缓存：%s", keyword, exc)
+            continue
         _search_cache_put(keyword, day, cards)
         searched += 1
     return {"searched": searched, "cached": cached}
@@ -510,7 +550,11 @@ def _card_to_candidate(card: dict, keyword: str, rank: int,
     if not key or key in excluded or key in known_keys:
         return None
     cat = primary_category(category_title(raw_title))
+    if cat == "其他" and keyword in WEBNOVEL_QUERY_KEYWORDS:
+        cat = "男频网文"
     if cat == "其他" or family_of(cat) == "other":
+        return None
+    if _looks_female_oriented(title, author, keyword):
         return None
     score = (3.2 + 2.1 * family_weight(cat)
              + max(0.0, 0.3 - 0.02 * (rank - 1))
@@ -848,18 +892,44 @@ def adjusted_score(item: dict, day: str, history: dict[str, list[str]]) -> float
 # ------------------------------------------------------------------ 配额（按偏好家族）
 
 
-def family_weights(bias: dict[str, float] | None = None) -> dict[str, float]:
-    """每个偏好家族的有效权重 = 书库口味占比 × 用户反馈偏置。
+PREFERRED_FAMILY_BOOST = 2.2
+
+
+def preferred_families() -> list[str]:
+    """读取用户明确偏好的家族（设置 `preferred_families`，如 ["webnovel"]）。"""
+    try:
+        raw = config.load_settings().get("preferred_families") or []
+    except Exception:
+        raw = []
+    if not isinstance(raw, (list, tuple)):
+        raw = [raw]
+    out: list[str] = []
+    for item in raw:
+        fam = str(item or "").strip()
+        if fam in FAMILY_ORDER and fam not in out:
+            out.append(fam)
+    return out
+
+
+def family_weights(bias: dict[str, float] | None = None,
+                   preferred: list[str] | set[str] | None = None) -> dict[str, float]:
+    """每个偏好家族的有效权重 = 书库口味占比 × 用户反馈偏置 × 明确偏好加成。
 
     `bias` 来自 `feedback.family_bias()`（范围 0.5–1.8，默认 1.0）。
+    明确偏好（`preferred_families`，如男频网文）至少按 1.0 计，再乘 2.2，
+    不会因为用户之前随手点过几本同类「不感兴趣」就被压回去。
     """
     bias = bias or {}
+    preferred_set = set(preferred) if preferred is not None else set(preferred_families())
     weights = {}
     for family in FAMILY_ORDER:
         base = float(INTEREST_WEIGHTS.get(family, 0.0))
         if base <= 0:
             continue
-        weights[family] = base * float(bias.get(family, 1.0) or 1.0)
+        b = float(bias.get(family, 1.0) or 1.0)
+        if family in preferred_set:
+            b = max(b, 1.0) * PREFERRED_FAMILY_BOOST
+        weights[family] = base * b
     return weights
 
 
@@ -1327,7 +1397,8 @@ def _candidate_ratings(item: dict, douban_pool: list[dict] | None = None) -> lis
 
 
 def build_with_pool(count: int = 10,
-                    allow_network: bool = False) -> tuple[list[dict], list[dict]]:
+                    allow_network: bool = False,
+                    avoid_keys: set[str] | None = None) -> tuple[list[dict], list[dict]]:
     """返回 (今日书单, 候选池)。
 
     候选池是「比书单多好几倍」的已打分候选，用来支撑：
@@ -1344,9 +1415,13 @@ def build_with_pool(count: int = 10,
     downloads = catalog.download_rows()
 
     owned = owned_keys(library, downloads)
-    excluded = feedback.disliked_keys()
+    excluded = set(feedback.disliked_keys()) | set(avoid_keys or ())
+    preferred = preferred_families()
     bias = feedback.family_bias()
-    weights = family_weights(bias)
+    # 明确偏好的方向不受历史少量误点降权影响
+    for fam in preferred:
+        bias[fam] = max(float(bias.get(fam, 1.0) or 1.0), 1.0)
+    weights = family_weights(bias, preferred)
 
     zrec, zhot = build_online_candidates(
         library,
@@ -1367,11 +1442,18 @@ def build_with_pool(count: int = 10,
         key=lambda family: -(quota[family] - supplied[family]),
     )
     if gaps:
+        wanted = list(gaps)
+        for fam in preferred:
+            if fam not in wanted:
+                wanted.insert(0, fam)
         keywords = search_keywords(
             [str(row.get("title") or "") for row in library],
             liked_authors=feedback.liked_authors(),
-            wanted_families=gaps,
+            wanted_families=wanted,
         )
+        # 明确偏好（男频网文）的搜索词优先排满：无限流/玄幻/都市/重生/系统流/高武/仙侠…
+        focus = [word for fam in preferred for word in SEARCH_GENRES.get(fam, ())]
+        keywords = list(dict.fromkeys([*focus, *keywords]))
         extra = build_search_candidates(
             keywords, owned, excluded=excluded,
             known_keys={item["key"] for item in personalized}, day=day,
@@ -1418,18 +1500,27 @@ def build_candidates(count: int = 10) -> list[dict]:
     return books
 
 
-def generate(count: int | None = None) -> dict:
+def generate(count: int | None = None, avoid_current: bool = False) -> dict:
     """生成并保存当天的书单。
 
     `count` 为 None 时用 `settings.book_count`。返回
     `{"day": "YYYY-MM-DD", "count": n, "books": [Book]}`。
+    `avoid_current=True` 时避开当天当前书单里的书（用于「刷新推荐」换一批）。
     """
     started = time.perf_counter()
     if count is None:
         count = int(config.load_settings().get("book_count") or 10)
     want = max(COUNT_MIN, min(COUNT_MAX, int(count)))
+    avoid: set[str] | None = None
+    if avoid_current:
+        current = get_booklist(_today()) or {}
+        avoid = {
+            str(b.get("key") or core_key(str(b.get("title") or "")))
+            for b in (current.get("books") or []) if isinstance(b, dict)
+        }
+        avoid.discard("")
     # 热路径 100% 本地：书库/快照/豆瓣缓存/搜索缓存 + 口味采样，纯 CPU 计算。
-    books, pool = build_with_pool(want, allow_network=False)
+    books, pool = build_with_pool(want, allow_network=False, avoid_keys=avoid)
     books = enrich_why(books)
     # 多源评分：只用本地已有数据（豆瓣池 / Z-Library / 豆瓣缓存），不发外网请求。
     try:
@@ -1546,33 +1637,69 @@ def today_booklist(count: int | None = None) -> dict:
     return cached
 
 
-def reshuffle(count: int | None = None) -> dict:
-    """换一批：从候选池里换一组没出现过的书。
+def refresh(count: int | None = None) -> dict:
+    """刷新推荐：重新算一批，**避开当前书单里的所有书**，并尽量换满 count 本。
 
-    已点「喜欢」的书会保留在书单里（用户明确表达过喜好），其余从池子里
-    随机取——随机而不是取 top，是为了让口味模型能探索到新的方向。
+    与 generate 不同：generate 同日重跑通常仍得到高度重合的结果；
+    refresh 把当前书单的 key 临时加入排除集，优先换新书；候选不够时
+    才用当前书单里仍然合规（未下载/未踩/未喜欢过）的书兜底，数量不够
+    时不硬凑。返回新书单并落库，页面点「刷新推荐」或「换一批」都走这里。
     """
     day = _today()
-    data = get_booklist(day)
-    if not data or not data.get("pool"):
-        return generate(count)
+    if count is None:
+        count = int(config.load_settings().get("book_count") or 10)
+    want = max(COUNT_MIN, min(COUNT_MAX, int(count)))
+    # 必须在 generate 覆盖当天书单之前记下旧书单，否则候选不足时兜底拿的是
+    # generate 刚生成的新书，会把 30 本缩成个位数。
+    previous = get_booklist(day) or {}
+    old_books = list(previous.get("books") or [])
+    previous_pool = list(previous.get("pool") or [])
+    result = generate(want, avoid_current=True)
+    books = list(result.get("books") or [])
+    if len(books) < want:
+        old = old_books
+        owned = owned_keys(catalog.library_rows(), catalog.download_rows())
+        disliked = feedback.disliked_keys()
+        preferred = preferred_families()
+        seen = {str(b.get("key") or core_key(str(b.get("title") or ""))) for b in books}
+        extras: list[dict] = []
+        # 候选不足时兜底也先保留偏好方向（男频网文），别把换来的新书都变成非偏好类
+        old_sorted = sorted(old, key=lambda b: 0 if b.get("family") in preferred else 1)
+        for book in old_sorted:
+            if len(books) + len(extras) >= want:
+                break
+            title = str(book.get("title") or "")
+            key = str(book.get("key") or core_key(title))
+            if not key or key in seen or key in disliked:
+                continue
+            # 已下载/已踩的书即便在当前旧书单里也绝不再塞回来
+            if is_owned(title, owned):
+                continue
+            seen.add(key)
+            extras.append(book)
+        if extras:
+            books.extend(enrich_why(extras))
+            if preferred:
+                books.sort(key=lambda b: 0 if b.get("family") in preferred else 1)
+            stored = get_booklist(day) or {}
+            # 池子合并新生成候选与旧池，避免多次刷新后候选越换越少
+            merged_pool = list(stored.get("pool") or result.get("pool") or [])
+            seen_pool = {str(x.get("key") or "") for x in merged_pool}
+            for cand in previous_pool:
+                ck = str(cand.get("key") or "")
+                if ck and ck not in seen_pool:
+                    seen_pool.add(ck)
+                    merged_pool.append(cand)
+            save_booklist(day, books, merged_pool)
+    result["books"] = books
+    result["count"] = len(books)
+    result["day"] = day
+    return result
 
-    want = max(COUNT_MIN, min(COUNT_MAX, int(count or data.get("count") or 10)))
-    pool: list[dict] = data.get("pool") or []
-    liked = {row["title_key"] for row in feedback.list_feedback()
-             if row.get("verdict") == "like"}
 
-    kept = [b for b in data["books"] if b.get("key") and b.get("key") in liked]
-    kept_keys = {b.get("key") for b in kept}
-    candidates = [b for b in pool if b.get("key") not in kept_keys]
-    random.shuffle(candidates)
-
-    picked = (kept + candidates)[:want]
-    if not picked:
-        return {"day": day, "count": 0, "books": []}
-    picked = enrich_why(picked)
-    save_booklist(day, picked, pool)
-    return {"day": day, "count": len(picked), "books": picked}
+def reshuffle(count: int | None = None) -> dict:
+    """换一批（兼容旧接口）：等价于 refresh——换掉当前书单里的书。"""
+    return refresh(count)
 
 
 def refill(day: str | None = None, only_remove: bool = False) -> dict:
