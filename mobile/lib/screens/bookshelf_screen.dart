@@ -1296,7 +1296,8 @@ bool _boolOf(Object? raw) {
 /// 书架里的 `progress` 是 0~100 的百分比（与桌面端一致）；
 /// 在线书没有百分比时按章节数估算。
 double _percentOf(Map<String, dynamic> entry) {
-  final double raw = _doubleOf(entry['progress']).clamp(0.0, 100.0).toDouble();
+  // 库里的 progress 是 0~1 的小数（与桌面端一致），界面按百分比显示。
+  final double raw = (_doubleOf(entry['progress']) * 100).clamp(0.0, 100.0).toDouble();
   if (raw > 0) return raw;
   final String format = _textOf(entry['format']).toLowerCase();
   final int total = _intOf(entry['total_chapters']);

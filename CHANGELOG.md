@@ -36,6 +36,7 @@ v3 起版本号在 `Cargo.toml`（workspace）、`src-tauri/tauri.conf.json`、`
 - 点过「夜间」后再打开书会报「type 'double' is not a subtype of type 'String?'」→
   字号在本机是小数存的，读取时误按字符串读。
 - 点「夜间」没反应 → 浅色背景被误判成夜间。
+- 书架一直显示「已读 0%」→ 阅读进度是 0~1 的小数，界面按 0~100 直接用。
 
 ### 已知问题
 
