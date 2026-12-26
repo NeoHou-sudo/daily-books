@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DailyBooks",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "identifier": "com.neohou.dailybooks",
   "build": {
     "frontendDist": "../desktop"
@@ -16,7 +16,17 @@
         "minWidth": 960,
         "minHeight": 640,
         "resizable": true,
-        "center": true
+        "center": true,
+        "transparent": true,
+        "windowEffects": {
+          "effects": [
+            "underWindowBackground",
+            "sidebar",
+            "mica",
+            "acrylic"
+          ],
+          "state": "followsWindowActiveState"
+        }
       }
     ],
     "security": {

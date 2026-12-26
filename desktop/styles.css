@@ -1603,30 +1603,6 @@ progress::-moz-progress-bar {
   background: var(--accent-softer);
 }
 
-/* 设置页二级导航（分组） */
-.settings-nav-group {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.settings-nav-group + .settings-nav-group {
-  margin-top: 8px;
-  padding-top: 9px;
-  border-top: 1px dashed var(--border);
-}
-.settings-nav-group-label {
-  flex: 0 0 auto;
-  width: 96px;
-  font-size: 11px;
-  letter-spacing: 1.5px;
-  color: var(--muted);
-  font-weight: 600;
-}
-.settings-nav-group .chip {
-  margin-left: 0;
-}
-
 /* 布局 / 视图选项卡 */
 .layout-option {
   border: 1px solid var(--border);
@@ -1701,6 +1677,19 @@ progress::-moz-progress-bar {
   margin-bottom: 16px;
   scroll-margin-top: 78px;
   padding: 18px 20px;
+}
+/* 设置首页的分组入口卡片：整卡可点，进入对应二级页 */
+.settings-group-entry {
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+.settings-group-entry:hover {
+  border-color: rgba(180, 85, 45, 0.4);
+  box-shadow: var(--shadow-card), 0 0 0 2px rgba(180, 85, 45, 0.12);
+  transform: translateY(-1px);
+}
+.settings-group-entry .section-head {
+  margin-bottom: 0;
 }
 .section-head {
   display: flex;

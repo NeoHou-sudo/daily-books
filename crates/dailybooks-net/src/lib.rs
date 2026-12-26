@@ -9,6 +9,7 @@
 //! - `backup` / `webdav`：本地 `.dailybooks-backup.zip` 与 WebDAV 上传/下载
 
 pub mod backup;
+pub mod book_detail;
 pub mod door;
 pub mod douban;
 pub mod http;

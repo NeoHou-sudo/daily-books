@@ -241,6 +241,102 @@ class BookshelfScreenState extends State<BookshelfScreen> {
 
   // ------------------------------------------------------------ 选择与批量
 
+  /// 长按一本书：开源阅读式操作菜单（继续阅读 / 详情 / 删除）。
+  Future<void> _showBookActions(Map<String, dynamic> entry) async {
+    final String title = _textOf(entry['title'], fallback: '未命名');
+    final String author = _textOf(entry['author']);
+    final String? action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: kCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (BuildContext sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: kInk)),
+                  if (author.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(author,
+                          style: TextStyle(fontSize: 12, color: kMuted)),
+                    ),
+                ],
+              ),
+            ),
+            ListTile(
+              leading: Icon(Icons.menu_book_outlined, color: kInk),
+              title: const Text('继续阅读'),
+              onTap: () => Navigator.of(sheet).pop('read'),
+            ),
+            ListTile(
+              leading: Icon(Icons.info_outline, color: kInk),
+              title: const Text('书籍详情'),
+              onTap: () => Navigator.of(sheet).pop('info'),
+            ),
+            ListTile(
+              leading: Icon(Icons.delete_outline, color: kDanger),
+              title: Text('从书架删除', style: TextStyle(color: kDanger)),
+              onTap: () => Navigator.of(sheet).pop('delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'read') {
+      await _openBook(entry);
+    } else if (action == 'info') {
+      await _showBookInfo(entry);
+    } else if (action == 'delete') {
+      await _deleteEntry(entry);
+    }
+  }
+
+  Future<void> _showBookInfo(Map<String, dynamic> entry) async {
+    final String title = _textOf(entry['title'], fallback: '未命名');
+    final String author = _textOf(entry['author']);
+    final String group = _textOf(entry['group']);
+    final String source = _textOf(entry['source_name']);
+    final String file = _textOf(entry['file_path']);
+    final double percent = _percentOf(entry);
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialog) => AlertDialog(
+        title: Text(title, style: const TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            if (author.isNotEmpty) Text('作者：$author'),
+            if (group.isNotEmpty) Text('分组：$group'),
+            if (source.isNotEmpty) Text('来源：$source'),
+            if (file.isNotEmpty) Text('文件：$file', maxLines: 2, overflow: TextOverflow.ellipsis),
+            Text('阅读进度：${percent.toStringAsFixed(0)}%'),
+          ],
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialog).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _enterSelection(int id) {
     if (_selectionMode && _selected.contains(id)) return;
     setState(() {
@@ -913,7 +1009,7 @@ class BookshelfScreenState extends State<BookshelfScreen> {
       final int end = (i + 3 > _items.length) ? _items.length : i + 3;
       rows.add(
         SizedBox(
-          height: 196,
+          height: 214,
           child: ShelfBoard(
             items: _items.sublist(i, end),
             bridge: _bridge,
@@ -925,7 +1021,7 @@ class BookshelfScreenState extends State<BookshelfScreen> {
               }
             },
             onLongPressBook: (Map<String, dynamic> entry) =>
-                _enterSelection(_intOf(entry['id'])),
+                _showBookActions(entry),
             progressOf: _percentOf,
           ),
         ),

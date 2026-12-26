@@ -14,37 +14,72 @@ import {
 } from '../lib/ui.js';
 
 const SECTION_DEFS = [
-  { id: 'feed-layout', icon: '🧭', nav: '推荐页布局', title: '推荐页布局', desc: '推荐图书页的展示方式：瀑布流（错落封面）或经典对称卡片', group: '展示' },
-  { id: 'shelf-view', icon: '📚', nav: '书架视图', title: '书架视图', desc: '书架页的展示方式：iBooks 仿真书架或列表', group: '展示' },
-  { id: 'taste-profile', icon: '🧬', nav: '口味画像', title: '口味画像', desc: '按标签维度汇总的口味偏好，来自历史「喜欢 / 不感兴趣」反馈', group: '展示' },
-  { id: 'recommend', icon: '🎯', nav: '推荐参数', title: '推荐参数', desc: '每日书单本数、探索比例与不感兴趣后的自动补位', group: '推荐' },
-  { id: 'reader', icon: '📖', nav: '阅读与 TTS', title: '阅读与 TTS', desc: '阅读器主题 / 字号 / 行距，以及听书语音、语速与自动下一章', group: '阅读' },
-  { id: 'download', icon: '⬇️', nav: '下载格式', title: '下载与格式', desc: '设置默认下载目录、格式优先级与启用状态', group: '下载' },
-  { id: 'zlib', icon: '📚', nav: 'Z-Library', title: 'Z-Library 账号与入口', desc: '登录账号、查看每日下载额度、刷新入口地址与搜索测试', group: '账号' },
-  { id: 'llm', icon: '🧠', nav: '大模型', title: '大模型', desc: '管理用于补充推荐理由的大模型服务商（OpenAI 兼容 / Anthropic）', group: '账号' },
-  { id: 'mail', icon: '✉️', nav: '邮箱', title: '邮箱与 Magic Email', desc: '配置 SMTP / IMAP 邮箱账号，向 Z-Library 发送 Magic Email 获取最新入口', group: '账号' },
-  { id: 'webdav', icon: '☁️', nav: 'WebDAV', title: 'WebDAV 备份', desc: '配置 WebDAV 远端、测试连接、上传与下载备份', group: '备份' },
-  { id: 'local', icon: '🗂️', nav: '本地备份', title: '本地备份', desc: '立即备份、查看备份列表、恢复与清理过期备份', group: '备份' },
-  { id: 'data', icon: '📦', nav: '导入导出', title: '数据导入导出', desc: '导入书库快照 JSON，或导出完整离线数据包', group: '备份' },
+  { id: 'reader', icon: '📖', nav: '阅读与听书', title: '阅读与听书', desc: '阅读主题 / 正文字号 / 行距，以及听书（TTS）音色、语速与自动下一章', group: 'reader' },
+  { id: 'shelf-view', icon: '📚', nav: '书架样式', title: '书架样式', desc: '书架页的展示方式：iBooks 仿真书架或列表', group: 'reader' },
+  { id: 'zlib', icon: '📚', nav: 'Z-Library', title: 'Z-Library 账号与入口', desc: '登录账号、查看每日下载额度、刷新入口地址与搜索测试', group: 'content' },
+  { id: 'llm', icon: '🧠', nav: '大模型', title: '大模型', desc: '管理用于补充推荐理由的大模型服务商（OpenAI 兼容 / Anthropic）', group: 'content' },
+  { id: 'mail', icon: '✉️', nav: '邮箱', title: '邮箱与 Magic Email', desc: '配置 SMTP / IMAP 邮箱账号，向 Z-Library 发送 Magic Email 获取最新入口', group: 'content' },
+  { id: 'download', icon: '⬇️', nav: '下载格式', title: '下载与格式', desc: '设置默认下载目录、格式优先级与启用状态', group: 'data' },
+  { id: 'recommend', icon: '🎯', nav: '推荐设置', title: '推荐参数', desc: '每日书单本数、探索比例与不感兴趣后的自动补位', group: 'data' },
+  { id: 'taste-profile', icon: '🧬', nav: '口味画像', title: '口味画像', desc: '按标签维度汇总的口味偏好，来自历史「喜欢 / 不感兴趣」反馈', group: 'data' },
+  { id: 'feed-layout', icon: '🧭', nav: '推荐页布局', title: '推荐页布局', desc: '推荐图书页的展示方式：瀑布流（错落封面）或经典对称卡片', group: 'data' },
+  { id: 'data', icon: '📦', nav: '导入导出', title: '数据导入导出', desc: '导入书库快照 JSON，或导出完整离线数据包', group: 'data' },
+  { id: 'local', icon: '🗂️', nav: '本地备份', title: '本地备份', desc: '立即备份、查看备份列表、恢复与清理过期备份', group: 'data' },
+  { id: 'webdav', icon: '☁️', nav: 'WebDAV', title: 'WebDAV 备份', desc: '配置 WebDAV 远端、测试连接、上传与下载备份', group: 'data' },
 ];
 
-/** 设置页二级导航分组（保持 9 个原分区 + 3 个新增分区不丢功能） */
+/** 设置页四个分组：首页只渲染 4 个入口卡片，点击进入对应二级页。 */
 const SETTINGS_GROUPS = [
-  { id: 'display', label: '展示' },
-  { id: 'recommend', label: '推荐与阅读' },
-  { id: 'download', label: '下载' },
-  { id: 'account', label: '账号与服务' },
-  { id: 'backup', label: '备份与数据' },
+  {
+    id: 'reader',
+    icon: '📖',
+    title: '阅读体验',
+    desc: '主题、字号、行距与书架样式，以及听书（TTS）设置。',
+    sections: ['reader', 'shelf-view'],
+  },
+  {
+    id: 'content',
+    icon: '🔑',
+    title: '内容与账号',
+    desc: 'Z-Library 与邮箱账号、大模型服务商，以及线上书库、目录与书源入口。',
+    sections: ['zlib', 'llm', 'mail'],
+  },
+  {
+    id: 'data',
+    icon: '🗄️',
+    title: '数据',
+    desc: '本机数据与导入导出、推荐设置、口味与反馈、备份与 WebDAV。',
+    sections: ['download', 'recommend', 'taste-profile', 'feed-layout', 'data', 'local', 'webdav'],
+  },
+  {
+    id: 'about',
+    icon: 'ℹ️',
+    title: '关于',
+    desc: '版本号与项目仓库。',
+    sections: [],
+  },
 ];
 
-const GROUP_LABEL_OF = {
-  展示: 'display',
-  推荐: 'recommend',
-  阅读: 'recommend',
-  下载: 'download',
-  账号: 'account',
-  备份: 'backup',
-};
+const SECTION_BY_ID = Object.fromEntries(SECTION_DEFS.map((s) => [s.id, s]));
+
+/** 二级子视图：复用现有页面模块（书库目录 / 书源管理），与四个分组页互不干扰。 */
+const SUB_VIEW_DEFS = [
+  { id: 'catalog', title: '书库目录', group: 'content', file: 'pages/catalog.js' },
+  { id: 'sources', title: '书源管理', group: 'content', file: 'pages/sources.js' },
+];
+
+/** 各分组二级页需要真正渲染的分区：首页渲染四个入口卡片，其余分组页不渲染。 */
+function sectionsOfGroup(groupId, groupIndex) {
+  const group = SETTINGS_GROUPS[groupIndex];
+  if (!group) return [];
+  if (groupId === 'about') return [];
+  return (group.sections || []).map((id) => SECTION_BY_ID[id]).filter(Boolean);
+}
+
+function groupTitleOf(groupId) {
+  const group = SETTINGS_GROUPS.find((g) => g.id === groupId);
+  return group ? group.title : '设置';
+}
 
 const FORMAT_META = {
   epub: '通用电子书格式，兼容性最好',
@@ -58,6 +93,9 @@ const FORMAT_META = {
 };
 
 const KNOWN_FORMATS = ['epub', 'azw3', 'mobi', 'pdf', 'fb2', 'rtf', 'docx', 'txt'];
+
+/** 「关于」页的项目仓库地址。 */
+const REPO_URL = 'https://github.com/NeoHou-sudo/daily-books';
 
 function noticeHtml(msg) {
   if (!msg || !msg.text) return '';
@@ -79,18 +117,16 @@ export async function render(container, ctx) {
   const { call } = ctx;
   let alive = true;
 
-  // ---------- 二级视图：书库目录 / 书源管理（复用现有页面模块，不重写业务） ----------
-  // 路径以文档根（index.html 所在目录）为基准，避免 pages/settings.js 内的相对路径变成 pages/pages/…
+  // ---------- 路由：#/settings（首页 4 个分组入口）→ 二级页 #/settings/<group> / #/settings?tab=<子视图> ----------
+  // 文档根（index.html 所在目录）路径基准，避免 pages/settings.js 内的相对路径变成 pages/pages/…
   const base = (globalThis.document?.baseURI || '')
     .replace(/\?[^#]*/, '')
     .replace(/#.*$/, '')
     .replace(/[^/]*$/, '');
-  const SUB_VIEWS = [
-    { id: 'catalog', title: '书库目录', file: `${base}pages/catalog.js` },
-    { id: 'sources', title: '书源管理', file: `${base}pages/sources.js` },
-  ];
+  const SUB_VIEWS = SUB_VIEW_DEFS.map((v) => ({ ...v, file: `${base}${v.file}` }));
 
-  const hash = ctx.params?.get ? ctx.params.get('tab') || '' : String(ctx.params?.tab || '');
+  const hash = String(ctx.params?.get ? ctx.params.get('tab') || '' : ctx.params?.tab || '');
+  const groupIndex = SETTINGS_GROUPS.findIndex((g) => g.id === hash);
   const subView = SUB_VIEWS.find((v) => v.id === hash);
 
   if (subView) {
@@ -100,7 +136,7 @@ export async function render(container, ctx) {
         <header class="page-head">
           <div class="page-head-main">
             <h1 class="page-title">${escapeHtml(subView.title)}</h1>
-            <p class="page-sub">后台设置 · ${escapeHtml(subView.title)}（二级视图）</p>
+            <p class="page-sub">后台设置 · ${escapeHtml(groupTitleOf(subView.group))} · ${escapeHtml(subView.title)}（二级视图）</p>
           </div>
           <div class="page-actions">
             <button type="button" class="btn btn-primary" data-back-settings>返回设置首页</button>
@@ -129,17 +165,33 @@ export async function render(container, ctx) {
     };
   }
 
+  const activeGroup = SETTINGS_GROUPS[groupIndex] || SETTINGS_GROUPS[0];
+  const activeGroupIndex = groupIndex < 0 ? 0 : groupIndex;
+  const groupSections = sectionsOfGroup(activeGroup.id, activeGroupIndex);
+  const isHome = groupIndex < 0;
+
   // ---------- 页面外壳 ----------
-  const navHtml = SETTINGS_GROUPS.map((g) => {
-    const items = SECTION_DEFS.filter((s) => GROUP_LABEL_OF[s.group] === g.id);
-    return `<div class="settings-nav-group">
-      <span class="settings-nav-group-label">${escapeHtml(g.label)}</span>
-      ${items
-        .map((s) => `<button type="button" class="chip" data-jump="${s.id}">${s.icon} ${escapeHtml(s.nav || s.title)}</button>`)
-        .join('')}
-    </div>`;
-  }).join('');
-  const sectionsHtml = SECTION_DEFS.map(
+  const navHtml = SETTINGS_GROUPS.map(
+    (g, i) => `<button type="button" class="chip${i === activeGroupIndex ? ' active' : ''}" data-group="${g.id}">${g.icon} ${escapeHtml(g.title)}</button>`,
+  ).join('');
+
+  const groupEntryHtml = SETTINGS_GROUPS.map(
+    (g) => `
+      <section class="card settings-section settings-group-entry" data-group-entry="${g.id}">
+        <div class="section-head">
+          <div class="section-icon" aria-hidden="true">${g.icon}</div>
+          <div class="section-head-main">
+            <h2 class="section-title">${escapeHtml(g.title)}</h2>
+            <p class="section-desc">${escapeHtml(g.desc)}</p>
+          </div>
+          <div class="section-head-actions">
+            <button type="button" class="btn btn-primary" data-group-enter="${g.id}">进入</button>
+          </div>
+        </div>
+      </section>`,
+  ).join('');
+
+  const sectionsHtml = groupSections.map(
     (s) => `
       <section class="card settings-section" id="settings-${s.id}" data-section="${s.id}">
         <div class="section-head">
@@ -155,35 +207,77 @@ export async function render(container, ctx) {
       </section>`,
   ).join('');
 
+  // 「关于」分组页正文：版本号（来自 app.info）与项目仓库链接
+  const aboutHtml = `
+    <div class="kv-grid">
+      <div class="kv-item">
+        <div class="kv-label">当前版本</div>
+        <div class="kv-value"><span id="settings-about-version">读取中…</span></div>
+      </div>
+      <div class="kv-item">
+        <div class="kv-label">应用名称</div>
+        <div class="kv-value" id="settings-about-name">每日书单 Daily Books</div>
+      </div>
+    </div>
+    <div class="sub-block">
+      <div class="sub-title">项目仓库</div>
+      <div class="row">
+        <a class="link-pill primary" href="${escapeHtml(REPO_URL)}" target="_blank" rel="noopener noreferrer">在 GitHub 查看仓库<span class="ext-arrow" aria-hidden="true">↗</span></a>
+      </div>
+      <div class="field-hint">本应用为本地优先的离线阅读工具，账号密码、API Key 与邮箱授权码只保存在本机加密存储中。</div>
+    </div>`;
+
   container.innerHTML = `
-    <section class="page" aria-label="设置">
+    <section class="page" aria-label="${isHome ? '设置' : escapeHtml(activeGroup.title)}">
       <header class="page-head">
         <div class="page-head-main">
-          <h1 class="page-title">设置</h1>
-          <p class="page-sub">账号、服务商、下载、推荐、阅读与备份 · 所有修改保存后即时生效</p>
+          <h1 class="page-title">${isHome ? '设置' : escapeHtml(activeGroup.title)}</h1>
+          <p class="page-sub">${isHome
+            ? '按分组进入设置：阅读体验 / 内容与账号 / 数据 / 关于 · 所有修改保存后即时生效'
+            : `后台设置 · ${escapeHtml(activeGroup.title)} · 所有修改保存后即时生效`}</p>
         </div>
         <div class="page-actions">
-          <button type="button" class="btn" data-subtab="catalog">书库目录</button>
-          <button type="button" class="btn" data-subtab="sources">书源管理</button>
+          ${isHome ? '' : '<button type="button" class="btn" data-back-settings>返回设置首页</button>'}
+          ${isHome ? '' : `<button type="button" class="btn" data-subtab="catalog">书库目录</button>`}
+          ${isHome ? '' : '<button type="button" class="btn" data-subtab="sources">书源管理</button>'}
         </div>
       </header>
-      <nav class="settings-nav" aria-label="设置分区">${navHtml}</nav>
-      ${sectionsHtml}
+      <nav class="settings-nav" aria-label="设置分组">${navHtml}</nav>
+      ${isHome ? groupEntryHtml : sectionsHtml}
+      ${activeGroup.id === 'about' ? `<section class="card settings-section" id="settings-about" data-section="about"><div class="section-body" id="body-about">${aboutHtml}</div></section>` : ''}
     </section>`;
 
   const navEl = container.querySelector('.settings-nav');
   if (navEl) {
     navEl.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('[data-jump]');
+      const btn = ev.target.closest('[data-group]');
       if (!btn) return;
-      const target = container.querySelector(`#settings-${btn.dataset.jump}`);
-      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const target = container.querySelector(`[data-group-entry="${btn.dataset.group}"]`);
+      if (!target) {
+        ctx.navigate(`#/settings/${btn.dataset.group}`);
+        return;
+      }
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
   }
+
+  // 首页：点卡片或「进入」按钮进入对应分组二级页
+  container.querySelectorAll('[data-group-enter]').forEach((btn) => {
+    btn.addEventListener('click', () => ctx.navigate(`#/settings/${btn.dataset.groupEnter}`));
+  });
+  container.querySelectorAll('[data-group-entry]').forEach((card) => {
+    card.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-group-enter]')) return;
+      ctx.navigate(`#/settings/${card.dataset.groupEntry}`);
+    });
+  });
 
   container.querySelectorAll('[data-subtab]').forEach((btn) => {
     btn.addEventListener('click', () => ctx.navigate(`#/settings?tab=${btn.dataset.subtab}`));
   });
+
+  const backBtn = container.querySelector('[data-back-settings]');
+  if (backBtn) backBtn.addEventListener('click', () => ctx.navigate('#/settings'));
 
   const body = (id) => container.querySelector(`#body-${id}`);
 
@@ -2580,6 +2674,26 @@ export async function render(container, ctx) {
   // ====================================================================
   // 启动
   // ====================================================================
+  /** 「关于」分组页：读取版本号与应用名称（app.info）。 */
+  async function loadAbout() {
+    const verEl = container.querySelector('#settings-about-version');
+    const nameEl = container.querySelector('#settings-about-name');
+    if (!verEl) return;
+    try {
+      const res = await call('app.info');
+      if (!alive) return;
+      if (res && res.ok) {
+        verEl.textContent = `v${res.version || '?'}`;
+        if (nameEl && res.name) nameEl.textContent = res.name;
+      } else {
+        verEl.textContent = res?.error || '读取失败';
+      }
+    } catch (err) {
+      if (!alive) return;
+      verEl.textContent = err?.message || '读取失败';
+    }
+  }
+
   async function init() {
     renderData();
     renderLayout();
@@ -2590,6 +2704,7 @@ export async function render(container, ctx) {
     loadMail();
     loadWebdav();
     loadLocal();
+    if (activeGroup.id === 'about') loadAbout();
     const pSettings = loadSettings();
     const pVoices = loadVoices();
     await Promise.all([pSettings, pVoices]);

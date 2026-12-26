@@ -5,8 +5,10 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
-**v3.0.0（2026-12-26）起是多端原生版**：推荐 / 书库 / 书源 / 听书 / 备份都下沉到一套 Rust 核心
-（`crates/`），安卓是 Flutter 三栏原生界面，桌面是 Tauri 2 壳。安卓装 APK 后完全本地离线运行。
+**v3.1.0（2026-12-26）**：手机端补齐 Z-Library（网址 / 登录 / 搜索下载）与大模型（服务商 / 推荐理由）入口；
+书架与阅读器改成开源阅读（Legado）原版；推荐卡片点开是书籍详情页（豆瓣简介、当当价格、一键下载）。
+推荐 / 书库 / 书源 / 听书 / 备份都在一套 Rust 核心（`crates/`），安卓是 Flutter 三栏原生界面，
+桌面是 Tauri 2 壳。安卓装 APK 后完全本地离线运行。
 
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
@@ -14,19 +16,43 @@
 
 ## v3 原生版界面
 
-下面是 2026-12-25 在安卓模拟器上做验收时截的图（原图与验收记录见
-[`docs/ship/2026-12-25-android-acceptance/`](docs/ship/2026-12-25-android-acceptance/)）。
+下面是 2026-12-26 在安卓模拟器上做验收时截的图（原图与验收记录见
+[`docs/ship/2026-12-26-android-legado-reader/`](docs/ship/2026-12-26-android-legado-reader/)）。
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="230"><br>推荐图书（浅色）</td>
-    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/12-release-feed-dark.jpg" width="230"><br>推荐图书（深色）</td>
-    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/03-shelf-ibooks.jpg" width="230"><br>iBooks 仿真书架</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/01-shelf.png" width="230"><br>书架（开源阅读样式）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/02-detail-intro.png" width="230"><br>书籍详情：推荐理由 + 豆瓣简介</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/03b-detail-price.png" width="230"><br>书籍详情：出版信息 + 当当价格</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/04-settings-light.jpg" width="230"><br>设置（主题 / 字号 / 行距）</td>
-    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/06-import-epub.jpg" width="230"><br>导入 EPUB（读取书内元数据）</td>
-    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/08-reader-txt.jpg" width="230"><br>阅读器（TXT 分页 / 可调字号）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/04-reader-menu.png" width="230"><br>阅读器（开源阅读式菜单）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/05-reader-settings.png" width="230"><br>阅读设置（字号 / 行距 / 段距 / 页边距）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/06-reader-toc.png" width="230"><br>目录（章节搜索）</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/07-reader-progress.png" width="230"><br>进度（页码 / 百分比 / 时间轴）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/09-settings-dir.png" width="230"><br>设置（四级目录）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/10-zlib.png" width="230"><br>Z-Library（登录 / 网址 / 下载）</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/11-llm.png" width="230"><br>大模型服务商</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/12-llm-add.png" width="230"><br>新增大模型服务商</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/08-shelf-longpress.png" width="230"><br>书架长按菜单</td>
+  </tr>
+</table>
+
+桌面端（2026-12-26 验收，浏览器演示模式，原图与记录见
+[`docs/ship/2026-12-26-desktop-legado-reader/`](docs/ship/2026-12-26-desktop-legado-reader/)）：
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/01-shelf-grid.png" width="360"><br>书架（开源阅读样式）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/03-reader-menu.png" width="360"><br>阅读器（开源阅读式菜单）</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/04-reader-settings.png" width="360"><br>阅读设置</td>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/05-reader-toc.png" width="360"><br>目录（当前章高亮）</td>
   </tr>
 </table>
 
@@ -48,7 +74,7 @@
 | **后台管理** | 网页后台：登录 Z-Library、绑邮箱、配大模型、改进度、看历史 |
 | **自动找入口** | Z-Library 域名老变，内置入口探测；配合 Magic Email 可用邮箱自动取新地址 |
 | **大模型接入** | 支持任意 OpenAI 兼容接口（DeepSeek / Kimi / 通义 / Ollama…）和 Anthropic，用来生成推荐理由 |
-| **安卓客户端** | Flutter 原生 App + **Rust 核心（FFI）**，完全离线运行、不依赖任何服务器；三栏界面（推荐图书 / 书架 / 设置）、iBooks 仿真书架、TXT/EPUB/PDF 阅读器、听书 |
+| **安卓客户端** | Flutter 原生 App + **Rust 核心（FFI）**，完全离线运行、不依赖任何服务器；三栏界面（书架 / 推荐图书 / 我的）、开源阅读样式书架、照开源阅读重做的阅读器（五种翻页、目录、书签、进度、夜间、自动阅读、听书）、推荐卡片点开书籍详情（豆瓣简介 / 当当价格 / 一键从 Z-Library 下载）、设置里可登录 Z-Library 与配置大模型 |
 
 ---
 

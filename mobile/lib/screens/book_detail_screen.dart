@@ -1,0 +1,505 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
+
+import '../rust/native_bridge.dart';
+import '../theme/app_theme.dart';
+import '../widgets/cover_image.dart';
+import '../widgets/feed_card.dart' show FeedItem, feedTextOf;
+
+/// 书籍详情页：推荐理由 + 豆瓣简介/出版信息 + 当当价格 + 从 Z-Library 下载。
+///
+/// 豆瓣与当当都是「尽力而为」：任一来源失败只影响对应区块，不阻塞其它内容。
+class BookDetailScreen extends StatefulWidget {
+  const BookDetailScreen({super.key, required this.item, this.bridge});
+
+  final FeedItem item;
+  final NativeBridge? bridge;
+
+  @override
+  State<BookDetailScreen> createState() => _BookDetailScreenState();
+}
+
+class _BookDetailScreenState extends State<BookDetailScreen> {
+  static const String _ua =
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+
+  /// 豆瓣对手机 UA 会 302 到验证页，条目页要用桌面 UA + Referer。
+  static const String _doubanUa =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36';
+  static const Map<String, String> _doubanHeaders = <String, String>{
+    'User-Agent': _doubanUa,
+    'Referer': 'https://book.douban.com/',
+  };
+
+  Map<String, dynamic> _douban = const <String, dynamic>{};
+  Map<String, dynamic> _dangdang = const <String, dynamic>{};
+  bool _loadingDetail = true;
+  String _doubanError = '';
+  bool _downloading = false;
+  String _downloadMsg = '';
+
+  String get _title => widget.item.title;
+  /// 豆瓣条目地址：优先用书单里的「豆瓣」购买链接，其次用豆瓣搜索建议接口查。
+  String get _doubanUrl {
+    final Object? links = widget.item.raw['buy_links'];
+    if (links is List) {
+      for (final Object? raw in links) {
+        if (raw is Map) {
+          final String url = feedTextOf(raw['url']);
+          if (url.contains('book.douban.com/subject')) return url;
+        }
+      }
+    }
+    return feedTextOf(widget.item.raw['url']);
+  }
+
+  /// 没有豆瓣条目地址时，用 subject_suggest 查一条。
+  Future<String> _lookupDoubanUrl() async {
+    try {
+      final http.Response r = await http
+          .get(
+            Uri.parse('https://book.douban.com/j/subject_suggest?q=${Uri.encodeComponent(_title)}'),
+            headers: _doubanHeaders,
+          )
+          .timeout(const Duration(seconds: 8));
+      if (r.statusCode != 200) {
+        _doubanError = '豆瓣搜索建议 HTTP ${r.statusCode}';
+        return '';
+      }
+      final Object? data = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+      if (data is List && data.isNotEmpty && data.first is Map) {
+        final String url = feedTextOf((data.first as Map)['url']);
+        if (url.contains('book.douban.com/subject')) return url;
+      }
+    } catch (e) {
+      _doubanError = '豆瓣搜索建议请求失败：$e';
+    }
+    return '';
+  }
+  String get _abstract => feedTextOf(widget.item.raw['abstract']);
+  String get _note => feedTextOf(widget.item.raw['note']);
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDetail();
+  }
+
+  Future<void> _loadDetail() async {
+    setState(() => _loadingDetail = true);
+    Map<String, dynamic> douban = const <String, dynamic>{};
+    Map<String, dynamic> dangdang = const <String, dynamic>{};
+    try {
+      final List<Future<void>> jobs = <Future<void>>[];
+      String subjectUrl = _doubanUrl;
+      if (subjectUrl.isEmpty) {
+        subjectUrl = await _lookupDoubanUrl();
+      }
+      if (subjectUrl.startsWith('http')) {
+        jobs.add(http
+            .get(Uri.parse(subjectUrl), headers: _doubanHeaders)
+            .timeout(const Duration(seconds: 10))
+            .then((http.Response r) {
+          if (r.statusCode == 200) {
+            douban = _parseDouban(utf8.decode(r.bodyBytes, allowMalformed: true));
+          } else {
+            _doubanError = '豆瓣条目 HTTP ${r.statusCode}';
+          }
+        }).catchError((Object e) {
+          _doubanError = '豆瓣条目请求失败：$e';
+        }));
+      }
+      jobs.add(http
+          .get(
+            Uri.parse('https://search.dangdang.com/?key=${Uri.encodeComponent(_title)}'),
+            headers: <String, String>{'User-Agent': _ua},
+          )
+          .timeout(const Duration(seconds: 10))
+          .then((http.Response r) {
+        if (r.statusCode == 200) {
+          dangdang = _parseDangdang(utf8.decode(r.bodyBytes, allowMalformed: true));
+        }
+      }).catchError((Object _) {}));
+      await Future.wait(jobs);
+    } catch (_) {
+      // 详情抓取失败不阻塞页面。
+    }
+    if (!mounted) return;
+    setState(() {
+      _douban = douban;
+      _dangdang = dangdang;
+      _loadingDetail = false;
+    });
+  }
+
+  static String _stripTags(String html) => stripBookHtml(html);
+
+  static String _infoField(String info, String label) => bookInfoField(info, label);
+
+  static Map<String, dynamic> _parseDouban(String html) => parseDoubanHtml(html);
+
+  static Map<String, dynamic> _parseDangdang(String html) => parseDangdangHtml(html);
+
+  // ---------------------------------------------------------------- 下载
+
+  Future<void> _downloadFromZlib() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) {
+      _snack('需要本机引擎才能下载');
+      return;
+    }
+    if (_downloading) return;
+    setState(() {
+      _downloading = true;
+      _downloadMsg = '正在检查 Z-Library 登录状态…';
+    });
+    try {
+      final Map<String, dynamic> status = await bridge.call('zlib.status');
+      if (status['ok'] != true || status['configured'] != true) {
+        _snack('还没有登录 Z-Library，请先到「我的 → Z-Library」登录');
+        setState(() => _downloadMsg = '');
+        return;
+      }
+      setState(() => _downloadMsg = '正在搜索《$_title》…');
+      final Map<String, dynamic> search =
+          await bridge.call('zlib.search', <String, dynamic>{'keyword': _title});
+      if (search['ok'] != true) {
+        setState(() => _downloadMsg = '搜索失败：${search['error'] ?? '未知错误'}');
+        return;
+      }
+      final List<dynamic> cards = search['cards'] is List ? search['cards'] as List : <dynamic>[];
+      if (cards.isEmpty) {
+        setState(() => _downloadMsg = 'Z-Library 没找到这本书，可换关键词或在书源里搜索');
+        return;
+      }
+      // 优先挑书名完全一致的卡片，否则用第一条。
+      String picked = _title;
+      for (final dynamic raw in cards) {
+        if (raw is Map && '${raw['title'] ?? ''}'.trim() == _title.trim()) {
+          picked = '${raw['title']}';
+          break;
+        }
+      }
+      setState(() => _downloadMsg = '正在下载《$picked》…');
+      final Map<String, dynamic> run =
+          await bridge.call('download.run', <String, dynamic>{'titles': <String>[picked]});
+      if (run['ok'] != true) {
+        setState(() => _downloadMsg = '下载失败：${run['error'] ?? '未知错误'}');
+        return;
+      }
+      final List<dynamic> results =
+          run['results'] is List ? run['results'] as List : <dynamic>[];
+      final Map<String, dynamic>? first = results.isEmpty || results.first is! Map
+          ? null
+          : Map<String, dynamic>.from(results.first as Map);
+      if (first == null || first['ok'] != true) {
+        final String err = first == null ? '没有返回下载结果' : '${first['error'] ?? '下载失败'}';
+        setState(() => _downloadMsg = '下载失败：$err');
+        return;
+      }
+      final String file = '${first['file'] ?? ''}';
+      final String ext = '${first['ext'] ?? ''}';
+      setState(() => _downloadMsg = '下载完成，正在加入书架…');
+      final Map<String, dynamic> added = await bridge.call('bookshelf.add', <String, dynamic>{
+        'title': _title,
+        'author': widget.item.author,
+        'cover': widget.item.cover,
+        'category': widget.item.category,
+        'format': ext,
+        'file_path': file,
+        'status': 'reading',
+      });
+      if (added['ok'] == true) {
+        setState(() => _downloadMsg = '已下载并加入书架：$file');
+        _snack('已加入书架，可在「书架」里阅读');
+      } else {
+        setState(() => _downloadMsg = '已下载到 $file，但加入书架失败：${added['error'] ?? ''}');
+      }
+    } catch (e) {
+      setState(() => _downloadMsg = '下载出错：$e');
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  Future<void> _openUrl(String url) async {
+    if (url.isEmpty) return;
+    final Uri? uri = Uri.tryParse(url);
+    if (uri == null) return;
+    if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      _snack('打不开链接');
+    }
+  }
+
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final FeedItem item = widget.item;
+    final String intro = feedTextOf(_douban['intro']);
+    final String publisher = feedTextOf(_douban['publisher']);
+    final String pubdate = feedTextOf(_douban['pubdate']);
+    final String pages = feedTextOf(_douban['pages']);
+    final String price = feedTextOf(_douban['price']);
+    final String isbn = feedTextOf(_douban['isbn']);
+    final String ddPrice = feedTextOf(_dangdang['price']);
+    final String ddUrl = feedTextOf(_dangdang['url']);
+    final double? rating = item.rating ??
+        (_douban['rating'] is num ? (_douban['rating'] as num).toDouble() : null);
+    return Scaffold(
+      backgroundColor: kPaper,
+      appBar: AppBar(title: const Text('书籍详情')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              SizedBox(
+                width: 108,
+                child: AspectRatio(
+                  aspectRatio: 3 / 4,
+                  child: CoverImage(
+                    src: item.cover,
+                    title: item.title,
+                    author: item.author,
+                    category: item.category,
+                    radius: 8,
+                    shadows: true,
+                    bridge: widget.bridge,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(item.title,
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.w700, color: kInk, height: 1.3)),
+                    const SizedBox(height: 6),
+                    Text(item.author.isEmpty ? '未知作者' : item.author,
+                        style: TextStyle(fontSize: 13, color: kMuted)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        if (rating != null && rating > 0)
+                          _chip('豆瓣 ${rating.toStringAsFixed(1)}'),
+                        if (item.category.isNotEmpty) _chip(item.category),
+                        if (pubdate.isNotEmpty) _chip(pubdate),
+                      ],
+                    ),
+                    if (_abstract.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 8),
+                      Text(_abstract,
+                          style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          if (item.why.isNotEmpty) _block('推荐理由', <Widget>[
+            Text(item.why, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
+          ]),
+          if (_note.isNotEmpty) _block('编辑推荐', <Widget>[
+            Text(_note, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
+          ]),
+          _block('简介', <Widget>[
+            if (_loadingDetail)
+              Row(children: <Widget>[
+                const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: kPrimary)),
+                const SizedBox(width: 8),
+                Text('正在获取豆瓣简介…', style: TextStyle(fontSize: 12, color: kMuted)),
+              ])
+            else
+              Text(
+                intro.isEmpty
+                    ? (_doubanError.isNotEmpty
+                        ? '简介获取失败：$_doubanError'
+                        : '豆瓣没有返回简介（可能被限流，稍后重进本页重试）')
+                    : intro,
+                style: TextStyle(
+                    fontSize: 13,
+                    color: intro.isEmpty ? kMuted : kInk,
+                    height: 1.75),
+              ),
+          ]),
+          _block('出版信息', <Widget>[
+            _kv('出版社', publisher),
+            _kv('出版年', pubdate),
+            _kv('页数', pages),
+            _kv('定价', price),
+            _kv('ISBN', isbn),
+          ]),
+          _block('价格', <Widget>[
+            if (ddPrice.isNotEmpty)
+              Row(
+                children: <Widget>[
+                  Text('当当 ', style: TextStyle(fontSize: 13, color: kMuted)),
+                  Text(ddPrice,
+                      style: TextStyle(
+                          fontSize: 18, color: kPrimary, fontWeight: FontWeight.w700)),
+                  const SizedBox(width: 10),
+                  if (ddUrl.isNotEmpty)
+                    TextButton(
+                      onPressed: () => _openUrl(ddUrl),
+                      child: const Text('去当当购买'),
+                    ),
+                ],
+              )
+            else
+              Text(_loadingDetail ? '正在查询当当价格…' : '当当暂时没有查到价格',
+                  style: TextStyle(fontSize: 12, color: kMuted)),
+          ]),
+          const SizedBox(height: 8),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _downloading ? null : _downloadFromZlib,
+                  icon: _downloading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.download_rounded, size: 18),
+                  label: Text(_downloading ? '下载中…' : '从 Z-Library 下载'),
+                ),
+              ),
+              if (_doubanUrl.isNotEmpty) ...<Widget>[
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  onPressed: () => _openUrl(_doubanUrl),
+                  child: const Text('豆瓣'),
+                ),
+              ],
+            ],
+          ),
+          if (_downloadMsg.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            Text(_downloadMsg, style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _chip(String text) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: kPrimary.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(text, style: TextStyle(fontSize: 11, color: kPrimary)),
+      );
+
+  Widget _block(String title, List<Widget> children) => Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        decoration: BoxDecoration(
+          color: kCard,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(title,
+                style: TextStyle(
+                    fontSize: 13, fontWeight: FontWeight.w700, color: kInk)),
+            const SizedBox(height: 8),
+            ...children,
+          ],
+        ),
+      );
+
+  Widget _kv(String key, String value) => Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            SizedBox(
+              width: 64,
+              child: Text(key, style: TextStyle(fontSize: 12, color: kMuted)),
+            ),
+            Expanded(
+              child: Text(value.isEmpty ? '—' : value,
+                  style: TextStyle(fontSize: 12.5, color: kInk, height: 1.5)),
+            ),
+          ],
+        ),
+      );
+}
+
+/// 去掉 HTML 标签并还原常见实体（供单测直接调用）。
+String stripBookHtml(String html) {
+  final String text = html.replaceAll(RegExp(r'<[^>]+>', dotAll: true), ' ');
+  return text
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&amp;', '&')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+}
+
+/// 从豆瓣「标签: 值」信息块里取一个字段。
+String bookInfoField(String info, String label) {
+  final RegExpMatch? m = RegExp('$label[:：]?\\s*</span>\\s*(?:<[^>]+>\\s*)*([^<]+)',
+          dotAll: true)
+      .firstMatch(info);
+  return m == null ? '' : stripBookHtml(m.group(1) ?? '');
+}
+
+/// 解析豆瓣条目页（供单测直接调用）。
+Map<String, dynamic> parseDoubanHtml(String html) {
+  String first(String pattern) {
+    final RegExpMatch? m = RegExp(pattern, dotAll: true, caseSensitive: false).firstMatch(html);
+    return m == null ? '' : stripBookHtml(m.group(1) ?? '');
+  }
+
+  final String info =
+      RegExp(r'<div id="info"[^>]*>(.*?)</div>\s*<div', dotAll: true).firstMatch(html)?.group(1) ?? '';
+  final double? rating = double.tryParse(first(r'property="v:average"[^>]*>\s*([\d.]+)'));
+  // 豆瓣有的书用「出版年」，有的用「出版时间」，两个都认。
+  String pubdate = bookInfoField(info, '出版年');
+  if (pubdate.isEmpty) pubdate = bookInfoField(info, '出版时间');
+  return <String, dynamic>{
+    'rating': rating,
+    'intro': first(r'<div class="intro">\s*(.*?)\s*</div>'),
+    'publisher': bookInfoField(info, '出版社'),
+    'pubdate': pubdate,
+    'pages': bookInfoField(info, '页数'),
+    'isbn': bookInfoField(info, 'ISBN'),
+    'price': bookInfoField(info, '定价'),
+  };
+}
+
+/// 解析当当搜索结果页，取第一本书的价格与链接（供单测直接调用）。
+Map<String, dynamic> parseDangdangHtml(String html) {
+  final RegExpMatch? price =
+      RegExp(r'class="search_now_price"[^>]*>(?:&yen;|¥)\s*([\d.]+)').firstMatch(html);
+  final RegExpMatch? link =
+      RegExp(r'<p class="name"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*title="([^"]*)"').firstMatch(html);
+  return <String, dynamic>{
+    'price': price == null ? '' : '¥${price.group(1)}',
+    'url': link?.group(1) ?? '',
+    'title': link == null ? '' : stripBookHtml(link.group(2) ?? ''),
+  };
+}

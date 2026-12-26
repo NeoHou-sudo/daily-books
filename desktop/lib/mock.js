@@ -1629,7 +1629,7 @@ function buildExportBundle() {
   const now = NOW();
   return {
     format: 'daily-books-bundle-v1',
-    version: '3.0.0',
+    version: '3.1.0',
     exported_at: now,
     settings: clone(settings),
     catalog: catalog.map((b) => ({ ...clone(b), zlib_url: zlibSearchUrl(b.title) })),
@@ -1909,7 +1909,7 @@ const handlers = {
   // ---------- 基础 / 设置 ----------
   'app.info': async () => ({
     name: '每日书单 Daily Books',
-    version: '3.0.0',
+    version: '3.1.0',
     data_home: DATA_HOME,
     db_path: `${DATA_HOME}/daily-books.db`,
     platform: 'macOS（浏览器演示）',

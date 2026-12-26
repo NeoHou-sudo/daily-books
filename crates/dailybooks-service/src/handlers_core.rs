@@ -24,6 +24,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "books.refill" => books_refill(svc, params),
         "books.history" => books_history(svc, params),
         "books.fill_llm_why" => books_fill_llm_why(svc, params),
+        "books.detail" => books_detail(svc, params),
         "feedback.list" => feedback_list(svc),
         "feedback.set" => feedback_set(svc, params),
         "feedback.remove" => feedback_remove(svc, params),
@@ -251,6 +252,25 @@ fn active_provider(
         .or_else(|| providers.iter().find(|p| p.enabled))
         .cloned();
     Ok(chosen)
+}
+
+/// `books.detail`：豆瓣条目（简介 / 出版信息 / 评分）+ 当当价格，任一来源失败不影响其它来源。
+fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let title = crate::require_str(params, "title", "缺少书名 title")?;
+    let url = crate::get_opt_str(params, "url")?.unwrap_or_default();
+    let douban = if url.starts_with("http") {
+        dailybooks_net::book_detail::fetch_douban(&url, 8.0)
+    } else {
+        serde_json::json!({})
+    };
+    let dangdang = dailybooks_net::book_detail::fetch_dangdang(&title, 8.0);
+    let _ = svc;
+    Ok(serde_json::json!({
+        "ok": true,
+        "title": title,
+        "douban": douban,
+        "dangdang": dangdang,
+    }))
 }
 
 fn books_fill_llm_why(svc: &AppService, params: &Value) -> Result<Value, String> {

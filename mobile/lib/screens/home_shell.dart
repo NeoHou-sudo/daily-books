@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 
+import 'dart:ui';
+
 import '../api/gateway.dart';
 import '../rust/native_bridge.dart';
+import '../theme/app_theme.dart';
 import 'bookshelf_screen.dart';
 import 'catalog_screen.dart';
 import 'feed_screen.dart';
@@ -57,7 +60,8 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget _buildPage(int index) {
-    if (index == 1) {
+    // 开源阅读式布局：书架是首页，推荐与「我的」是新增的入口。
+    if (index == 0) {
       return BookshelfScreen(key: _shelfKey, bridge: widget.bridge);
     }
     if (index == 2) {
@@ -71,7 +75,7 @@ class _HomeShellState extends State<HomeShell> {
     }
     return FeedScreen(
       bridge: widget.bridge,
-      onOpenShelf: () => _select(1),
+      onOpenShelf: () => _select(0),
     );
   }
 
@@ -81,15 +85,15 @@ class _HomeShellState extends State<HomeShell> {
       _pages[index] ??= _buildPage(index);
     });
     // 书架可能在别的栏位被加过书，切回来时重读一次。
-    if (index == 1) {
+    if (index == 0) {
       _shelfKey.currentState?.refresh();
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final ThemeData theme = Theme.of(context);
     return Scaffold(
+      extendBody: true,
       body: IndexedStack(
         index: _index,
         children: List<Widget>.generate(
@@ -97,27 +101,92 @@ class _HomeShellState extends State<HomeShell> {
           (int index) => _pages[index] ?? const SizedBox.shrink(),
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: _select,
-        backgroundColor: theme.cardColor,
-        destinations: const <NavigationDestination>[
-          NavigationDestination(
-            icon: Icon(Icons.explore_outlined),
-            selectedIcon: Icon(Icons.explore),
-            label: '推荐图书',
+      bottomNavigationBar: _FloatingTabBar(index: _index, onSelect: _select),
+    );
+  }
+}
+
+/// 酷安式悬浮胶囊底栏：毛玻璃 + 选中项高亮药丸，浮在内容上方。
+class _FloatingTabBar extends StatelessWidget {
+  const _FloatingTabBar({required this.index, required this.onSelect});
+
+  final int index;
+  final ValueChanged<int> onSelect;
+
+  static const List<(IconData, IconData, String)> _tabs = <(IconData, IconData, String)>[
+    (Icons.menu_book_outlined, Icons.menu_book, '书架'),
+    (Icons.explore_outlined, Icons.explore, '推荐'),
+    (Icons.person_outline, Icons.person, '我的'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(36, 0, 36, 10),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(32),
+          child: BackdropFilter(
+            // 毛玻璃：只模糊 App 自身内容（Android 不支持跨窗口模糊，见 README 说明）
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              height: 62,
+              decoration: BoxDecoration(
+                color: (dark ? const Color(0xFF211E19) : Colors.white)
+                    .withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(32),
+                border: Border.all(
+                  color: (dark ? Colors.white : Colors.black).withValues(alpha: 0.06),
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: <Widget>[
+                  for (int i = 0; i < _tabs.length; i++) _item(i),
+                ],
+              ),
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.menu_book_outlined),
-            selectedIcon: Icon(Icons.menu_book),
-            label: '书架',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.tune_outlined),
-            selectedIcon: Icon(Icons.tune),
-            label: '设置',
-          ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _item(int i) {
+    final bool selected = i == index;
+    final (IconData icon, IconData selectedIcon, String label) = _tabs[i];
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => onSelect(i),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? kPrimary : Colors.transparent,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              selected ? selectedIcon : icon,
+              size: 22,
+              color: selected ? Colors.white : kInk.withValues(alpha: 0.75),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                color: selected ? Colors.white : kInk.withValues(alpha: 0.75),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

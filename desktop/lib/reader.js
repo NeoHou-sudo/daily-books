@@ -12,7 +12,80 @@ function vendorUrl(name) {
  * 通用工具
  * ------------------------------------------------------------------ */
 
+// 开源阅读（Legado）原版背景：纸白 / 米黄 / 羊皮纸 / 淡绿 / 浅灰 / 夜间黑 / 纯黑。
+// 旧的 light / warm / sepia / dark 键保留，供已存设置兼容映射。
 export const READER_THEMES = {
+  white: {
+    name: 'white',
+    label: '纸白',
+    bg: '#FCFCFC',
+    ink: '#1F1F1F',
+    muted: '#777777',
+    border: '#E4E4E4',
+    accent: '#b4552d',
+    panel: '#F5F5F5',
+  },
+  warm: {
+    name: 'warm',
+    label: '米黄',
+    bg: '#F4EFE4',
+    ink: '#25322A',
+    muted: '#6B746C',
+    border: '#E3D8C4',
+    accent: '#9c5a2f',
+    panel: '#FBF7EE',
+  },
+  sepia: {
+    name: 'sepia',
+    label: '羊皮纸',
+    bg: '#F0E6D2',
+    ink: '#4A3B2A',
+    muted: '#7A6A55',
+    border: '#D8C7A4',
+    accent: '#9c5a2f',
+    panel: '#E9DCC0',
+  },
+  green: {
+    name: 'green',
+    label: '淡绿',
+    bg: '#EFF1E4',
+    ink: '#2E3A2B',
+    muted: '#6E7A6B',
+    border: '#D6DBC6',
+    accent: '#5d7a4a',
+    panel: '#F7F8F0',
+  },
+  grey: {
+    name: 'grey',
+    label: '浅灰',
+    bg: '#EDEDED',
+    ink: '#262626',
+    muted: '#767676',
+    border: '#DBDBDB',
+    accent: '#6a6a6a',
+    panel: '#F6F6F6',
+  },
+  dark: {
+    name: 'dark',
+    label: '夜间黑',
+    bg: '#151614',
+    ink: '#C9C6BC',
+    muted: '#8E8C84',
+    border: '#33352F',
+    accent: '#d98b5f',
+    panel: '#1F201D',
+  },
+  black: {
+    name: 'black',
+    label: '纯黑',
+    bg: '#000000',
+    ink: '#B0B0B0',
+    muted: '#7D7D7D',
+    border: '#2A2A2A',
+    accent: '#B0B0B0',
+    panel: '#141414',
+  },
+  // ---- 旧键兼容（已存设置读取后原样可用） ----
   light: {
     name: 'light',
     label: '明亮',
@@ -23,40 +96,19 @@ export const READER_THEMES = {
     accent: '#b4552d',
     panel: '#fff8ee',
   },
-  sepia: {
-    name: 'sepia',
-    label: '护眼',
-    bg: '#f4ecd8',
-    ink: '#5b4636',
-    muted: '#8a7660',
-    border: '#e0d2b4',
-    accent: '#9c5a2f',
-    panel: '#f8f1df',
-  },
-  dark: {
-    name: 'dark',
-    label: '夜间',
-    bg: '#1f1b17',
-    ink: '#d9cfc2',
-    muted: '#9a8f82',
-    border: '#3a322a',
-    accent: '#d98b5f',
-    panel: '#2a2520',
-  },
-  warm: {
-    name: 'warm',
-    label: '暖纸',
-    bg: '#f6e7d7',
-    ink: '#4a2f20',
-    muted: '#8f7059',
-    border: '#e3cdb4',
-    accent: '#b4552d',
-    panel: '#fbf1e5',
-  },
 };
 
+/** 旧主题键 → Legado 主题键。 */
+export function normalizeReaderTheme(name) {
+  const map = { light: 'white', warm: 'warm', sepia: 'sepia', dark: 'dark' };
+  const key = String(name || '').trim();
+  if (READER_THEMES[key]) return key;
+  return map[key] || 'warm';
+}
+
 export function getReaderTheme(name) {
-  return READER_THEMES[name] || READER_THEMES.warm;
+  const key = normalizeReaderTheme(name);
+  return READER_THEMES[key];
 }
 
 export function clampNumber(value, min, max, fallback) {
@@ -130,6 +182,48 @@ export function base64ToUint8Array(base64) {
 export function base64ToArrayBuffer(base64) {
   const bytes = base64ToUint8Array(base64);
   return bytes.buffer;
+}
+
+/* ------------------------------------------------------------------ *
+ * TXT 分章：按「第…章 / 第…卷 / 第…节 / 序章 / 楔子」等标题行切章
+ * 标题行判定：位于行首、与上一个标题之间间隔不小于 200 字（避免把正文里的「第七章」误当标题）。
+ * 返回的偏移区间覆盖全文，不丢字符。
+ * ------------------------------------------------------------------ */
+
+const TXT_TITLE_STRICT =
+  /^[ \t　]*(?:(?:第[0-9０-９一二三四五六七八九十百千万零两〇]+[章节回卷部篇集条])|(?:序[章幕]?|楔子|引子|开篇|正文|终章|番外|后记|尾声|附录|结语))[ \t：:·、,.—\-]*([^\n\r]*)[ \t　]*$/;
+
+const TXT_TITLE_LOOSE = /^[ \t　]*第[0-9０-９一二三四五六七八九十百千万零两〇]+[^\n\r]{0,40}$/;
+
+const TXT_CHAPTER_MIN_GAP = 200;
+
+/** 把 TXT 全文切成章节列表：[{ index, title, start, end }]。 */
+export function splitTxtChapters(text, bookTitle = '') {
+  const full = normalizeText(text);
+  if (!full.trim()) return [];
+  const lines = full.split('\n');
+  const candidates = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const m = TXT_TITLE_STRICT.exec(line) || TXT_TITLE_LOOSE.exec(line);
+    if (!m) continue;
+    const title = (m[1] != null && m[1].trim()) ? m[1].trim() : line.trim();
+    if (!title) continue;
+    const offset = line ? full.indexOf(line, 0) : 0;
+    candidates.push({ title, offset: offset >= 0 ? offset : 0 });
+  }
+  const kept = [];
+  for (const c of candidates) {
+    if (kept.length && c.offset - kept[kept.length - 1].offset < TXT_CHAPTER_MIN_GAP) continue;
+    kept.push(c);
+  }
+  const starts = kept.length ? kept : [{ title: String(bookTitle || '').trim() || '正文', offset: 0 }];
+  return starts.map((c, i) => ({
+    index: i,
+    title: c.title,
+    start: c.offset,
+    end: i + 1 < starts.length ? starts[i + 1].offset : full.length,
+  }));
 }
 
 /* ------------------------------------------------------------------ *
@@ -231,7 +325,8 @@ export function contentToParagraphs(raw) {
 const TXT_FONT_FAMILY =
   '"Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif';
 
-function renderParagraphs(el, chunk) {
+function renderParagraphs(el, chunk, opts = {}) {
+  const { indent = 2, paraSpacing = 0.52, align = 'left' } = opts;
   el.textContent = '';
   const lines = String(chunk || '').split('\n');
   const frag = document.createDocumentFragment();
@@ -243,8 +338,8 @@ function renderParagraphs(el, chunk) {
     if (!cleaned) continue;
     const p = document.createElement('p');
     p.style.cssText =
-      'margin:0 0 0.52em 0;padding:0;text-indent:2em;white-space:pre-wrap;' +
-      'overflow-wrap:anywhere;word-break:break-word;';
+      `margin:0 0 ${paraSpacing}em 0;padding:0;text-indent:${indent}em;text-align:${align};` +
+      'white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;';
     p.textContent = cleaned;
     frag.appendChild(p);
     count += 1;
@@ -265,11 +360,18 @@ export class TxtReader {
     this.fontSize = clampNumber(options.fontSize, 12, 40, 18);
     this.lineHeight = clampNumber(options.lineHeight, 1.1, 3, 1.8);
     this.letterSpacing = clampNumber(options.letterSpacing, 0, 4, 0);
+    // 开源阅读（Legado）排版项：首行缩进（em）、段间距（em）、对齐（left/justify/center）
+    this.firstLineIndent = clampNumber(options.firstLineIndent, 0, 8, 2);
+    this.paraSpacing = clampNumber(options.paraSpacing, 0, 3, 0.52);
+    this.alignment = options.alignment === 'justify' || options.alignment === 'center' ? options.alignment : 'left';
     this.fontFamily = options.fontFamily || TXT_FONT_FAMILY;
     this.theme = options.theme || 'warm';
     this.text = '';
     this.pages = [];
+    this.chapters = [];
     this.pageIndex = 0;
+    this.chapterIndex = 0;
+    this.scrollOffset = 0;
     this.destroyed = false;
     this._lastWheelAt = 0;
     this._relayoutQueued = false;
@@ -332,9 +434,17 @@ export class TxtReader {
 
   _fits(chunk, width, height) {
     this.measure.style.width = `${width}px`;
-    renderParagraphs(this.measure, chunk);
+    renderParagraphs(this.measure, chunk, this._typo());
     const rect = this.measure.getBoundingClientRect();
     return rect.height <= height + 0.5;
+  }
+
+  _typo() {
+    return {
+      indent: this.firstLineIndent,
+      paraSpacing: this.paraSpacing,
+      align: this.alignment,
+    };
   }
 
   _paginateAll() {
@@ -395,6 +505,7 @@ export class TxtReader {
     const { w, h } = this._availableSize();
     this._lastSize = { w, h };
     this.pages = this._paginateAll();
+    this.chapters = splitTxtChapters(this.text, '');
     if (!this.pages.length) {
       this.pageIndex = 0;
       this.viewport.textContent = '';
@@ -447,11 +558,43 @@ export class TxtReader {
     const page = this.pages[this.pageIndex];
     this.viewport.textContent = '';
     if (!page) return;
+    this.chapterIndex = this._chapterForOffset(page.start);
     const pageEl = document.createElement('div');
     pageEl.className = 'txt-reader-page';
     pageEl.style.cssText = 'width:100%;height:100%;overflow:hidden;box-sizing:border-box;';
-    renderParagraphs(pageEl, this.text.slice(page.start, page.end));
+    renderParagraphs(pageEl, this.text.slice(page.start, page.end), this._typo());
     this.viewport.appendChild(pageEl);
+  }
+
+  /** 上下滚动模式：整本书连续渲染成一段，由滚动条接管位置。 */
+  _renderScroll() {
+    this.viewport.textContent = '';
+    const pageEl = document.createElement('div');
+    pageEl.className = 'txt-reader-page';
+    pageEl.style.cssText = 'width:100%;box-sizing:border-box;';
+    if (!this.text.trim()) {
+      pageEl.appendChild(document.createElement('p'));
+    } else {
+      renderParagraphs(pageEl, this.text, this._typo());
+    }
+    this.viewport.appendChild(pageEl);
+    this.root.style.overflow = 'auto';
+    this.viewport.style.height = 'auto';
+    this.root.scrollTop = this.scrollOffset;
+  }
+
+  getScrollHeight() {
+    return this.viewport.scrollHeight || 0;
+  }
+
+  getScrollTop() {
+    return this.root.scrollTop || 0;
+  }
+
+  scrollToPercent(pct) {
+    const max = (this.viewport.scrollHeight || 0) - (this.viewport.clientHeight || 0);
+    if (!Number.isFinite(max) || max <= 0) return;
+    this.root.scrollTop = Math.max(0, Math.min(max, (max * clampNumber(pct, 0, 100, 0)) / 100));
   }
 
   _state() {
@@ -479,6 +622,26 @@ export class TxtReader {
     }
   }
 
+  _beforeTurn(_dir) {
+    if (typeof this.options.onBeforeTurn === 'function') {
+      try {
+        this.options.onBeforeTurn(_dir);
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+  }
+
+  _afterTurn(dir) {
+    if (typeof this.options.onTurn === 'function') {
+      try {
+        this.options.onTurn(dir, this._state());
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+  }
+
   getState() {
     return this._state();
   }
@@ -502,17 +665,21 @@ export class TxtReader {
 
   prev() {
     if (this.pageIndex <= 0) return false;
+    this._beforeTurn('prev');
     this.pageIndex -= 1;
     this._render();
     this._emit();
+    this._afterTurn('prev');
     return true;
   }
 
   next() {
     if (this.pageIndex >= this.pages.length - 1) return false;
+    this._beforeTurn('next');
     this.pageIndex += 1;
     this._render();
     this._emit();
+    this._afterTurn('next');
     return true;
   }
 
@@ -520,9 +687,12 @@ export class TxtReader {
     if (!this.pages.length) return;
     const i = clampNumber(index, 0, this.pages.length - 1, 0);
     if (i === this.pageIndex) return;
+    const dir = i > this.pageIndex ? 'next' : 'prev';
+    this._beforeTurn(dir);
     this.pageIndex = i;
     this._render();
     this._emit();
+    this._afterTurn(dir);
   }
 
   goToChar(offset) {
@@ -561,6 +731,82 @@ export class TxtReader {
     this.letterSpacing = next;
     this._applyStyles();
     this.relayout();
+  }
+
+  /** 首行缩进（em，0 = 不缩进）。 */
+  setFirstLineIndent(em) {
+    const next = clampNumber(em, 0, 8, this.firstLineIndent);
+    if (Math.abs(next - this.firstLineIndent) < 0.001) return;
+    this.firstLineIndent = next;
+    this.relayout();
+  }
+
+  /** 段间距（em）。 */
+  setParaSpacing(em) {
+    const next = clampNumber(em, 0, 3, this.paraSpacing);
+    if (Math.abs(next - this.paraSpacing) < 0.001) return;
+    this.paraSpacing = next;
+    this.relayout();
+  }
+
+  /** 对齐：left | center | justify。 */
+  setAlignment(align) {
+    const next = align === 'center' || align === 'justify' ? align : 'left';
+    if (next === this.alignment) return;
+    this.alignment = next;
+    this.relayout();
+  }
+
+  /** 上下滚动模式：整本连续渲染。返回是否切换成功。 */
+  setScrollMode(on) {
+    if (this.destroyed) return false;
+    if (on) {
+      this.scrollOffset = this.root.scrollTop || 0;
+      this.root.style.overflow = 'auto';
+      this._renderScroll();
+      return true;
+    }
+    this.root.style.overflow = 'hidden';
+    this.viewport.style.height = '100%';
+    this.relayout();
+    return true;
+  }
+
+  /** 本章目录（按「第…章/卷/节」标题行切出）。 */
+  getChapters() {
+    return this.chapters.slice();
+  }
+
+  /** 当前所在章节下标（chapterIndex 为 splitTxtChapters 的下标）；找不到返回 -1。 */
+  getCurrentChapterIndex() {
+    if (!this.chapters.length) return -1;
+    if (this.root && this.root.style.overflow === 'auto' && this.root.scrollTop != null) {
+      const total = this.root.scrollHeight || 1;
+      const offset = Math.round((this.root.scrollTop / total) * this.text.length);
+      return this._chapterForOffset(offset);
+    }
+    return this.chapterIndex;
+  }
+
+  _chapterForOffset(offset) {
+    const off = Math.max(0, Number(offset) || 0);
+    for (let i = this.chapters.length - 1; i >= 0; i -= 1) {
+      if (off >= this.chapters[i].start) return i;
+    }
+    return 0;
+  }
+
+  /** 跳到某章节起始处（chapterIndex 为 splitTxtChapters 的下标）。 */
+  goToChapter(index) {
+    const ch = this.chapters[Number(index) || 0];
+    if (!ch) return;
+    if (this.root.scrollTop != null && this.root.style.overflow === 'auto') {
+      this.viewport.scrollTop = 0;
+      return;
+    }
+    this.goToChar(ch.start);
+    // 跳到某章时该章往往从页中间开始，按页首算会落在上一章；这里以跳转目标为准。
+    this.chapterIndex = Number(index) || 0;
   }
 
   _handleWheel(e) {

@@ -41,8 +41,16 @@ let currentHash = '';
 function parseHash(rawHash) {
   const hash = String(rawHash || '').replace(/^#\/?/, '');
   const [pathPart, queryPart = ''] = hash.split('?');
-  const name = (pathPart || '').split('/')[0].trim().toLowerCase();
-  return { name, query: new URLSearchParams(queryPart) };
+  const segments = (pathPart || '').split('/').filter(Boolean);
+  const name = (segments[0] || '').trim().toLowerCase();
+  // 子路径（如 #/settings/reader）归入查询参数，便于常驻视图按「参数变化」重渲染；
+  // 同时与已有的 ?tab=<子视图>（#/settings?tab=catalog）合并，互不覆盖。
+  const query = new URLSearchParams(queryPart);
+  if (segments.length > 1) {
+    const sub = segments.slice(1).join('/').toLowerCase();
+    if (!query.has('tab')) query.set('tab', sub);
+  }
+  return { name, query };
 }
 
 function setActiveNav(name) {
@@ -291,7 +299,7 @@ async function loadAppMeta() {
     console.warn('[app] app.info 失败', err);
   }
   const name = info?.name || '每日书单 Daily Books';
-  const version = info?.version || '3.0.0';
+  const version = info?.version || '3.1.0';
   const year = new Date().getFullYear();
   if (metaEl) metaEl.textContent = `© ${year} ${name} · v${version}`;
   if (badgeEl) badgeEl.hidden = !isMockMode();

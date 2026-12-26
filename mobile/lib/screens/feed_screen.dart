@@ -7,7 +7,7 @@ import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/feed_card.dart';
-import 'reader_screen.dart';
+import 'book_detail_screen.dart';
 
 /// 推荐图书（手机端瀑布流）。
 ///
@@ -308,14 +308,9 @@ class _FeedScreenState extends State<FeedScreen> {
     if (bridge == null) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (BuildContext context) => ReaderScreen(
+        builder: (BuildContext context) => BookDetailScreen(
+          item: item,
           bridge: bridge,
-          book: <String, dynamic>{
-            'title': item.title,
-            'author': item.author,
-            'cover': item.cover,
-            'category': item.category,
-          },
         ),
       ),
     );

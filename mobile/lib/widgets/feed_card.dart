@@ -162,7 +162,8 @@ class _FeedCardState extends State<FeedCard> {
 
   @override
   Widget build(BuildContext context) {
-    final Widget card = _cardBody(context);
+    // RepaintBoundary：滚动时卡片各自独立绘制，减少整屏重绘。
+    final Widget card = RepaintBoundary(child: _cardBody(context));
     if (widget.onTap == null) return card;
     return Stack(
       children: <Widget>[
@@ -367,6 +368,7 @@ class FeedItem {
     this.aspect = 2 / 3,
     this.verdict = '',
     this.shelved = false,
+    this.raw = const <String, dynamic>{},
   });
 
   final String title;
@@ -378,6 +380,9 @@ class FeedItem {
   final double aspect;
   final String verdict;
   final bool shelved;
+
+  /// 书单接口返回的原始 JSON（详情页用：url / abstract / note / tags 等）。
+  final Map<String, dynamic> raw;
 }
 
 /// 从一条书单 JSON 构造 [FeedItem]。
@@ -404,6 +409,7 @@ FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
     why: feedTextOf(json['why'], fallback: feedTextOf(json['meta'])),
     cover: feedTextOf(json['cover']),
     aspect: ratios[hash % ratios.length],
+    raw: json,
   );
 }
 

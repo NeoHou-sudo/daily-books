@@ -271,6 +271,12 @@ class _CoverImageState extends State<CoverImage> {
     );
   }
 
+  /// 解码宽度：按设备像素比取一个够用的值，避免整图解码。
+  int get _decodeWidth {
+    final double ratio = MediaQuery.maybeOf(context)?.devicePixelRatio ?? 2.0;
+    return (360 * ratio).round().clamp(360, 900);
+  }
+
   Widget _body() {
     if (_wantsDesign) return _designCover();
     if (_bytes != null) {
@@ -278,6 +284,8 @@ class _CoverImageState extends State<CoverImage> {
         _bytes!,
         fit: BoxFit.cover,
         gaplessPlayback: true,
+        // 按显示尺寸解码：原图往往 800px 宽，不限制会在大列表里吃内存、掉帧。
+        cacheWidth: _decodeWidth,
         frameBuilder: (BuildContext _, Widget? child, int? frame, bool wasSync) =>
             child ?? _skeleton(),
       );
