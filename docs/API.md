@@ -162,3 +162,23 @@
   失败静默保留模板文案。
 - 搜索/豆瓣抓取改为显式刷新：`daily-books warm [--douban]`（CLI）。搜索缓存跨天有效 7 天。
 
+## 书单内容字段（v2.1.0）
+
+`GET /api/books/today`、`POST /api/books/refresh`、`POST /api/books/reshuffle` 的
+`Book` 额外带：
+
+| 字段 | 说明 |
+|---|---|
+| `douban_url` | 豆瓣条目页（有则给出，无则为空） |
+| `summary` | 豆瓣完整简介（最多 1500 字，保留段落换行） |
+| `summary_source` | `豆瓣简介` 或空 |
+| `reviews` | 豆瓣高赞短评，最多 3 条、按 `votes` 降序：`[{author, rating, content, votes, date, url}]` |
+| `content_ready` | 是否已有简介或短评 |
+
+- 热路径只读 `book_content` 缓存（毫秒级）；缓存 30 天。
+- `POST /api/books/refresh` 生成后后台线程自动补齐缺内容的书
+  （`settings.content_auto_enrich`，默认 true；失败不影响书单）。
+- 显式补齐/强制刷新：`POST /api/books/content/refresh?force=1` 或
+  CLI `daily-books enrich-content [--day YYYY-MM-DD] [--force]`。
+- 豆瓣无条目的书（如部分网文/合集）：保持空简介，前端继续显示兜底推荐语；
+  不编造内容。

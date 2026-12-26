@@ -85,6 +85,11 @@ class Book {
     required this.meta,
     this.tags = const <Map<String, dynamic>>[],
     this.composite,
+    this.summary = '',
+    this.summarySource = '',
+    this.reviews = const <Map<String, dynamic>>[],
+    this.whySource = '',
+    this.doubanUrl = '',
   });
 
   final String title;
@@ -101,6 +106,14 @@ class Book {
   final String meta;
   final List<Map<String, dynamic>> tags;
   final double? composite;
+  final String summary;
+  final String summarySource;
+  final List<Map<String, dynamic>> reviews;
+  final String whySource;
+  final String doubanUrl;
+
+  bool get hasRealContent =>
+      summary.trim().isNotEmpty || reviews.isNotEmpty;
 
   factory Book.fromJson(Map<String, dynamic> json) {
     return Book(
@@ -120,6 +133,11 @@ class Book {
       meta: _str(json['meta']),
       tags: _mapList(json['tags']),
       composite: _double(json['composite']),
+      summary: _str(json['summary']),
+      summarySource: _str(json['summary_source']),
+      reviews: _mapList(json['reviews']),
+      whySource: _str(json['why_source']),
+      doubanUrl: _str(json['douban_url']),
     );
   }
 

@@ -109,6 +109,8 @@ DEFAULTS: dict = {
     # 点「不感兴趣」后是否立刻从候选池补一本上来。
     # 关掉后书单会变少，需要手动点「换一批」才补齐。
     "auto_refill": True,
+    # 生成书单后在后台补齐豆瓣简介/高赞短评（热路径不等它）
+    "content_auto_enrich": True,
     "theme": "warm",
     "llm_enabled": False,
     "llm_provider_id": "",

@@ -393,7 +393,33 @@
       const metaExtra = book.meta && String(book.meta) !== String(book.author || '')
         ? '<p class="meta meta-dim">' + esc(book.meta) + '</p>'
         : '';
-      const why = book.why ? '<p class="why">' + esc(book.why) + '</p>' : '';
+      const summary = String(book.summary || '').trim();
+      const reviews = (Array.isArray(book.reviews) ? book.reviews : []).filter(function (r) {
+        return r && String(r.content || '').trim();
+      }).slice(0, 3);
+      // 有真实豆瓣简介/短评时，不再显示「豆瓣 9.1 分…口碑新书」这种模板废话；
+      // 没有简介的书（豆瓣查不到）才用模板 why 兜底；大模型写的 why 保留。
+      const hasRealContent = !!(summary || reviews.length);
+      const showWhy = !!book.why && !(hasRealContent && book.why_source === 'template');
+      const why = showWhy ? '<p class="why">' + esc(book.why) + '</p>' : '';
+      let contentHtml = '';
+      if (summary) {
+        contentHtml += '<div class="book-desc">' +
+          '<span class="desc-label">' + esc(book.summary_source || '豆瓣简介') + '</span>' +
+          '<p class="book-summary">' + esc(summary) + '</p></div>';
+      }
+      if (reviews.length) {
+        const reviewHtml = reviews.map(function (r) {
+          const votes = parseInt(r.votes || 0, 10) || 0;
+          const head = '<span class="review-author">' + esc(r.author || '豆瓣读者') + '</span>' +
+            (r.rating ? '<span class="review-rating">' + esc(r.rating) + '</span>' : '') +
+            (votes ? '<span class="review-votes">' + votes + ' 人觉得有用</span>' : '') +
+            (r.url ? '<a class="review-src" href="' + esc(r.url) + '" target="_blank" rel="noopener">原文</a>' : '');
+          return '<div class="review"><div class="review-head">' + head + '</div>' +
+            '<p class="review-text">' + esc(String(r.content || '')) + '</p></div>';
+        }).join('');
+        contentHtml += '<div class="book-reviews"><span class="reviews-label">豆瓣高赞短评</span>' + reviewHtml + '</div>';
+      }
       const tagBits = (Array.isArray(book.tags) ? book.tags : []).map(function (t) {
         const label = t && t.tag ? String(t.tag) : '';
         if (!label) return '';
@@ -426,7 +452,7 @@
         '<div class="titleline"><h2 class="book-title">' + titleHtml + '</h2>' +
         (source ? '<span class="badge badge-source">' + esc(source) + '</span>' : '') +
         '<span class="status" role="status"></span></div>' +
-        metaLine + tagLine + metaExtra + why + buy +
+        metaLine + tagLine + metaExtra + why + contentHtml + buy +
         '</div>' +
         '<div class="feedback" aria-label="口味反馈">' +
         '<button class="fb-btn" type="button" data-verdict="like" data-title="' + esc(title) +

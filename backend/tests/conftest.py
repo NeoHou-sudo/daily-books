@@ -14,6 +14,7 @@ def _isolated_home():
     tmp = tempfile.mkdtemp(prefix="daily-books-test-")
     os.environ["DAILY_BOOKS_HOME"] = tmp
     os.environ["DAILY_BOOKS_DOWNLOADS"] = str(Path(tmp) / "downloads")
+    os.environ["DAILY_BOOKS_NO_AUTO_ENRICH"] = "1"   # 测试不联网补简介/短评
     yield Path(tmp)
     # 不主动删除，方便失败时排查；系统临时目录会自己清理
 
@@ -28,7 +29,7 @@ def clean_db():
         # search_cache / tag_taste 是服务层懒建的表，可能还不存在，逐个容错
         for table in ("settings", "secrets", "llm_providers", "mail_accounts",
                       "downloads", "booklists", "door_state", "catalog_books",
-                      "feedback", "tag_taste", "search_cache"):
+                      "feedback", "tag_taste", "search_cache", "book_content"):
             try:
                 conn.execute(f"DELETE FROM {table}")
             except Exception:

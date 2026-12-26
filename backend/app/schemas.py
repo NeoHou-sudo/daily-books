@@ -24,6 +24,7 @@ class SettingsPayload(BaseModel):
     format_disabled: list[str] | None = None
     explore_ratio: float | None = Field(default=None, ge=0.0, le=0.5)
     auto_refill: bool | None = None
+    content_auto_enrich: bool | None = None
     theme: str | None = None
     llm_enabled: bool | None = None
     llm_provider_id: str | None = None

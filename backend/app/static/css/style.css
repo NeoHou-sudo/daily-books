@@ -1850,3 +1850,72 @@ a.rating-chip:hover {
   .fmt-chip { font-size: 11.5px; padding: 3px 9px; }
   .cbook-dl { margin-left: 0; width: 100%; margin-top: 6px; }
 }
+
+
+/* ---- 书单：豆瓣简介 + 高赞短评 ---- */
+.book-desc {
+  margin: 8px 0 6px;
+  padding: 10px 12px;
+  background: #fffdf8;
+  border: 1px solid #e7dcc8;
+  border-left: 3px solid #c98a5a;
+  border-radius: 10px;
+}
+.desc-label {
+  display: inline-block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .5px;
+  color: #9c3d1c;
+}
+.book-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.75;
+  color: #3c4a40;
+  white-space: pre-line;
+  word-break: break-word;
+}
+.book-reviews {
+  margin: 6px 0 8px;
+  padding: 8px 12px 4px;
+  background: #fbf7ee;
+  border: 1px solid #e7dcc8;
+  border-radius: 10px;
+}
+.reviews-label {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 11px;
+  letter-spacing: .5px;
+  color: #8a9188;
+}
+.review { padding: 7px 0; }
+.review + .review { border-top: 1px dashed #e3d8c4; }
+.review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+  font-size: 11.5px;
+  color: #8a9188;
+}
+.review-author { color: #5d6a60; font-weight: 600; }
+.review-rating { color: #b9632b; }
+.review-votes { color: #9c9484; }
+.review-src { margin-left: auto; color: #b9632b; text-decoration: none; }
+.review-src:hover { text-decoration: underline; }
+.review-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: #4e5b51;
+  word-break: break-word;
+}
+@media (max-width: 640px) {
+  .book-desc { padding: 8px 10px; }
+  .book-summary { font-size: 12.5px; }
+  .book-reviews { padding: 6px 10px 2px; }
+}

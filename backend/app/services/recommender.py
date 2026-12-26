@@ -1450,6 +1450,13 @@ def generate(count: int | None = None) -> dict:
         schedule_llm_reasons(day)
     except Exception as exc:  # noqa: BLE001
         log.warning("后台推荐语调度失败：%s: %s", type(exc).__name__, exc)
+    # 豆瓣简介 + 高赞短评同样后台补齐（书单先秒出，页面刷新即可看到内容）。
+    try:
+        from . import book_content
+
+        book_content.schedule_enrichment(day)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("后台简介/短评调度失败：%s: %s", type(exc).__name__, exc)
     log.info("书单生成完成：%d 本，耗时 %.1f ms", len(books),
              (time.perf_counter() - started) * 1000)
     return {"day": day, "count": len(books), "books": books}

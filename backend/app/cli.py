@@ -114,6 +114,30 @@ def _warm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _enrich_content(args: argparse.Namespace) -> int:
+    """补齐书单的豆瓣简介与高赞短评（联网，约每本 1 秒）。"""
+    from .db import init_db
+    from .services import book_content, recommender
+
+    init_db()
+    day = args.day or recommender._today()
+    data = recommender.get_booklist(day)
+    if not data or not data.get("books"):
+        print(f"{day} 还没有书单，先刷新一次书单")
+        return 1
+    books = data["books"]
+    print(f"书单 {len(books)} 本：补简介 / 短评（force={args.force}）…")
+    result = book_content.enrich_books(books, force=args.force)
+    print("完成：", result)
+    for book in books[:]:  # 打印摘要便于确认
+        key_content = book_content.get_content(book_content.core_key(book.get("title", "")))
+        if key_content and (key_content.get("summary") or key_content.get("reviews")):
+            print(f"  {book['title'][:26]:28} 简介 {len(key_content.get('summary') or '')} 字 · 短评 {len(key_content.get('reviews') or [])} 条")
+        else:
+            print(f"  {book['title'][:26]:28} （无内容）")
+    return 0
+
+
 def _version(_: argparse.Namespace) -> int:
     from . import __version__
 
@@ -143,6 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     p_warm.add_argument("--limit", type=int, default=6, help="最多搜几个词，默认 6")
     p_warm.add_argument("--douban", action="store_true", help="同时刷新豆瓣候选池")
     p_warm.set_defaults(func=_warm)
+
+    p_content = sub.add_parser("enrich-content", help="补齐书单的豆瓣简介与高赞短评（联网）")
+    p_content.add_argument("--day", default="", help="哪天的书单，默认今天")
+    p_content.add_argument("--force", action="store_true", help="忽略缓存强制重抓")
+    p_content.set_defaults(func=_enrich_content)
 
     p_ver = sub.add_parser("version", help="显示版本")
     p_ver.set_defaults(func=_version)

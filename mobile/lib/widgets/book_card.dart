@@ -143,7 +143,8 @@ class BookCard extends StatelessWidget {
                         style: const TextStyle(fontSize: 12, color: kMuted),
                       ),
                     ],
-                    if (book.why.isNotEmpty) ...<Widget>[
+                    if (book.why.isNotEmpty &&
+                        !(book.hasRealContent && book.whySource == 'template')) ...<Widget>[
                       const SizedBox(height: 6),
                       Text(
                         book.why,
@@ -151,6 +152,70 @@ class BookCard extends StatelessWidget {
                           fontSize: 13,
                           color: kInk,
                           height: 1.4,
+                        ),
+                      ),
+                    ],
+                    if (book.summary.trim().isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 9),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFFDF8),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: kLine),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              book.summarySource.isEmpty ? '豆瓣简介' : book.summarySource,
+                              style: const TextStyle(fontSize: 11, color: kPrimary, fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              book.summary,
+                              style: const TextStyle(fontSize: 12.5, color: kInk, height: 1.65),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (book.reviews.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+                        decoration: BoxDecoration(
+                          color: kCard,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: kLine),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            const Text('豆瓣高赞短评', style: TextStyle(fontSize: 11, color: kMuted)),
+                            ...book.reviews.take(3).map((Map<String, dynamic> r) {
+                              final int votes = (r['votes'] is num) ? (r['votes'] as num).toInt() : 0;
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 6, bottom: 4),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      '${r['author'] ?? '豆瓣读者'}${votes > 0 ? ' · $votes 人觉得有用' : ''}${(r['rating'] ?? '') != '' ? ' · ${r['rating']}' : ''}',
+                                      style: const TextStyle(fontSize: 11, color: kMuted),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${r['content'] ?? ''}',
+                                      style: const TextStyle(fontSize: 12.5, color: kInk, height: 1.6),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }),
+                          ],
                         ),
                       ),
                     ],
