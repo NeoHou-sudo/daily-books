@@ -5,14 +5,35 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
-**v3.1.0（2026-12-26）**：手机端补齐 Z-Library（网址 / 登录 / 搜索下载）与大模型（服务商 / 推荐理由）入口；
-书架与阅读器改成开源阅读（Legado）原版；推荐卡片点开是书籍详情页（豆瓣简介、当当价格、一键下载）。
+**v3.1.1（2026-12-26）**：修掉「获取最新网址」卡死与登录 503 只报错不换入口；推荐页去掉所有按钮、
+向下滑自动继续加载；阅读器按挖孔/刘海让开顶部，翻页有动画、左右滑动可翻、不再出现重影字；
+底部胶囊栏选中高亮占满整格。v3.1.0 补齐的 Z-Library / 大模型入口、开源阅读式书架与阅读器、
+书籍详情页（豆瓣简介、当当价格、一键下载）保持不变。
 推荐 / 书库 / 书源 / 听书 / 备份都在一套 Rust 核心（`crates/`），安卓是 Flutter 三栏原生界面，
 桌面是 Tauri 2 壳。安卓装 APK 后完全本地离线运行。
 
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.1.1 修复（2026-12-26）
+
+八条反馈里的第 1 / 2 / 3 / 5 / 8 条在这一版修完（第 4 条「阅读生涯」、第 6 / 7 条按计划在下一批做）。
+原图与验收记录见
+[`docs/ship/2026-12-26-mature-reader-evidence/`](docs/ship/2026-12-26-mature-reader-evidence/)。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/01-tabbar-shelf.png" width="230"><br>胶囊栏：选中高亮占满整格</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/02-feed-no-buttons.png" width="230"><br>推荐页：没有任何加载按钮</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/03-feed-exhausted.png" width="230"><br>滑到底：已经到底了，下拉可重新开始</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/04-reader-cutout-footer.png" width="230"><br>挖孔屏：正文避开摄像头 + 页脚页码</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/05-turn-mid-animation.png" width="230"><br>翻页动画中间帧（新页不透明，无重影）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/07-zlib-offline-error.png" width="230"><br>获取网址失败：中文原因，界面不卡</td>
+  </tr>
+</table>
 
 ## v3 原生版界面
 
