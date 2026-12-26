@@ -44,3 +44,17 @@ adb shell cmd overlay enable com.android.internal.display.cutout.emulation.hole
 ```
 
 旧的复现截图（修复前）：`cutout-bug-2026-12-26.png`、`turn-overlap-1-2026-12-26.png`、`turn-overlap-2-2026-12-26.png`。
+
+## v3.1.2 热修记录（2026-12-26）
+
+用户反馈：v3.1.1 上「一刷新 zlib 网站就闪退」。
+
+- 现场证据（模拟器 ANR 记录）：点「获取最新网址」时主线程停在 `dailybooks_ffi_call`（同步联网），
+  `adb logcat -b events` 里有 `am_anr ... Waited 5007ms for MotionEvent ... (264.0, 781.0)` —— 正是这个按钮。
+- 根因：后台线程 `_BridgeWorker.start()` 对同一个 `ReceivePort` 监听了两次（启动握手一次、构造里又一次），
+  `ReceivePort` 只能监听一次，启动必抛异常 → 静默退回同步调用。
+- 修法：只监听一次；失败时先关掉半启动的工作线程再降级，并打印日志。
+- 回归测试：`mobile/test/native_bridge_worker_test.dart`（旧代码失败、新代码通过）。
+- 修复后复测：用 iptables 掐断全部 HTTPS 让探测卡满 25 秒，期间界面可滚动、按钮显示「获取中…」，
+  25 秒后提示「25 秒内没有找到可用入口，请检查网络后重试」，无新的 `am_anr` 记录。
+  截图：`shots/09-hotfix-probing-2s.png`、`shots/10-hotfix-probing-scrolled.png`、`shots/11-hotfix-timeout-result.png`。

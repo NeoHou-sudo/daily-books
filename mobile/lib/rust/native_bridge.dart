@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 
 typedef _FfiCallNative = Pointer<Utf8> Function(
   Pointer<Utf8> method,
@@ -74,8 +75,9 @@ class NativeBridge {
     _worker = null;
 
     // 先在后台线程里试一次；失败再退回同步调用（降级，界面可能短暂卡顿）。
+    _BridgeWorker? worker;
     try {
-      final _BridgeWorker worker = await _BridgeWorker.start();
+      worker = await _BridgeWorker.start();
       final Map<String, dynamic> opened = await worker.request(<String, dynamic>{'type': 'open'});
       if (opened['ok'] != true) {
         throw StateError('${opened['error'] ?? '无法加载 libdailybooks.so'}');
@@ -99,7 +101,10 @@ class NativeBridge {
       lastError = '${appInfo['error'] ?? 'Rust 引擎初始化失败'}';
       return;
     } catch (error) {
-      // 后台线程不可用：退回原来的同步初始化。
+      // 后台线程不可用：先关掉半启动的工作线程，再退回原来的同步初始化。
+      // 同步模式下长联网（例如探测 Z-Library 网址）会占住界面线程，所以这里要留日志。
+      worker?.dispose();
+      debugPrint('后台工作线程不可用，退回同步调用：$error');
       _initSync(dataHome);
       return;
     }
@@ -155,6 +160,22 @@ class NativeBridge {
     } catch (error) {
       available = false;
       lastError = '$error';
+    }
+  }
+
+  /// 测试用：验证后台线程能启动并完成一次请求往返（不依赖动态库是否存在）。
+  @visibleForTesting
+  static Future<bool> debugWorkerRoundTrip() async {
+    _BridgeWorker? worker;
+    try {
+      worker = await _BridgeWorker.start();
+      final Map<String, dynamic> res = await worker.request(<String, dynamic>{'type': 'open'});
+      // 有回包就说明消息通道通了（没有 .so 时内容是 {ok:false}，同样算通）。
+      return res.containsKey('ok');
+    } catch (_) {
+      return false;
+    } finally {
+      worker?.dispose();
     }
   }
 
@@ -245,9 +266,7 @@ class NativeBridge {
 
 /// 后台工作线程：FFI 调用同步执行在它自己的 isolate 里，不会占住界面线程。
 class _BridgeWorker {
-  _BridgeWorker(this._isolate, this._send, this._receive) {
-    _receive.listen(_onMessage);
-  }
+  _BridgeWorker(this._isolate, this._send, this._receive);
 
   final Isolate _isolate;
   final SendPort _send;
@@ -266,21 +285,26 @@ class _BridgeWorker {
       errorsAreFatal: false,
     );
     final Completer<SendPort> ready = Completer<SendPort>();
-    late _BridgeWorker worker;
+    _BridgeWorker? worker;
+    // ReceivePort 只能监听一次：握手、异常通知、正常返回都在这一个监听里分发。
     receive.listen((dynamic message) {
       if (message is SendPort) {
         if (!ready.isCompleted) ready.complete(message);
         return;
       }
+      final _BridgeWorker? current = worker;
+      if (current == null) return;
       if (message is List && message.length >= 2) {
         // isolate 未捕获异常：把所有等待中的调用都失败掉。
-        for (final Completer<Map<String, dynamic>> c in worker._pending.values) {
+        for (final Completer<Map<String, dynamic>> c in current._pending.values) {
           if (!c.isCompleted) {
             c.complete(<String, dynamic>{'ok': false, 'error': '后台线程异常：${message[0]}'});
           }
         }
-        worker._pending.clear();
+        current._pending.clear();
+        return;
       }
+      current._onMessage(message);
     });
     final SendPort send = await ready.future.timeout(const Duration(seconds: 10));
     worker = _BridgeWorker(isolate, send, receive);
