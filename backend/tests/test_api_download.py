@@ -130,3 +130,34 @@ def test_successful_download_triggers_list_regeneration(auth_client, fake_downlo
     result = _wait(body["job_id"], auth_client)
     assert result["state"] == "done"
     assert calls == ["regen"]
+
+
+def test_download_relogins_and_retries_on_antibot_redirect(auth_client, fake_download, monkeypatch):
+    """遇到 Z-Library 反爬跳转（zh.fuckanthropic.ru）要清会话重登后重试，而不是直接失败。"""
+    from app.api import download as download_api
+
+    class AntiBotOnceClient:
+        def __init__(self):
+            self.calls = 0
+            self.relogins = 0
+
+        def download_best(self, title, dest=None, prefer="epub"):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Z-Library 跳转到异常页面（可能触发反爬校验）：zh.fuckanthropic.ru")
+            return {"ok": True, "title": "神墓", "file": "/tmp/神墓.epub",
+                    "ext": "epub", "rating": 5.0, "size": 100}
+
+        def relogin(self):
+            self.relogins += 1
+            return {"ok": True}
+
+    client = AntiBotOnceClient()
+    monkeypatch.setattr(download_api.zlib_client, "get_client", lambda: client)
+    monkeypatch.setattr(download_api, "_regenerate_after_downloads", lambda: None)
+    body = auth_client.post("/api/download", json={"titles": ["神墓"]}).json()
+    result = _wait(body["job_id"], auth_client)
+    assert result["state"] == "done"
+    item = result["results"][0]
+    assert item["ok"] is True and item["requested_title"] == "神墓"
+    assert client.relogins == 1 and client.calls == 2

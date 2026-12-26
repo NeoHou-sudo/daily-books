@@ -420,7 +420,25 @@ class ZlibClient:
             # 完全跳过登录页和校验。
             if not _has_key():
                 log.info("Z-Library 登录：打开登录页（可能先经过浏览器校验）")
-                page.goto(f"{base}/login", timeout=120000, wait_until="domcontentloaded")
+                allowed = ("z-lib", "z-library", "1lib", "libb", "zlibrary")
+                for _try in range(3):
+                    try:
+                        page.goto(f"{base}/login", timeout=120000, wait_until="domcontentloaded")
+                    except Exception as exc:
+                        log.info("Z-Library 登录：打开登录页失败 %s", type(exc).__name__)
+                        time.sleep(2)
+                        continue
+                    host = ""
+                    try:
+                        from urllib.parse import urlparse
+
+                        host = (urlparse(page.url).hostname or "").lower()
+                    except Exception:
+                        pass
+                    if not host or any(tag in host for tag in allowed):
+                        break
+                    log.info("Z-Library 登录页被跳到异常域名 %s，重试", host)
+                    time.sleep(2.5)
                 log.info("Z-Library 登录：登录页已到（%s）", page.title()[:40])
                 deadline = time.time() + 150
                 form_ready = False
@@ -488,6 +506,36 @@ class ZlibClient:
         if isinstance(info.get("quota"), dict):
             result["quota"] = info["quota"]
         return result
+
+    def relogin(self) -> dict:
+        """强制清除旧 cookie 并重新登录。
+
+        Z-Library 会把失效/被风控的会话跳到异常域名（zh.fuckanthropic.ru），
+        这种状态下的 search 永远不会成功；必须走完整登录流程换新会话。
+        """
+        creds = credentials()
+        if not creds:
+            raise RuntimeError("尚未绑定 Z-Library 账号，无法重新登录")
+
+        def clear(page):
+            try:
+                self.session._ctx.clear_cookies()
+            except Exception:
+                pass
+            return True
+
+        try:
+            self.session.run(clear, timeout=40)
+        except Exception:
+            pass
+        try:
+            _browser_state_path().unlink(missing_ok=True)
+        except Exception:
+            pass
+        self._logged_in = False
+        info = self._login_with(*creds)
+        self._logged_in = True
+        return {"ok": True, "address": info.get("address") or base_url()}
 
     def logout(self) -> None:
         from ..db import delete_secret
@@ -603,6 +651,66 @@ class ZlibClient:
         return pick_best(cards, prefer=prefer)
 
     # -- 下载 ------------------------------------------------------------
+    def download_card(self, best: dict, title_hint: str = "",
+                      dest: Path | None = None) -> dict:
+        """下载一张已选好的搜索结果卡（只下载，不重复搜索）。"""
+        from .. import config
+
+        started = time.monotonic()
+        dest = dest or config.download_dir()
+        base = base_url()
+        ext = best.get("extension") or "bin"
+        href = _absolute(best["href"], base)
+
+        def work(page):
+            page.goto(href, timeout=90000, wait_until="domcontentloaded")
+            page.wait_for_selector("#main, h1", timeout=45000)
+            time.sleep(1.5)
+            dl_url = resolve_download_url(page, ext)
+            if not dl_url:
+                raise RuntimeError("详情页上没找到下载链接（/dl/）")
+            resp = self.session._ctx.request.get(dl_url, timeout=600000)
+            return {
+                "ok": bool(resp.ok),
+                "status": int(resp.status),
+                "headers": dict(resp.headers or {}),
+                "body": resp.body(),
+            }
+
+        try:
+            result = self.session.run(work, timeout=660)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "title": best.get("title") or title_hint,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        status = int(result.get("status") or 0)
+        headers = result.get("headers") or {}
+        body = result.get("body") or b""
+        if not result.get("ok"):
+            return {"ok": False, "title": best.get("title") or title_hint, "ext": ext,
+                    "error": f"下载请求失败 HTTP {status}"}
+        content_type = (headers.get("content-type") or "").lower()
+        if is_rejection(content_type, body):
+            snippet = re.sub(r"<[^>]+>", " ", body[:600].decode("utf-8", "replace"))
+            snippet = re.sub(r"\s+", " ", snippet).strip()[:160]
+            return {"ok": False, "title": best.get("title") or title_hint, "ext": ext,
+                    "error": f"下载返回网页而非文件（{content_type.split(';')[0]}），"
+                             f"可能登录失效或额度用尽：{snippet}"}
+        disposition = headers.get("content-disposition") or ""
+        filename = filename_from_disposition(disposition, best.get("title") or title_hint, ext)
+        dest.mkdir(parents=True, exist_ok=True)
+        target = unique_path(dest, filename)
+        target.write_bytes(body)
+        return {
+            "ok": True,
+            "title": best.get("title") or title_hint,
+            "author": best.get("author") or "",
+            "ext": ext,
+            "rating": float(best.get("rating") or 0),
+            "file": str(target),
+            "size": len(body),
+            "seconds": round(time.monotonic() - started, 1),
+        }
+
     def download_best(self, title: str, dest: Path | None = None,
                       prefer: str = "epub") -> dict:
         from .. import config
@@ -628,7 +736,7 @@ class ZlibClient:
             dl_url = resolve_download_url(page, ext)
             if not dl_url:
                 raise RuntimeError("详情页上没找到下载链接（/dl/）")
-            resp = self.session._ctx.request.get(dl_url, timeout=180000)
+            resp = self.session._ctx.request.get(dl_url, timeout=600000)
             # 关键：Playwright 的对象绑定在创建它的线程/greenlet 上。
             # 不能把 resp 对象返回给调用方线程再访问 resp.ok / resp.body()，
             # 否则抛 "Cannot switch to a different thread"；必须在工作线程内
@@ -640,7 +748,7 @@ class ZlibClient:
                 "body": resp.body(),
             }
 
-        result = self.session.run(work, timeout=300)
+        result = self.session.run(work, timeout=660)
         status = int(result.get("status") or 0)
         headers = result.get("headers") or {}
         body = result.get("body") or b""

@@ -36,10 +36,22 @@ def _trim_locked() -> None:
         del _jobs[job_id]
 
 
+ANTI_BOT_ERROR = re.compile(r"异常页面|反爬|跳转", re.I)
 TRANSIENT_ERROR = re.compile(
-    r"Timeout|timed out|ERR_|net::|Target closed|browser has been closed|超时|断开|导航|异常页面|反爬|0 条结果",
+    r"Timeout|timed out|ERR_|net::|Target closed|browser has been closed|超时|断开|导航|0 条结果",
     re.I,
 )
+
+
+def _try_download(client, title: str, prefer: str) -> dict:
+    try:
+        result = client.download_best(title, prefer=prefer)
+    except Exception as exc:  # noqa: BLE001 - 单本失败不影响整批
+        result = {"ok": False, "title": title, "error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(result, dict):
+        result = {"ok": False, "title": title, "error": "下载器返回异常"}
+    result["requested_title"] = title
+    return result
 
 
 def _regenerate_after_downloads() -> None:
@@ -58,28 +70,26 @@ def _run(job_id: str, titles: list[str], prefer: str) -> None:
     ok_count = 0
     try:
         for title in titles:
-            try:
-                result = client.download_best(title, prefer=prefer)
-            except Exception as exc:  # noqa: BLE001 - 单本失败不影响整批
-                result = {"ok": False, "title": title,
-                          "error": f"{type(exc).__name__}: {exc}"}
-            if not isinstance(result, dict):
-                result = {"ok": False, "title": title, "error": "下载器返回异常"}
-            # 结果里的 title 是 Z-Library 实际书名（常与请求书名不同，如
-            # 「思考, 快与慢 = Thinking, Fast and Slow」），必须带上请求书名，
-            # 否则前端按 title 对不上行，会把已经下载成功的书误报成「没有返回结果」。
-            result["requested_title"] = title
-            if not result.get("ok") and TRANSIENT_ERROR.search(str(result.get("error") or "")):
-                time.sleep(1.5)
+            # 结果里的 title 是 Z-Library 实际书名（常与请求书名不同），必须带上
+            # requested_title 让前端按请求书名对齐。
+            result = _try_download(client, title, prefer)
+            err = str(result.get("error") or "")
+            if not result.get("ok") and ANTI_BOT_ERROR.search(err):
+                # Z-Library 把失效/被风控的会话跳到异常域名：清 cookie 强制重新登录，
+                # 然后用新会话重试这一本；否则后续每一本都会撞同一个反爬跳转。
+                log.warning("下载《%s》遇到反爬跳转，正在重新登录 Z-Library", title)
                 try:
-                    retry = client.download_best(title, prefer=prefer)
+                    client.relogin()
+                    result = _try_download(client, title, prefer)
+                    result["relogged_in"] = True
                 except Exception as exc:  # noqa: BLE001
-                    retry = {"ok": False, "title": title,
-                             "error": f"{type(exc).__name__}: {exc}"}
-                if isinstance(retry, dict):
-                    retry["requested_title"] = title
-                    retry["retried"] = True
-                    result = retry
+                    result["relogin_error"] = f"{type(exc).__name__}: {exc}"
+                err = str(result.get("error") or "")
+            if not result.get("ok") and TRANSIENT_ERROR.search(err):
+                time.sleep(1.5)
+                retry = _try_download(client, title, prefer)
+                retry["retried"] = True
+                result = retry
             if result.get("ok"):
                 ok_count += 1
                 try:
