@@ -6,6 +6,7 @@
 //! - 未知方法返回中文错误；内部 panic 一律被捕获，不会冒泡给调用方。
 
 mod covers;
+mod feed;
 mod handlers_backup;
 mod handlers_bookshelf;
 mod handlers_core;
@@ -176,6 +177,8 @@ pub struct AppService {
     pub(crate) zlib: Mutex<Option<Arc<dailybooks_net::zlib::ZlibClient>>>,
     /// 最近一次成功读取的下载额度（避免 `zlib.status` 联网）。
     pub(crate) zlib_quota: Mutex<Option<dailybooks_net::zlib::Quota>>,
+    /// 推荐流会话（一次浏览一个，按 session_id 找）。
+    pub(crate) feed_sessions: Mutex<std::collections::HashMap<String, feed::FeedSession>>,
 }
 
 impl AppService {
@@ -210,6 +213,7 @@ impl AppService {
             tts: TtsManager::new(),
             zlib: Mutex::new(None),
             zlib_quota: Mutex::new(None),
+            feed_sessions: Mutex::new(std::collections::HashMap::new()),
         };
         svc.apply_tts_settings(&settings);
         Ok(svc)
@@ -269,6 +273,9 @@ impl AppService {
             return v;
         }
         if let Some(v) = covers::handle(self, method, params) {
+            return v;
+        }
+        if let Some(v) = feed::handle(self, method, params) {
             return v;
         }
         err(format!("未知方法: {method}"))

@@ -1030,7 +1030,8 @@ class BookshelfScreenState extends State<BookshelfScreen> {
     }
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(10, 4, 10, 24),
+      padding: EdgeInsets.fromLTRB(
+          10, 4, 10, 96 + MediaQuery.viewPaddingOf(context).bottom),
       children: <Widget>[
         if (_error.isNotEmpty) ...<Widget>[
           _errorBox(_error),
@@ -1048,7 +1049,8 @@ class BookshelfScreenState extends State<BookshelfScreen> {
     final bool filtered = _query.isNotEmpty || _group.isNotEmpty || _status.isNotEmpty;
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+      padding: EdgeInsets.fromLTRB(
+          12, 4, 12, 96 + MediaQuery.viewPaddingOf(context).bottom),
       children: <Widget>[
         if (_error.isNotEmpty) ...<Widget>[
           _errorBox(_error),

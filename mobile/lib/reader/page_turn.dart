@@ -29,6 +29,8 @@ class PageTurnPage extends StatefulWidget {
     required this.turn,
     required this.pageId,
     this.perspective = 0.0,
+    this.direction = 1,
+    this.background,
     this.onPageTurned,
   });
 
@@ -41,7 +43,14 @@ class PageTurnPage extends StatefulWidget {
 
   final ReaderPageTurn turn;
 
+  /// 覆盖翻页时「下一页露出的边缘」比例（0 = 不露，越大越像翻起的书页）。
   final double perspective;
+
+  /// 翻页方向：`1` = 往后翻（新页从右进），`-1` = 往前翻（新页从左进）。
+  final int direction;
+
+  /// 页面底色。每页自带不透明底色，翻页时新旧两页不会透出彼此的字（重影）。
+  final Color? background;
 
   /// 翻页动画结束后回调（自动阅读等用它判断能否继续翻页）。
   final VoidCallback? onPageTurned;
@@ -52,7 +61,8 @@ class PageTurnPage extends StatefulWidget {
 
 class _PageTurnPageState extends State<PageTurnPage>
     with SingleTickerProviderStateMixin {
-  static const Duration _duration = Duration(milliseconds: 260);
+  /// 与多看阅读接近的时长：太快看不出动效，太慢像卡住。
+  static const Duration _duration = Duration(milliseconds: 320);
 
   /// 当前页内容（与 widget.child 同步）。
   Widget _current = const SizedBox.shrink();
@@ -63,7 +73,7 @@ class _PageTurnPageState extends State<PageTurnPage>
   /// 上一页内容（用于交叉过渡）。
   Widget? _previous;
 
-  /// 过渡进度：`null` = 静态；0 = 上一页；1 = 当前页。
+  /// 过渡进度：0 = 上一页；1 = 当前页。
   Animation<double>? _progress;
 
   AnimationController? _controller;
@@ -84,7 +94,7 @@ class _PageTurnPageState extends State<PageTurnPage>
       _current = widget.child;
       return;
     }
-    if (!_animating) _runTurn();
+    _runTurn();
   }
 
   @override
@@ -95,30 +105,45 @@ class _PageTurnPageState extends State<PageTurnPage>
 
   void _runTurn() {
     if (widget.pageId == _currentId) return;
+    final AnimationController live = _controller ??= AnimationController(
+      vsync: this,
+      duration: _duration,
+      // 系统「移除动画」时也照常播，否则看起来就是没动画。
+      animationBehavior: AnimationBehavior.preserve,
+    );
+    // 上一次动画还没播完又翻了：直接停掉，从「正在显示的这页」接着往新页过渡。
+    if (_animating) live.stop();
     _previous = _current;
     _current = widget.child;
     _currentId = widget.pageId;
 
-    if (_controller == null) {
-      _controller = AnimationController(vsync: this, duration: _duration);
-    }
-    final AnimationController live = _controller!;
-    _progress = live.drive(Tween<double>(begin: 0, end: 1));
+    _progress = CurvedAnimation(parent: live, curve: Curves.easeOutCubic);
     setState(() => _animating = true);
-    live
-      ..value = 0
-      ..forward()
-      .whenComplete(() {
+    live.value = 0;
+    live.forward().then(
+      (_) {
         if (!mounted) return;
         _previous = null;
         setState(() => _animating = false);
         widget.onPageTurned?.call();
-      });
+      },
+      onError: (Object _) {
+        // 被下一次翻页打断：新的过渡已经在播，这里什么也不做。
+      },
+    );
+  }
+
+  /// 给一页加不透明底色（不传底色时保持原样，方便单测）。
+  Widget _opaque(Widget child) {
+    final Color? background = widget.background;
+    if (background == null) return child;
+    return ColoredBox(color: background, child: child);
   }
 
   /// 页边缘的弧形渐变：从一侧向内由深到透明，模拟纸张弯曲的阴影。
-  Widget _edgeShade(double progress, bool fromRight, Color background) {
-    final Color shadow = Colors.black.withOpacity((0.28 * progress).clamp(0.0, 0.28));
+  Widget _edgeShade(double progress, bool fromRight) {
+    final Color shadow =
+        Colors.black.withOpacity((0.28 * progress).clamp(0.0, 0.28));
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -133,18 +158,19 @@ class _PageTurnPageState extends State<PageTurnPage>
   }
 
   /// 覆盖式翻页里「下一页先露出的边缘」。
-  Widget _peelEdge(double width, Widget next, ReaderPalette palette) {
+  Widget _peelEdge(double width, Widget next) {
     final double peek = (widget.perspective * width).clamp(0.0, width * 0.28);
     if (peek <= 0.5) return const SizedBox.shrink();
     return Positioned(
-      right: 0,
+      right: widget.direction >= 0 ? 0 : null,
+      left: widget.direction >= 0 ? null : 0,
       top: 0,
       bottom: 0,
       width: peek,
       child: ClipRect(
         child: FractionalTranslation(
-          translation: const Offset(-1, 0),
-          child: next,
+          translation: Offset(widget.direction >= 0 ? -1 : 1, 0),
+          child: _opaque(next),
         ),
       ),
     );
@@ -159,7 +185,7 @@ class _PageTurnPageState extends State<PageTurnPage>
       return widget.child;
     }
     if (turn == ReaderPageTurn.none || !_animating || progress == null) {
-      return ClipRect(child: widget.child);
+      return ClipRect(child: _opaque(widget.child));
     }
 
     return AnimatedBuilder(
@@ -176,53 +202,64 @@ class _PageTurnPageState extends State<PageTurnPage>
             return Stack(
               fit: StackFit.expand,
               children: <Widget>[
-                Opacity(opacity: (1.0 - t).clamp(0.0, 1.0), child: previous),
-                Opacity(opacity: t.clamp(0.0, 1.0), child: widget.child),
+                Opacity(
+                    opacity: (1.0 - t).clamp(0.0, 1.0),
+                    child: _opaque(previous)),
+                Opacity(opacity: t.clamp(0.0, 1.0), child: _opaque(widget.child)),
               ],
             );
           case ReaderPageTurn.none:
           case ReaderPageTurn.scroll:
-            return ClipRect(child: widget.child);
+            return ClipRect(child: _opaque(widget.child));
         }
       },
     );
   }
 
   Widget _buildCover(double t, Widget previous, Widget next) {
-    // 旧页整体不动，新页从右滑入并覆盖；滑到 60% 后新页成为主体，
-    // 同时叠加一条左侧弧形阴影，营造「盖住」的层次。
-    final double offset = -1.0 + t;
-    return LayoutBuilder(builder: (BuildContext context, BoxConstraints constraints) {
-      final double width = constraints.maxWidth.isFinite ? constraints.maxWidth : 320;
+    // 旧页整体不动，新页滑入并覆盖；同时叠加一条边缘阴影，营造「盖住」的层次。
+    final int dir = widget.direction >= 0 ? 1 : -1;
+    // 往后翻：新页从右边进；往前翻：新页从左边进。
+    final double offset = dir * (1.0 - t);
+    return LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+      final double width =
+          constraints.maxWidth.isFinite ? constraints.maxWidth : 320;
       return Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          ClipRect(child: previous),
-          if (_previous != null) _peelEdge(width, next, readerPaletteById('warm')),
+          ClipRect(child: _opaque(previous)),
+          if (_previous != null) _peelEdge(width, next),
           ClipRect(
             child: FractionalTranslation(
               translation: Offset(offset, 0),
-              child: next,
+              child: _opaque(next),
             ),
           ),
-          // 新页左边缘的阴影：越靠左越深，覆盖过渡的 0.2–0.9 区间最明显。
+          // 新页边缘的阴影：越靠近中线越深。
           AnimatedBuilder(
             animation: _progress!,
             builder: (BuildContext context, Widget? child) {
-              final double t = _progress!.value;
-              final double depth = ((t - 0.15) * 1.176).clamp(0.0, 1.0);
+              final double now = _progress!.value;
+              final double depth = ((now - 0.15) * 1.176).clamp(0.0, 1.0);
               if (depth <= 0.01) return const SizedBox.shrink();
-              final double edgeWidth = (width * 0.16 * depth).clamp(0.0, width * 0.2);
+              final double edgeWidth =
+                  (width * 0.16 * depth).clamp(0.0, width * 0.2);
               return Positioned(
-                left: 0,
+                left: dir > 0 ? 0 : null,
+                right: dir > 0 ? null : 0,
                 top: 0,
                 bottom: 0,
                 width: edgeWidth,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
+                      begin: dir > 0
+                          ? Alignment.centerLeft
+                          : Alignment.centerRight,
+                      end: dir > 0
+                          ? Alignment.centerRight
+                          : Alignment.centerLeft,
                       colors: <Color>[
                         Colors.black.withOpacity(0.22 * depth),
                         Colors.black.withOpacity(0.06 * depth),
@@ -240,20 +277,20 @@ class _PageTurnPageState extends State<PageTurnPage>
   }
 
   Widget _buildSwipe(double t, Widget previous, Widget next) {
-    final double offset = -1.0 + t;
+    final int dir = widget.direction >= 0 ? 1 : -1;
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
         ClipRect(
           child: FractionalTranslation(
-            translation: Offset(-t, 0),
-            child: previous,
+            translation: Offset(-dir * t, 0),
+            child: _opaque(previous),
           ),
         ),
         ClipRect(
           child: FractionalTranslation(
-            translation: Offset(offset, 0),
-            child: next,
+            translation: Offset(dir * (1.0 - t), 0),
+            child: _opaque(next),
           ),
         ),
       ],

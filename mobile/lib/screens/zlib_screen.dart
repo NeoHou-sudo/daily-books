@@ -163,7 +163,13 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       _busyKind = '';
     });
     if (res['ok'] != true) {
-      _notify('${res['error'] ?? '登录失败'}');
+      final String error = '${res['error'] ?? '登录失败'}';
+      if (error.contains('拦截') || error.contains('503') || error.contains('403')) {
+        // 入口被人机验证拦住：后端已经自动换过一次入口，仍失败就一键换入口。
+        _notifyWithAction(error, '获取最新网址', _refreshAddress);
+      } else {
+        _notify(error);
+      }
       return;
     }
     _showSnack('Z-Library 登录成功');
@@ -214,7 +220,8 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
     });
     final Map<String, dynamic> res = await bridge.call(
       'zlib.address.refresh',
-      <String, dynamic>{'method': 'auto'},
+      // force：用户点这个按钮就是要重新探测，不走 6 小时缓存。
+      <String, dynamic>{'method': 'auto', 'force': true},
     );
     if (!mounted) return;
     setState(() {
@@ -389,6 +396,18 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       _messageOk = false;
     });
     _showSnack(message);
+  }
+
+  void _notifyWithAction(String message, String actionLabel, VoidCallback action) {
+    if (!mounted) return;
+    setState(() {
+      _message = message;
+      _messageOk = false;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      action: SnackBarAction(label: actionLabel, onPressed: action),
+    ));
   }
 
   void _showSnack(String message) {

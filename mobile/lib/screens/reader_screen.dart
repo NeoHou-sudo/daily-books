@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart' show TapUpDetails;
@@ -129,6 +130,21 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   int? _pendingAnchor;
   bool _paginationRefreshScheduled = false;
   int _txtOffset = 0;
+
+  /// 每一页一个选区焦点节点：翻页时选区不串到新页。
+  final Map<int, FocusNode> _pageFocusNodes = <int, FocusNode>{};
+
+  /// 本次翻页方向：1 = 往后翻，-1 = 往前翻（决定动画从哪边进）。
+  int _turnDirection = 1;
+
+  /// 横向滑动累计位移（跟手翻页用）。
+  double _dragDx = 0;
+
+  /// 页脚（时间 + 页码）占的高度，分页时要扣掉，否则最后一行会被压住。
+  static const double _footerHeight = 24;
+
+  FocusNode _focusFor(int page) =>
+      _pageFocusNodes.putIfAbsent(page, () => FocusNode());
 
   // ---------------------------------------------------------------- EPUB / PDF
 
@@ -281,6 +297,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     unawaited(_flushSettings());
     unawaited(TtsService.instance.stop());
     _restoreSystemUi();
+    for (final FocusNode node in _pageFocusNodes.values) {
+      node.dispose();
+    }
+    _pageFocusNodes.clear();
     super.dispose();
   }
 
@@ -1663,6 +1683,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final int next = _pageIndex + delta;
     if (next < 0 || next >= p.pageCount) return;
     setState(() {
+      _turnDirection = delta >= 0 ? 1 : -1;
       _pageIndex = next;
       _pendingAnchor = p.pageAt(next).start;
       _txtOffset = p.pageAt(next).start;
@@ -1805,18 +1826,56 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         letterSpacing: 0,
       );
 
-  EdgeInsets _contentPadding() => EdgeInsets.fromLTRB(
-        _config.marginLeft,
-        _config.marginTop,
-        _config.marginRight,
-        _config.marginBottom,
-      );
+  /// 挖孔 / 刘海 / 状态栏安全区。
+  ///
+  /// 沉浸式（`immersiveSticky`）下状态栏隐藏，`MediaQuery.padding` 变成 0，
+  /// 但 `viewPadding` 仍保留挖孔与导航栏的真实高度，所以两者取大。
+  /// 竖屏只让开上/下，横屏只让开左/右（横屏时挖孔在侧边）。
+  EdgeInsets _safeInsets() {
+    final MediaQueryData mq = MediaQuery.of(context);
+    final EdgeInsets view = mq.viewPadding;
+    final EdgeInsets pad = mq.padding;
+    final double top = math.max(view.top, pad.top);
+    final double bottom = math.max(view.bottom, pad.bottom);
+    final double left = math.max(view.left, pad.left);
+    final double right = math.max(view.right, pad.right);
+    if (mq.orientation == Orientation.portrait) {
+      return EdgeInsets.only(top: top, bottom: bottom);
+    }
+    return EdgeInsets.only(left: left, right: right);
+  }
+
+  EdgeInsets _contentPadding() {
+    final EdgeInsets safe = _safeInsets();
+    return EdgeInsets.fromLTRB(
+      _config.marginLeft + safe.left,
+      _config.marginTop + safe.top,
+      _config.marginRight + safe.right,
+      _config.marginBottom + safe.bottom,
+    );
+  }
 
   /// 点击区域：左 1/3 上一页、右 1/3 下一页、中间 1/3 呼出 / 收起菜单。
   /// 点击区域可配置为「左右翻页 / 上下翻页」。
   Widget _tapArea(double width, double height, {Widget? child}) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
+      // 左右滑动跟手翻页：滑过屏宽 15% 或甩动速度够快就翻页。
+      onHorizontalDragStart: (DragStartDetails _) => _dragDx = 0,
+      onHorizontalDragUpdate: (DragUpdateDetails details) {
+        _dragDx += details.primaryDelta ?? details.delta.dx;
+      },
+      onHorizontalDragEnd: (DragEndDetails details) {
+        final double dx = _dragDx;
+        _dragDx = 0;
+        if (_scrollMode) return;
+        final double velocity = details.primaryVelocity ?? 0;
+        if (dx > width * 0.15 || velocity > 300) {
+          _prevPage();
+        } else if (dx < -width * 0.15 || velocity < -300) {
+          _nextPage();
+        }
+      },
       onTapUp: (TapUpDetails details) {
         final double dx = details.localPosition.dx;
         final double dy = details.localPosition.dy;
@@ -1915,8 +1974,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       final double pageW = constraints.maxWidth > 8 ? constraints.maxWidth : 300;
       final double pageH = constraints.maxHeight > 8 ? constraints.maxHeight : 400;
       if (_scrollMode) return _buildScrollingTxt(style, pageW, pageH);
-      _ensureTxtPaginator(pageW - _config.marginLeft - _config.marginRight,
-          pageH - _config.marginTop - _config.marginBottom, style);
+      final EdgeInsets safe = _safeInsets();
+      _ensureTxtPaginator(
+          pageW -
+              _config.marginLeft -
+              _config.marginRight -
+              safe.horizontal,
+          pageH -
+              _config.marginTop -
+              _config.marginBottom -
+              safe.vertical -
+              _footerHeight,
+          style);
       final TxtPaginator? paginator = _paginator;
       if (paginator == null || paginator.pageCount == 0) {
         return Center(
@@ -1931,27 +2000,62 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           .replaceFirst(RegExp(r'[\r\n]+$'), '');
       final Widget page = Padding(
         padding: _contentPadding(),
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: SelectionArea(
-            focusNode: _selectionFocusNode,
-            onSelectionChanged: _onTextChanged,
-            contextMenuBuilder: _selectionMenuBuilder,
-            child: ReaderText(
-              text: display,
-              style: style,
-              config: _config,
-              paraSpacing: _config.paragraphSpacing,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Expanded(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: SelectionArea(
+                  focusNode: _focusFor(idx),
+                  onSelectionChanged: _onTextChanged,
+                  contextMenuBuilder: _selectionMenuBuilder,
+                  child: ReaderText(
+                    text: display,
+                    style: style,
+                    config: _config,
+                    paraSpacing: _config.paragraphSpacing,
+                  ),
+                ),
+              ),
             ),
-          ),
+            _pageFooter(idx, paginator.pageCount),
+          ],
         ),
       );
       return PageTurnPage(
         child: page,
         turn: _config.pageTurn,
         pageId: idx,
+        direction: _turnDirection,
+        // 每页自带底色：翻页时新旧两页不会透出彼此的字（之前就是这样出重影）。
+        background: _palette.background,
+        perspective: 0.25,
       );
     });
+  }
+
+  /// 页脚小字（多看阅读样式）：左下角时间，右下角页码 + 百分比。
+  Widget _pageFooter(int page, int total) {
+    final TextStyle footerStyle =
+        TextStyle(fontSize: 11, height: 1.2, color: _palette.muted);
+    final double percent = total > 0 ? (page + 1) / total : 0;
+    return SizedBox(
+      height: _footerHeight,
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: Row(
+          children: <Widget>[
+            Text(_formatClock(), style: footerStyle),
+            const Spacer(),
+            Text(
+              '${page + 1}/$total  ${(percent * 100).toStringAsFixed(1)}%',
+              style: footerStyle,
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildScrollingTxt(TextStyle style, double width, double height) {
@@ -1996,16 +2100,21 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   if (_chapterTitle.isNotEmpty) ...<Widget>[
-                    Text(
-                      _chapterTitle,
-                      style: TextStyle(
-                        fontSize: _config.fontSize + 5,
-                        fontWeight: FontWeight.w700,
-                        color: _foreground,
-                        height: 1.4,
-                        fontFamily: readerFontById(_config.fontId).family.isEmpty
-                            ? null
-                            : readerFontById(_config.fontId).family,
+                    SizedBox(
+                      width: double.infinity,
+                      child: Text(
+                        _chapterTitle,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: _config.fontSize + 5,
+                          fontWeight: FontWeight.w700,
+                          color: _foreground,
+                          height: 1.4,
+                          fontFamily:
+                              readerFontById(_config.fontId).family.isEmpty
+                                  ? null
+                                  : readerFontById(_config.fontId).family,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 14),
@@ -2037,28 +2146,34 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Widget _buildEpubReader() {
     final Uint8List? bytes = _fileBytes;
     if (bytes == null) return const SizedBox.shrink();
-    return EpubReaderView(
-      key: _epubKey,
-      fileBytes: bytes,
-      initialCfi: _epubInitialCfi,
-      onProgress: _onEpubProgress,
-      backgroundColorHex: _palette.hexBackground,
-      foregroundColorHex: _palette.hexForeground,
-      fontSize: _config.fontSize,
-      lineHeight: _config.lineHeight,
+    return Padding(
+      padding: _safeInsets(),
+      child: EpubReaderView(
+        key: _epubKey,
+        fileBytes: bytes,
+        initialCfi: _epubInitialCfi,
+        onProgress: _onEpubProgress,
+        backgroundColorHex: _palette.hexBackground,
+        foregroundColorHex: _palette.hexForeground,
+        fontSize: _config.fontSize,
+        lineHeight: _config.lineHeight,
+      ),
     );
   }
 
   Widget _buildPdfReader() {
     final Uint8List? bytes = _fileBytes;
     if (bytes == null) return const SizedBox.shrink();
-    return PdfReaderView(
-      key: _pdfKey,
-      fileBytes: bytes,
-      initialPage: _pdfInitialPage,
-      onProgress: _onPdfProgress,
-      backgroundColorHex: _palette.hexBackground,
-      foregroundColorHex: _palette.hexForeground,
+    return Padding(
+      padding: _safeInsets(),
+      child: PdfReaderView(
+        key: _pdfKey,
+        fileBytes: bytes,
+        initialPage: _pdfInitialPage,
+        onProgress: _onPdfProgress,
+        backgroundColorHex: _palette.hexBackground,
+        foregroundColorHex: _palette.hexForeground,
+      ),
     );
   }
 
@@ -2070,7 +2185,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       color: _palette.panel,
       padding: EdgeInsets.fromLTRB(
         4,
-        MediaQuery.of(context).padding.top + 6,
+        math.max(MediaQuery.of(context).viewPadding.top,
+                MediaQuery.of(context).padding.top) +
+            6,
         8,
         6,
       ),
@@ -2178,8 +2295,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         color: _palette.panel,
         border: Border(top: BorderSide(color: _palette.border)),
       ),
-      child: SafeArea(
-        top: false,
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: math.max(MediaQuery.of(context).viewPadding.bottom,
+              MediaQuery.of(context).padding.bottom),
+        ),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 6),
           child: Row(

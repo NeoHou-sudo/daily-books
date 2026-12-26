@@ -75,7 +75,6 @@ class _HomeShellState extends State<HomeShell> {
     }
     return FeedScreen(
       bridge: widget.bridge,
-      onOpenShelf: () => _select(0),
     );
   }
 
@@ -101,14 +100,15 @@ class _HomeShellState extends State<HomeShell> {
           (int index) => _pages[index] ?? const SizedBox.shrink(),
         ),
       ),
-      bottomNavigationBar: _FloatingTabBar(index: _index, onSelect: _select),
+      bottomNavigationBar: FloatingTabBar(index: _index, onSelect: _select),
     );
   }
 }
 
 /// 酷安式悬浮胶囊底栏：毛玻璃 + 选中项高亮药丸，浮在内容上方。
-class _FloatingTabBar extends StatelessWidget {
-  const _FloatingTabBar({required this.index, required this.onSelect});
+/// 悬浮胶囊底栏（公开给单测量尺寸）。
+class FloatingTabBar extends StatelessWidget {
+  const FloatingTabBar({super.key, required this.index, required this.onSelect});
 
   final int index;
   final ValueChanged<int> onSelect;
@@ -125,27 +125,31 @@ class _FloatingTabBar extends StatelessWidget {
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(36, 0, 36, 10),
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 10),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(32),
+          borderRadius: BorderRadius.circular(33),
           child: BackdropFilter(
             // 毛玻璃：只模糊 App 自身内容（Android 不支持跨窗口模糊，见 README 说明）
             filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
             child: Container(
-              height: 62,
+              height: 66,
               decoration: BoxDecoration(
                 color: (dark ? const Color(0xFF211E19) : Colors.white)
                     .withValues(alpha: 0.72),
-                borderRadius: BorderRadius.circular(32),
+                borderRadius: BorderRadius.circular(33),
                 border: Border.all(
                   color: (dark ? Colors.white : Colors.black).withValues(alpha: 0.06),
                 ),
               ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: <Widget>[
-                  for (int i = 0; i < _tabs.length; i++) _item(i),
-                ],
+              // 每个 tab 均分整条胶囊：选中高亮占满 1/3，不再是一小块。
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                child: Row(
+                  children: <Widget>[
+                    for (int i = 0; i < _tabs.length; i++)
+                      Expanded(child: _item(i, dark)),
+                  ],
+                ),
               ),
             ),
           ),
@@ -154,35 +158,39 @@ class _FloatingTabBar extends StatelessWidget {
     );
   }
 
-  Widget _item(int i) {
+  Widget _item(int i, bool dark) {
     final bool selected = i == index;
     final (IconData icon, IconData selectedIcon, String label) = _tabs[i];
+    // 选中：整格浅底 + 主色图标文字（比原来「小白药丸」大气，也更像酷安）。
+    final Color highlight = dark
+        ? const Color(0xFF4A2F1D)
+        : kPrimary.withValues(alpha: 0.16);
+    final Color idle = kInk.withValues(alpha: 0.72);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => onSelect(i),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         curve: Curves.easeOut,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         decoration: BoxDecoration(
-          color: selected ? kPrimary : Colors.transparent,
-          borderRadius: BorderRadius.circular(20),
+          color: selected ? highlight : Colors.transparent,
+          borderRadius: BorderRadius.circular(27),
         ),
         child: Column(
-          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             Icon(
               selected ? selectedIcon : icon,
-              size: 22,
-              color: selected ? Colors.white : kInk.withValues(alpha: 0.75),
+              size: 24,
+              color: selected ? kPrimary : idle,
             ),
-            const SizedBox(height: 2),
+            const SizedBox(height: 3),
             Text(
               label,
               style: TextStyle(
-                fontSize: 10.5,
+                fontSize: 11,
                 fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                color: selected ? Colors.white : kInk.withValues(alpha: 0.75),
+                color: selected ? kPrimary : idle,
               ),
             ),
           ],

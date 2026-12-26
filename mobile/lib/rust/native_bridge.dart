@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
@@ -50,6 +52,10 @@ class NativeBridge {
   _FfiInitDart? _initFn;
   String? _lastDataHome;
 
+  /// 后台工作线程：所有 FFI 调用都在这里跑，界面线程只等结果。
+  /// 为空表示退回「同步调用」（旧行为，仅作降级）。
+  _BridgeWorker? _worker;
+
   /// 加载动态库并初始化服务；任何失败都只记录到 [lastError]，不抛异常。
   ///
   /// [dataHome] 为空时由 Rust 侧使用默认数据目录（Android 上建议传入
@@ -64,7 +70,42 @@ class NativeBridge {
     _callFn = null;
     _freeFn = null;
     _initFn = null;
+    _worker?.dispose();
+    _worker = null;
 
+    // 先在后台线程里试一次；失败再退回同步调用（降级，界面可能短暂卡顿）。
+    try {
+      final _BridgeWorker worker = await _BridgeWorker.start();
+      final Map<String, dynamic> opened = await worker.request(<String, dynamic>{'type': 'open'});
+      if (opened['ok'] != true) {
+        throw StateError('${opened['error'] ?? '无法加载 libdailybooks.so'}');
+      }
+      final Map<String, dynamic> initRes = await worker.request(<String, dynamic>{
+        'type': 'init',
+        'dataHome': dataHome ?? _lastDataHome ?? '',
+      });
+      if (initRes['ok'] != true) {
+        throw StateError('${initRes['error'] ?? 'Rust 引擎初始化失败'}');
+      }
+      final Map<String, dynamic> appInfo = await worker.call('app.info');
+      if (appInfo['ok'] == true) {
+        _worker = worker;
+        available = true;
+        info = appInfo;
+        lastError = '';
+        return;
+      }
+      worker.dispose();
+      lastError = '${appInfo['error'] ?? 'Rust 引擎初始化失败'}';
+      return;
+    } catch (error) {
+      // 后台线程不可用：退回原来的同步初始化。
+      _initSync(dataHome);
+      return;
+    }
+  }
+
+  void _initSync(String? dataHome) {
     try {
       final DynamicLibrary library = _openLibrary();
       _callFn = library.lookupFunction<_FfiCallNative, _FfiCallDart>(
@@ -131,92 +172,14 @@ class NativeBridge {
         'error': lastError.isNotEmpty ? lastError : 'Rust 引擎不可用',
       };
     }
+    final _BridgeWorker? worker = _worker;
+    if (worker != null) {
+      return worker.call(method, params);
+    }
     return _invoke(method, params);
   }
 
-  DynamicLibrary _openLibrary() {
-    final List<String> candidates = <String>[];
-
-    if (Platform.isAndroid) {
-      // Android 上由 jniLibs/<abi>/libdailybooks.so 提供，
-      // 由 scripts/build_android_rust.sh 交叉编译并放入构建产物目录。
-      candidates.addAll(<String>['libdailybooks.so', 'libdailybooks_ffi.so']);
-    } else if (Platform.isIOS) {
-      // iOS 上动态库随 App 一起打包并被 Flutter 预加载（静态链接 / -l 链接），
-      // 用 process 取符号即可；这里先做准备，不依赖外部文件路径。
-      try {
-        return DynamicLibrary.process();
-      } catch (_) {
-        // 符号不存在时交给下方统一报错。
-      }
-      throw ArgumentError('iOS 上未找到 libdailybooks 符号（请用 cargo lipo 产物或静态链接打包）');
-    } else {
-      // 桌面端 host 自测/开发时的回退：允许显式指定路径，也尝试常见的构建产物位置。
-      final String envPath = Platform.environment['DAILYBOOKS_FFI_PATH'] ?? '';
-      if (envPath.trim().isNotEmpty) {
-        candidates.add(envPath.trim());
-      }
-      if (Platform.isMacOS) {
-        candidates.addAll(<String>[
-          'libdailybooks.dylib',
-          'libdailybooks_ffi.dylib',
-          'libdailybooks.so',
-          '../target/release/libdailybooks.dylib',
-          '../target/release/libdailybooks_ffi.dylib',
-          '../target/debug/libdailybooks.dylib',
-          '../target/debug/libdailybooks_ffi.dylib',
-          'target/release/libdailybooks.dylib',
-          'target/release/libdailybooks_ffi.dylib',
-          'target/debug/libdailybooks.dylib',
-          'target/debug/libdailybooks_ffi.dylib',
-        ]);
-      } else if (Platform.isLinux) {
-        candidates.addAll(<String>[
-          'libdailybooks.so',
-          'libdailybooks_ffi.so',
-          '../target/release/libdailybooks.so',
-          '../target/release/libdailybooks_ffi.so',
-          '../target/debug/libdailybooks.so',
-          '../target/debug/libdailybooks_ffi.so',
-          'target/release/libdailybooks.so',
-          'target/release/libdailybooks_ffi.so',
-          'target/debug/libdailybooks.so',
-          'target/debug/libdailybooks_ffi.so',
-        ]);
-      } else if (Platform.isWindows) {
-        candidates.addAll(<String>[
-          'dailybooks.dll',
-          'dailybooks_ffi.dll',
-          r'..\target\release\dailybooks.dll',
-          r'..\target\release\dailybooks_ffi.dll',
-          r'..\target\debug\dailybooks.dll',
-          r'..\target\debug\dailybooks_ffi.dll',
-          r'target\release\dailybooks.dll',
-          r'target\release\dailybooks_ffi.dll',
-          r'target\debug\dailybooks.dll',
-          r'target\debug\dailybooks_ffi.dll',
-        ]);
-      }
-    }
-
-    for (final String name in candidates) {
-      try {
-        return DynamicLibrary.open(name);
-      } catch (_) {
-        // 继续尝试下一个候选路径。
-      }
-    }
-
-    if (Platform.isMacOS) {
-      try {
-        return DynamicLibrary.process();
-      } catch (_) {
-        // 忽略：交给调用方统一报错。
-      }
-    }
-
-    throw ArgumentError('无法加载 libdailybooks.so');
-  }
+  DynamicLibrary _openLibrary() => _openLibraryFromIsolate();
 
   Map<String, dynamic> _invoke(String method, Map<String, dynamic> params) {
     final _FfiCallDart? callFn = _callFn;
@@ -277,4 +240,251 @@ class NativeBridge {
       }
     }
   }
+
+}
+
+/// 后台工作线程：FFI 调用同步执行在它自己的 isolate 里，不会占住界面线程。
+class _BridgeWorker {
+  _BridgeWorker(this._isolate, this._send, this._receive) {
+    _receive.listen(_onMessage);
+  }
+
+  final Isolate _isolate;
+  final SendPort _send;
+  final ReceivePort _receive;
+  final Map<int, Completer<Map<String, dynamic>>> _pending =
+      <int, Completer<Map<String, dynamic>>>{};
+  int _seq = 0;
+  bool _disposed = false;
+
+  static Future<_BridgeWorker> start() async {
+    final ReceivePort receive = ReceivePort();
+    final Isolate isolate = await Isolate.spawn(
+      _bridgeWorkerMain,
+      receive.sendPort,
+      debugName: 'dailybooks-ffi',
+      errorsAreFatal: false,
+    );
+    final Completer<SendPort> ready = Completer<SendPort>();
+    late _BridgeWorker worker;
+    receive.listen((dynamic message) {
+      if (message is SendPort) {
+        if (!ready.isCompleted) ready.complete(message);
+        return;
+      }
+      if (message is List && message.length >= 2) {
+        // isolate 未捕获异常：把所有等待中的调用都失败掉。
+        for (final Completer<Map<String, dynamic>> c in worker._pending.values) {
+          if (!c.isCompleted) {
+            c.complete(<String, dynamic>{'ok': false, 'error': '后台线程异常：${message[0]}'});
+          }
+        }
+        worker._pending.clear();
+      }
+    });
+    final SendPort send = await ready.future.timeout(const Duration(seconds: 10));
+    worker = _BridgeWorker(isolate, send, receive);
+    return worker;
+  }
+
+  Future<Map<String, dynamic>> request(Map<String, dynamic> message) {
+    if (_disposed) {
+      return Future<Map<String, dynamic>>.value(
+          <String, dynamic>{'ok': false, 'error': '后台线程已关闭'});
+    }
+    final int id = ++_seq;
+    final Completer<Map<String, dynamic>> completer = Completer<Map<String, dynamic>>();
+    _pending[id] = completer;
+    _send.send(<String, dynamic>{...message, 'id': id});
+    return completer.future.timeout(const Duration(minutes: 10), onTimeout: () {
+      _pending.remove(id);
+      return <String, dynamic>{'ok': false, 'error': '调用超时（10 分钟）'};
+    });
+  }
+
+  Future<Map<String, dynamic>> call(
+    String method, [
+    Map<String, dynamic> params = const <String, dynamic>{},
+  ]) {
+    return request(<String, dynamic>{
+      'type': 'call',
+      'method': method,
+      'params': jsonEncode(params),
+    });
+  }
+
+  void _onMessage(dynamic message) {
+    if (message is! Map) return;
+    final int id = (message['id'] as num?)?.toInt() ?? 0;
+    final Completer<Map<String, dynamic>>? completer = _pending.remove(id);
+    if (completer == null || completer.isCompleted) return;
+    final String raw = '${message['json'] ?? ''}';
+    try {
+      final Object? decoded = jsonDecode(raw);
+      completer.complete(decoded is Map
+          ? Map<String, dynamic>.from(decoded)
+          : <String, dynamic>{'ok': false, 'error': 'Rust 引擎返回格式错误'});
+    } catch (error) {
+      completer.complete(<String, dynamic>{'ok': false, 'error': '解析 Rust 返回失败：$error'});
+    }
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    for (final Completer<Map<String, dynamic>> c in _pending.values) {
+      if (!c.isCompleted) {
+        c.complete(<String, dynamic>{'ok': false, 'error': '后台线程已关闭'});
+      }
+    }
+    _pending.clear();
+    _receive.close();
+    _isolate.kill(priority: Isolate.immediate);
+  }
+}
+
+/// 工作线程入口（顶层函数，Isolate.spawn 要求）。
+void _bridgeWorkerMain(SendPort out) {
+  final ReceivePort inbox = ReceivePort();
+  out.send(inbox.sendPort);
+  _FfiCallDart? callFn;
+  _FfiFreeDart? freeFn;
+  _FfiInitDart? initFn;
+
+  String takeString(Pointer<Utf8> ptr) {
+    if (ptr == nullptr) return '{"ok":false,"error":"Rust 引擎返回空结果"}';
+    try {
+      return ptr.toDartString();
+    } finally {
+      freeFn?.call(ptr);
+    }
+  }
+
+  inbox.listen((dynamic message) {
+    if (message is! Map) return;
+    final int id = (message['id'] as num?)?.toInt() ?? 0;
+    final String type = '${message['type'] ?? ''}';
+    try {
+      if (type == 'open') {
+        final DynamicLibrary library = _openLibraryFromIsolate();
+        callFn = library.lookupFunction<_FfiCallNative, _FfiCallDart>('dailybooks_ffi_call');
+        freeFn = library.lookupFunction<_FfiFreeNative, _FfiFreeDart>('dailybooks_ffi_free');
+        try {
+          initFn = library.lookupFunction<_FfiInitNative, _FfiInitDart>('dailybooks_ffi_init');
+        } catch (_) {
+          initFn = null;
+        }
+        out.send(<String, dynamic>{'id': id, 'json': '{"ok":true}'});
+        return;
+      }
+      if (type == 'init') {
+        if (initFn == null) {
+          out.send(<String, dynamic>{'id': id, 'json': '{"ok":true}'});
+          return;
+        }
+        final String home = '${message['dataHome'] ?? ''}';
+        Pointer<Utf8>? homePtr;
+        try {
+          homePtr = home.toNativeUtf8();
+          out.send(<String, dynamic>{'id': id, 'json': takeString(initFn!(homePtr))});
+        } finally {
+          if (homePtr != null) malloc.free(homePtr);
+        }
+        return;
+      }
+      if (type == 'call') {
+        if (callFn == null) {
+          out.send(<String, dynamic>{
+            'id': id,
+            'json': '{"ok":false,"error":"Rust 引擎未加载"}',
+          });
+          return;
+        }
+        final String method = '${message['method'] ?? ''}';
+        final String params = '${message['params'] ?? '{}'}';
+        Pointer<Utf8>? methodPtr;
+        Pointer<Utf8>? paramsPtr;
+        try {
+          methodPtr = method.toNativeUtf8();
+          paramsPtr = params.toNativeUtf8();
+          out.send(<String, dynamic>{
+            'id': id,
+            'json': takeString(callFn!(methodPtr, paramsPtr)),
+          });
+        } finally {
+          if (methodPtr != null) malloc.free(methodPtr);
+          if (paramsPtr != null) malloc.free(paramsPtr);
+        }
+        return;
+      }
+    } catch (error) {
+      out.send(<String, dynamic>{
+        'id': id,
+        'json': '{"ok":false,"error":"调用 Rust 引擎失败：${error.toString().replaceAll('"', "'")}"}',
+      });
+    }
+  });
+}
+
+/// 在工作 isolate 里按同样的候选列表打开动态库。
+DynamicLibrary _openLibraryFromIsolate() {
+  if (Platform.isIOS) {
+    try {
+      return DynamicLibrary.process();
+    } catch (_) {
+      throw ArgumentError('iOS 上未找到 libdailybooks 符号（请用 cargo lipo 产物或静态链接打包）');
+    }
+  }
+  for (final String name in _libraryCandidates()) {
+    try {
+      return DynamicLibrary.open(name);
+    } catch (_) {
+      // 继续尝试下一个。
+    }
+  }
+  if (Platform.isMacOS) {
+    try {
+      return DynamicLibrary.process();
+    } catch (_) {}
+  }
+  throw ArgumentError('无法加载 libdailybooks.so');
+}
+
+/// 动态库候选名（界面线程与工作线程共用）。
+List<String> _libraryCandidates() {
+  final List<String> candidates = <String>[];
+  if (Platform.isAndroid) {
+    candidates.addAll(<String>['libdailybooks.so', 'libdailybooks_ffi.so']);
+  } else if (Platform.isIOS) {
+    return <String>[];
+  } else {
+    final String envPath = Platform.environment['DAILYBOOKS_FFI_PATH'] ?? '';
+    if (envPath.trim().isNotEmpty) candidates.add(envPath.trim());
+    if (Platform.isMacOS) {
+      candidates.addAll(<String>[
+        'libdailybooks.dylib', 'libdailybooks_ffi.dylib', 'libdailybooks.so',
+        '../target/release/libdailybooks.dylib', '../target/release/libdailybooks_ffi.dylib',
+        '../target/debug/libdailybooks.dylib', '../target/debug/libdailybooks_ffi.dylib',
+        'target/release/libdailybooks.dylib', 'target/release/libdailybooks_ffi.dylib',
+        'target/debug/libdailybooks.dylib', 'target/debug/libdailybooks_ffi.dylib',
+      ]);
+    } else if (Platform.isLinux) {
+      candidates.addAll(<String>[
+        'libdailybooks.so', 'libdailybooks_ffi.so',
+        '../target/release/libdailybooks.so', '../target/release/libdailybooks_ffi.so',
+        '../target/debug/libdailybooks.so', '../target/debug/libdailybooks_ffi.so',
+        'target/release/libdailybooks.so', 'target/release/libdailybooks_ffi.so',
+        'target/debug/libdailybooks.so', 'target/debug/libdailybooks_ffi.so',
+      ]);
+    } else if (Platform.isWindows) {
+      candidates.addAll(<String>[
+        'dailybooks.dll', 'dailybooks_ffi.dll',
+        r'..\target\release\dailybooks.dll', r'..\target\release\dailybooks_ffi.dll',
+        r'..\target\debug\dailybooks.dll', r'..\target\debug\dailybooks_ffi.dll',
+        r'target\release\dailybooks.dll', r'target\release\dailybooks_ffi.dll',
+        r'target\debug\dailybooks.dll', r'target\debug\dailybooks_ffi.dll',
+      ]);
+    }
+  }
+  return candidates;
 }

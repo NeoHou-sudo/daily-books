@@ -13,9 +13,10 @@ import 'book_detail_screen.dart';
 ///
 /// - 两列错落瀑布流：封面比例 2:3 / 3:4 / 4:5 按书名 hash 决定（与桌面端一致），
 ///   卡按累积列高贪心放进较短的一列，所以每列卡片数可以不同；
-/// - 每批 12 本，距底 500px 自动加载下一批；到底显示「已经到底了 + 换一批」；
-/// - 数据源：优先 `feed.start` / `feed.next`（Rust 侧 feed 模块实现后自动启用），
-///   未实现时用 `books.today` → 多轮 `books.reshuffle` 兜底；
+/// - 每批 12 本，距底 500px 自动加载下一批（没有任何加载按钮）；
+///   到底显示「已经到底了，下拉可重新开始」，下拉刷新即重新开始；
+/// - 数据源：`feed.start` / `feed.next`（Rust 侧 feed 模块按会话向后追加）；
+///   老引擎没有 `feed.*` 时退回 `books.today`；
 /// - 卡片自身高度固定，操作就地改状态，不重排、不丢滚动位置。
 /// 追加去重：只保留 [existing] 里还没有的 [incoming]（按书名）。
 ///
@@ -32,12 +33,9 @@ List<FeedItem> appendUniqueFeedItems(List<FeedItem> existing, List<FeedItem> inc
 }
 
 class FeedScreen extends StatefulWidget {
-  const FeedScreen({super.key, this.bridge, this.onOpenShelf});
+  const FeedScreen({super.key, this.bridge});
 
   final NativeBridge? bridge;
-
-  /// 点悬浮「书架」按钮时回调（由外层切 tab）。
-  final VoidCallback? onOpenShelf;
 
   @override
   State<FeedScreen> createState() => _FeedScreenState();
@@ -47,8 +45,11 @@ class _FeedScreenState extends State<FeedScreen> {
   static const int _pageSize = 12;
   static const double _prefetchDistance = 500;
 
-  /// 兜底链里同一方法最多换几轮（与桌面端 reshuffle 最多 3 轮一致）。
+  /// 兜底链（老引擎没有 `feed.*` 时）同一方法最多换几轮。
   static const int _maxRounds = 3;
+
+  /// 当前推荐流会话（`feed.next` 必须带上）。
+  String _sessionId = '';
 
   final List<FeedItem> _cards = <FeedItem>[];
   final List<int> _leftIdx = <int>[];
@@ -127,7 +128,7 @@ class _FeedScreenState extends State<FeedScreen> {
     }
   }
 
-  Future<void> _resetAndStart({bool preferReshuffle = false}) async {
+  Future<void> _resetAndStart() async {
     final int seq = ++_seq;
     setState(() {
       _loading = true;
@@ -139,12 +140,10 @@ class _FeedScreenState extends State<FeedScreen> {
     _leftIdx.clear();
     _rightIdx.clear();
     _roundsUsed = 0;
+    _sessionId = '';
     await _ensureCatalog(seq);
     if (seq != _seq || !mounted) return;
-    final List<FeedItem> items = await _fetchPage(
-      feedMethod: 'feed.start',
-      preferReshuffle: preferReshuffle,
-    );
+    final List<FeedItem> items = await _fetchStart();
     if (seq != _seq || !mounted) return;
     _applyItems(items);
     setState(() => _loading = false);
@@ -178,7 +177,7 @@ class _FeedScreenState extends State<FeedScreen> {
   Future<void> _loadMore() async {
     if (_loadingMore || _loading || _exhausted) return;
     setState(() => _loadingMore = true);
-    final List<FeedItem> items = await _fetchPage(feedMethod: 'feed.next');
+    final List<FeedItem> items = await _fetchMore();
     if (!mounted) return;
     if (!_loadingMore) return;
     _applyItems(items);
@@ -230,49 +229,74 @@ class _FeedScreenState extends State<FeedScreen> {
     setState(() => _refreshing = false);
   }
 
-  Future<void> _reshuffle() async {
-    if (_loading || _refreshing) return;
-    await _resetAndStart(preferReshuffle: true);
-  }
-
-  /// 取一批卡：先试 `feed.*`，未实现则走 `books.*` 兜底链。
-  Future<List<FeedItem>> _fetchPage({
-    required String feedMethod,
-    bool preferReshuffle = false,
-  }) async {
+  /// 第一批：清掉旧会话，开新会话（下拉刷新 / 首次进入都走这里）。
+  Future<List<FeedItem>> _fetchStart() async {
     final NativeBridge? bridge = _bridge;
     if (bridge == null) {
       setState(() => _error = '需要 Rust 引擎才能获取推荐');
       return <FeedItem>[];
     }
-
     try {
+      await bridge.call('feed.reset', <String, dynamic>{});
       final Map<String, dynamic> res =
-          await bridge.call(feedMethod, <String, dynamic>{
+          await bridge.call('feed.start', <String, dynamic>{
         'count': _pageSize,
       });
       if (res['ok'] == true) {
-        final List<FeedItem> items = _itemsFromBooklist(res);
-        final Object? hasMore = res['has_more'];
-        if (hasMore is bool) {
-          _exhausted = !hasMore;
-        } else if (items.isEmpty) {
-          _exhausted = true;
-        }
-        return items;
+        _sessionId = '${res['session_id'] ?? ''}';
+        _exhausted = res['has_more'] == false;
+        return _itemsFromBooklist(res);
       }
       // feed 未实现（未知方法），继续兜底。
     } catch (_) {
       // 继续兜底。
     }
+    return _fetchFallback();
+  }
 
+  /// 后续批次：往同一个会话要下一批；会话过期就新开一个会话继续往后补。
+  Future<List<FeedItem>> _fetchMore() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return <FeedItem>[];
+    if (_sessionId.isNotEmpty) {
+      try {
+        final Map<String, dynamic> res =
+            await bridge.call('feed.next', <String, dynamic>{
+          'session_id': _sessionId,
+          'count': _pageSize,
+        });
+        if (res['ok'] == true) {
+          _exhausted = res['has_more'] == false;
+          return _itemsFromBooklist(res);
+        }
+        // 会话过期：开新会话（前端还会按书名去重，不会出现重复卡片）。
+        _sessionId = '';
+        final Map<String, dynamic> restart =
+            await bridge.call('feed.start', <String, dynamic>{
+          'count': _pageSize,
+        });
+        if (restart['ok'] == true) {
+          _sessionId = '${restart['session_id'] ?? ''}';
+          _exhausted = restart['has_more'] == false;
+          return _itemsFromBooklist(restart);
+        }
+      } catch (_) {
+        // 继续兜底。
+      }
+    }
+    return _fetchFallback();
+  }
+
+  /// 老引擎兜底：只有 `books.today`，同一批不重复追加，最多试几轮。
+  Future<List<FeedItem>> _fetchFallback() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return <FeedItem>[];
     if (_roundsUsed >= _maxRounds) {
       _exhausted = true;
       return <FeedItem>[];
     }
-    final String method = preferReshuffle ? 'books.reshuffle' : 'books.today';
     final Map<String, dynamic> res =
-        await bridge.call(method, <String, dynamic>{
+        await bridge.call('books.today', <String, dynamic>{
       'count': _pageSize,
     });
     if (res['ok'] != true) {
@@ -345,11 +369,6 @@ class _FeedScreenState extends State<FeedScreen> {
         title: const Text('推荐图书'),
         actions: <Widget>[
           IconButton(
-            tooltip: '换一批',
-            onPressed: (_loading || _refreshing) ? null : _reshuffle,
-            icon: const Icon(Icons.shuffle_rounded),
-          ),
-          IconButton(
             tooltip: '刷新',
             onPressed: (_loading || _refreshing) ? null : _refresh,
             icon: const Icon(Icons.refresh_rounded),
@@ -357,12 +376,6 @@ class _FeedScreenState extends State<FeedScreen> {
         ],
       ),
       body: _buildBody(),
-      floatingActionButton: FloatingActionButton.small(
-        tooltip: '书架',
-        heroTag: 'feed-goto-shelf',
-        onPressed: () => widget.onOpenShelf?.call(),
-        child: const Icon(Icons.bookmarks_outlined),
-      ),
     );
   }
 
@@ -389,7 +402,7 @@ class _FeedScreenState extends State<FeedScreen> {
       return EmptyState(
         kind:
             _error.isNotEmpty ? EmptyStateKind.failed : EmptyStateKind.filtered,
-        message: _error.isNotEmpty ? _error : '今天没有可推荐的书，点右上角「换一批」试试。',
+        message: _error.isNotEmpty ? _error : '今天没有可推荐的书，下拉刷新再试。',
         onRetry: _error.isNotEmpty ? _refresh : null,
       );
     }
@@ -429,7 +442,10 @@ class _FeedScreenState extends State<FeedScreen> {
               padding: const EdgeInsets.symmetric(vertical: 16),
               sliver: SliverToBoxAdapter(child: _bottomHint()),
             ),
-          const SliverPadding(padding: EdgeInsets.only(bottom: 84)),
+          SliverPadding(
+            padding: EdgeInsets.only(
+                bottom: 96 + MediaQuery.viewPaddingOf(context).bottom),
+          ),
         ],
       ),
     );
@@ -448,12 +464,7 @@ class _FeedScreenState extends State<FeedScreen> {
           color: kLine,
         ),
         const SizedBox(width: 10),
-        Text('已经到底了', style: TextStyle(fontSize: 12, color: kMuted)),
-        const SizedBox(width: 10),
-        TextButton(
-          onPressed: (_loading || _refreshing) ? null : _reshuffle,
-          child: const Text('换一批'),
-        ),
+        Text('已经到底了，下拉可重新开始', style: TextStyle(fontSize: 12, color: kMuted)),
         const SizedBox(width: 10),
         Container(
           width: 40,

@@ -157,6 +157,89 @@ void main() {
     });
   });
 
+  group('翻页不透明度与连翻', () {
+    testWidgets('每页自带底色：过渡中新旧两页都是不透明的', (WidgetTester tester) async {
+      int page = 0;
+      late StateSetter set;
+      await tester.pumpWidget(_harness(
+        StatefulBuilder(builder: (BuildContext context, StateSetter s) {
+          set = s;
+          return PageTurnPage(
+            child: Text('第 ${page + 1} 页'),
+            turn: ReaderPageTurn.cover,
+            pageId: page,
+            background: const Color(0xFFF6F0E4),
+          );
+        }),
+      ));
+      page = 1;
+      set(() {});
+      await tester.pump(const Duration(milliseconds: 60));
+      final Iterable<ColoredBox> boxes = tester.widgetList<ColoredBox>(
+        find.byWidgetPredicate((Widget w) =>
+            w is ColoredBox && w.color == const Color(0xFFF6F0E4)),
+      );
+      // 旧页 + 新页，各一层底色（重影就是「没有底色」造成的）。
+      expect(boxes.length, greaterThanOrEqualTo(2));
+    });
+
+    testWidgets('动画没播完就连翻两页：不丢翻页，最终停在新页', (WidgetTester tester) async {
+      int page = 0;
+      int turned = 0;
+      late StateSetter set;
+      await tester.pumpWidget(_harness(
+        StatefulBuilder(builder: (BuildContext context, StateSetter s) {
+          set = s;
+          return PageTurnPage(
+            child: Text('第 ${page + 1} 页'),
+            turn: ReaderPageTurn.swipe,
+            pageId: page,
+            onPageTurned: () => turned++,
+          );
+        }),
+      ));
+      page = 1;
+      set(() {});
+      await tester.pump(const Duration(milliseconds: 40));
+      // 第一段动画还在播时再翻一页。
+      page = 2;
+      set(() {});
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(find.text('第 3 页'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.text('第 3 页'), findsOneWidget);
+      expect(find.text('第 2 页'), findsNothing);
+      expect(turned, greaterThanOrEqualTo(1));
+    });
+
+    testWidgets('往前翻时新页从左进（方向参数生效）', (WidgetTester tester) async {
+      int page = 5;
+      late StateSetter set;
+      await tester.pumpWidget(_harness(
+        StatefulBuilder(builder: (BuildContext context, StateSetter s) {
+          set = s;
+          return PageTurnPage(
+            child: Text('第 ${page + 1} 页'),
+            turn: ReaderPageTurn.swipe,
+            pageId: page,
+            direction: -1,
+          );
+        }),
+      ));
+      page = 4;
+      set(() {});
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      // 过渡中：旧页（第 6 页）向右移出，新页（第 5 页）从左边进。
+      final Offset oldPos = tester.getCenter(find.text('第 6 页'));
+      final Offset newPos = tester.getCenter(find.text('第 5 页'));
+      expect(oldPos.dx, greaterThan(160));
+      expect(newPos.dx, lessThan(160));
+      await tester.pumpAndSettle();
+      expect(find.text('第 5 页'), findsOneWidget);
+    });
+  });
+
   group('ReaderText 排版', () {
     testWidgets('首行缩进与段距生效', (WidgetTester tester) async {
       final ReaderConfig config = ReaderConfig()

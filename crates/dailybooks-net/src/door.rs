@@ -12,14 +12,16 @@
 
 use std::io::Read;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 单个候选的默认探测超时（秒）。
-pub const PROBE_TIMEOUT: f64 = 8.0;
+pub const PROBE_TIMEOUT: f64 = 5.0;
+/// 一次「获取最新网址」的总预算（秒）：超了就返回中文原因，不让界面无限等。
+pub const DISCOVER_BUDGET: f64 = 25.0;
 /// 并发探测线程上限。
 pub const MAX_WORKERS: usize = 8;
 /// 一批探测几个候选，命中就停。
@@ -580,12 +582,30 @@ where
 }
 
 /// 按顺序小批探测：一批里有一个能用就停，避免一次把所有域名都敲一遍。
+#[cfg(test)]
 fn probe_in_chunks<F>(hosts: &[String], prober: F) -> Vec<ProbeResult>
+where
+    F: Fn(&str) -> ProbeResult + Sync,
+{
+    probe_in_chunks_with_budget(hosts, prober, None)
+}
+
+/// 带总预算的版本：超过 `deadline` 就不再开新的一批（已在飞的那批照常等完）。
+fn probe_in_chunks_with_budget<F>(
+    hosts: &[String],
+    prober: F,
+    deadline: Option<Instant>,
+) -> Vec<ProbeResult>
 where
     F: Fn(&str) -> ProbeResult + Sync,
 {
     let mut results: Vec<ProbeResult> = Vec::new();
     for chunk in hosts.chunks(CHUNK_SIZE) {
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                break;
+            }
+        }
         let chunk_results = probe_many(chunk, &prober);
         let hit = chunk_results.iter().any(|item| item.ok);
         results.extend(chunk_results);
@@ -658,10 +678,14 @@ pub fn discover_with_hosts(
     }
 
     let hosts = candidate_hosts(preferred_hosts);
+    // 总预算：地址探测最坏会敲 20+ 个域名，没有上限时界面要等一两分钟。
+    let deadline = Instant::now()
+        + sanitize_timeout(DISCOVER_BUDGET);
 
     // 1. eapi 探测
     if method == "auto" || method == "eapi" {
-        let probed = probe_in_chunks(&hosts, |host| probe_eapi(host, probe_timeout_secs));
+        let probed =
+            probe_in_chunks_with_budget(&hosts, |host| probe_eapi(host, probe_timeout_secs), Some(deadline));
         extend_candidates(&mut candidates, &probed);
         if let Some(item) = probed.iter().find(|item| item.ok) {
             let host = if item.final_host.is_empty() {
@@ -682,7 +706,11 @@ pub fn discover_with_hosts(
 
     // 2. 镜像探测（抓首页）
     if method == "auto" || method == "mirror" {
-        let probed = probe_in_chunks(&hosts, |host| probe_mirror(host, probe_timeout_secs));
+        let probed = probe_in_chunks_with_budget(
+            &hosts,
+            |host| probe_mirror(host, probe_timeout_secs),
+            Some(deadline),
+        );
         extend_candidates(&mut candidates, &probed);
         if let Some(item) = probed.iter().find(|item| item.ok) {
             let host = if item.final_host.is_empty() {
@@ -701,10 +729,14 @@ pub fn discover_with_hosts(
         }
     }
 
-    let error = match method {
-        "eapi" => "eapi 探测没有找到可用入口",
-        "mirror" => "镜像探测没有找到可用入口",
-        _ => "所有候选入口都没有响应，请稍后再试",
+    let error = if Instant::now() >= deadline {
+        "25 秒内没有找到可用入口，请检查网络后重试"
+    } else {
+        match method {
+            "eapi" => "eapi 探测没有找到可用入口",
+            "mirror" => "镜像探测没有找到可用入口",
+            _ => "所有候选入口都没有响应，请稍后再试",
+        }
     };
     DoorResult {
         address: String::new(),
@@ -811,7 +843,8 @@ mod tests {
         assert_eq!(SEED_DOMAINS.len(), 20);
         assert_eq!(MIRROR_DOMAINS, &["libb.la", "proxy.zlibraryproxies.workers.dev"]);
         assert_eq!(MIRROR_MARKERS, &["z-library", "zlib", "z-lib", "1lib"]);
-        assert_eq!(PROBE_TIMEOUT, 8.0);
+        assert_eq!(PROBE_TIMEOUT, 5.0);
+        assert_eq!(DISCOVER_BUDGET, 25.0);
         assert_eq!(CHUNK_SIZE, MAX_WORKERS);
         assert_eq!(CACHE_TTL, 21600);
     }
@@ -852,6 +885,27 @@ mod tests {
         let got: Vec<&str> = results.iter().map(|r| r.host.as_str()).collect();
         assert_eq!(got, vec!["a.test", "b.test", "c.test", "d.test"]);
         assert!(results[1].ok);
+    }
+
+    #[test]
+    fn probe_in_chunks_respects_total_budget() {
+        // 32 个主机，每个探测 15ms，预算 40ms：只能跑完一两批就停。
+        let hosts: Vec<String> = (0..32).map(|i| format!("h{i}.test")).collect();
+        let started = Instant::now();
+        let results = probe_in_chunks_with_budget(
+            &hosts,
+            |host| {
+                std::thread::sleep(Duration::from_millis(15));
+                ProbeResult {
+                    host: host.to_string(),
+                    ..Default::default()
+                }
+            },
+            Some(started + Duration::from_millis(40)),
+        );
+        let elapsed = started.elapsed();
+        assert!(results.len() < 32, "预算到了还在继续探测：{}", results.len());
+        assert!(elapsed < Duration::from_millis(500), "预算失效：{:?}", elapsed);
     }
 
     #[test]

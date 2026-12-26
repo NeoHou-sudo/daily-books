@@ -613,6 +613,13 @@ fn html_has_login_form(html: &str) -> bool {
     PASSWORD_INPUT_RE.is_match(html)
 }
 
+/// 登录遇到 403/503（Cloudflare 人机验证）时的中文原因。
+fn login_blocked_error(status: u16) -> NetError {
+    NetError::Blocked(format!(
+        "当前入口被人机验证拦截（HTTP {status}），请先获取最新网址或换入口"
+    ))
+}
+
 fn looks_blocked(html: &str) -> bool {
     let lowered = html.to_lowercase();
     [
@@ -1640,6 +1647,9 @@ impl ZlibClient {
 
         let login_url = format!("{base}/login");
         let page = self.send_request(Method::GET, &login_url, None, LOGIN_TIMEOUT)?;
+        if page.status == 403 || page.status == 503 {
+            return Err(login_blocked_error(page.status));
+        }
         if page.status >= 400 {
             return Err(NetError::Login(format!(
                 "打开登录页失败（HTTP {}）",
@@ -1647,6 +1657,9 @@ impl ZlibClient {
             )));
         }
         let page_html = String::from_utf8_lossy(&page.body).into_owned();
+        if looks_blocked(&page_html) {
+            return Err(login_blocked_error(page.status));
+        }
         let parsed_form = extract_login_form(&page_html);
         let had_form = parsed_form.as_ref().map(|f| f.had_form).unwrap_or(false);
         let (action, mut fields) = match parsed_form {
@@ -1674,6 +1687,12 @@ impl ZlibClient {
         let post = self.send_request(Method::POST, &post_url, Some(&fields), LOGIN_TIMEOUT)?;
         let has_cookie = self.has_login_cookie();
         let post_on_profile = post.url.contains("/profile");
+        if (post.status == 403 || post.status == 503) && !has_cookie {
+            return Err(login_blocked_error(post.status));
+        }
+        if !has_cookie && looks_blocked(&String::from_utf8_lossy(&post.body)) {
+            return Err(login_blocked_error(post.status));
+        }
         if post.status >= 400 && !has_cookie {
             return Err(NetError::Login(format!(
                 "登录未成功（没有跳到个人页），请检查邮箱密码或入口地址（HTTP {}）",
@@ -1693,6 +1712,12 @@ impl ZlibClient {
         let profile_html = String::from_utf8_lossy(&profile.body).into_owned();
         let on_profile = profile.url.contains("/profile");
         let on_login_page = html_has_login_form(&profile_html);
+        if !on_profile && !has_cookie && (profile.status == 403 || profile.status == 503) {
+            return Err(login_blocked_error(profile.status));
+        }
+        if !on_profile && !has_cookie && looks_blocked(&profile_html) {
+            return Err(login_blocked_error(profile.status));
+        }
         if profile.status >= 400 && !has_cookie && !on_profile {
             return Err(NetError::Login(format!(
                 "登录未成功（个人页返回 HTTP {}）",

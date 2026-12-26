@@ -84,6 +84,18 @@ fn cached_address(conn: &Connection) -> Result<Option<(String, String)>, String>
     )))
 }
 
+/// `last_good` 是否还在缓存期（6 小时）内。
+fn last_good_is_fresh(conn: &Connection) -> Result<bool, String> {
+    let Some(state) = store::get_state(conn, "last_good").map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let checked_ts = state
+        .get("checked_ts")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    Ok(store::now_secs() - checked_ts < door::CACHE_TTL as f64)
+}
+
 fn resolve_address(conn: &Connection) -> Result<(String, String), String> {
     if let Some(found) = cached_address(conn)? {
         return Ok(found);
@@ -250,6 +262,15 @@ fn zlib_status(svc: &AppService) -> Result<Value, String> {
     }))
 }
 
+/// 登录失败是不是「入口被人机验证拦截」（403/503）。
+fn is_entry_blocked(err: &zlib::NetError) -> bool {
+    match err {
+        zlib::NetError::Blocked(_) => true,
+        zlib::NetError::HttpStatus { status, .. } => *status == 403 || *status == 503,
+        _ => false,
+    }
+}
+
 fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
     let email = require_str(params, "email", "请输入正确的邮箱地址")?;
     if !email.contains('@') {
@@ -262,9 +283,68 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
     let (address, source) = resolve_address(&conn)?;
-    let client = Arc::new(zlib::ZlibClient::new(address.clone(), email.clone(), password.clone()));
+    let mut client =
+        Arc::new(zlib::ZlibClient::new(address.clone(), email.clone(), password.clone()));
     apply_format_priority(&client, &settings);
-    let result = client.login().map_err(|e| e.to_string())?;
+    let mut tried: Vec<String> = vec![address.clone()];
+    let mut used_address = address.clone();
+    let mut switched = false;
+    let result = match client.login() {
+        Ok(result) => result,
+        Err(first_err) if is_entry_blocked(&first_err) => {
+            // 入口被人机验证拦截（403/503）：换上一个可用入口列表里的其它域名再试一次。
+            let mut retry_result = None;
+            if let Some(last) = store::get_state(&conn, "last_good").map_err(|e| e.to_string())? {
+                let domains: Vec<String> = last
+                    .get("domains")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for domain in domains {
+                    let normalised = door::normalise_base(&domain);
+                    let candidate = if normalised.is_empty() {
+                        let host = door::clean_host(&domain);
+                        if host.is_empty() {
+                            continue;
+                        }
+                        format!("https://{host}")
+                    } else {
+                        normalised
+                    };
+                    if tried.iter().any(|item| item == &candidate) {
+                        continue;
+                    }
+                    tried.push(candidate.clone());
+                    let retry_client =
+                        Arc::new(zlib::ZlibClient::new(candidate.clone(), email.clone(), password.clone()));
+                    apply_format_priority(&retry_client, &settings);
+                    match retry_client.login() {
+                        Ok(result) => {
+                            client = retry_client;
+                            used_address = candidate.clone();
+                            switched = true;
+                            retry_result = Some(Ok(result));
+                            break;
+                        }
+                        Err(err) => {
+                            retry_result = Some(Err(err));
+                        }
+                    }
+                }
+            }
+            match retry_result {
+                Some(Ok(result)) => result,
+                Some(Err(err)) => return Err(err.to_string()),
+                None => return Err(first_err.to_string()),
+            }
+        }
+        Err(err) => return Err(err.to_string()),
+    };
 
     let key = svc.secret_key_path();
     store::set_secret_with_key(&conn, &key, SECRET_ZLIB_EMAIL, &email)
@@ -272,12 +352,10 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
     store::set_secret_with_key(&conn, &key, SECRET_ZLIB_PASSWORD, &password)
         .map_err(|e| e.to_string())?;
 
-    let used_address = if result.address.trim().is_empty() {
-        address
-    } else {
-        result.address.trim().trim_end_matches('/').to_string()
-    };
-    let candidates = vec![used_address.clone()];
+    if !result.address.trim().is_empty() {
+        used_address = result.address.trim().trim_end_matches('/').to_string();
+    }
+    let candidates = tried.clone();
     record_last_good(&conn, &used_address, &source, &candidates, &[])?;
     store_quota(svc, &conn, &result.quota);
     set_session(svc, Some(client));
@@ -287,6 +365,7 @@ fn zlib_login(svc: &AppService, params: &Value) -> Result<Value, String> {
         "email": result.email,
         "address": used_address,
         "quota": quota_json(&result.quota),
+        "switched": switched,
     }))
 }
 
@@ -333,6 +412,24 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
         return Err("method 仅支持 auto / eapi / mirror / mail".to_string());
     }
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let force = params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // 6 小时内探测过的地址：先用 3 秒快速确认一次还活着，活着就直接返回，不重新全量探测。
+    if !force && method == "auto" && last_good_is_fresh(&conn)? {
+        if let Some((addr, source)) = cached_address(&conn)? {
+            if door::probe_reachable(&addr, 3.0).ok {
+                return Ok(json!({
+                    "ok": true,
+                    "address": addr,
+                    "source": source,
+                    "candidates": [addr],
+                    "cached": true,
+                }));
+            }
+        }
+    }
     let timeout = door::PROBE_TIMEOUT;
     let mut candidates: Vec<String> = Vec::new();
     let mut preferred: Vec<String> = Vec::new();

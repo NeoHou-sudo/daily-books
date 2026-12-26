@@ -1,0 +1,46 @@
+# 批次 A（v3.1.1）验收记录：卡死 / 503 / 自动继续加载 / 异形屏与翻页 / 胶囊栏
+
+日期：2026-12-26
+设备：安卓模拟器 `emulator-5554`（arm64-v8a，Android 14 / API 34），开启了挖孔模拟
+安装包：`flutter build apk --release --target-platform android-arm64`（versionName 3.1.1）
+
+## 逐条验收
+
+| AC | 验收点 | 结果 | 证据 |
+|---|---|---|---|
+| AC1 | 点「获取最新网址」界面不卡；按钮点后显示「获取中…」并禁止连点 | 通过（联网时 0.6 秒内出结果；断网时 1 秒内给出中文原因，界面一直可滚动） | `shots/06-zlib-address-updated.png`、`shots/07-zlib-offline-error.png` |
+| AC2 | 探测有总时长上限（25 秒），失败给中文原因 | 通过（断网：提示「所有候选入口都没有响应，请稍后再试」） | `shots/07-zlib-offline-error.png`；`door.rs` 单测 |
+| AC3 | 登录遇到 503/403 自动换入口重试一次并给中文原因 | 代码与单测完成；**真机登录未验**（需要用户自己的 Z-Library 账号） | `zlib.rs` 22 项单测通过 |
+| AC4 | 推荐页没有任何加载按钮，滑到底自动往后追加；到底显示「已经到底了，下拉可重新开始」；右上角没有「换一批」 | 通过（右上角只剩刷新；滑到底自动加载并显示到底提示） | `shots/02-feed-no-buttons.png`、`shots/03-feed-exhausted.png`；`mobile/test/feed_continue_test.dart` 2 项、Rust `feed` 3 项 |
+| AC5 | 挖孔屏：正文不被摄像头挡住，横屏同样 | 通过（挖孔模拟下首行文字在挖孔下方） | `shots/04-reader-cutout-footer.png` |
+| AC6 | 左右滑动可以翻页；有可见动画；不重叠出重影字；连点不丢；系统关动画仍能翻 | 通过（录屏逐帧可见翻页过程，新页不透明盖住旧页） | `shots/05-turn-mid-animation.png`；`mobile/test/page_turn_test.dart` 10 项 |
+| AC6b | 阅读器外观参照多看阅读 | 通过（每页底部时间 + 页码/百分比；在线章节标题居中） | `shots/04-reader-cutout-footer.png` |
+| AC7 | 胶囊栏选中高亮占满整格（约 1/3 宽），图标/字号放大 | 通过（高亮块占胶囊宽 30%，旧版 24%） | `shots/01-tabbar-shelf.png`；`mobile/test/tabbar_test.dart` |
+
+## 这次验收发现并顺手修掉的
+
+- 推荐页右下角原来还有一个悬浮「书架」按钮，被新的悬浮胶囊栏盖住一半、看着很脏；
+  底部栏本身已经有「书架」，这个按钮是重复的 → 删掉（`feed_screen.dart`、`home_shell.dart`）。
+
+## 如实记录：还没验到的
+
+- **登录 503**：Z-Library 返回 503 是外部网站的人机验证；模拟器上没有你的账号，无法登录实测。
+  已做的是：后端把 503/403 识别成「人机验证拦截」、自动换一个入口重试一次，前端给中文原因 + 「获取最新网址」按钮。
+- **推荐「书库 → 下载记录」阶段**：模拟器上书籍目录为空（拉取豆瓣榜单没成功），所以推荐页加载完今日书单的候选池就到底了。
+  书库阶段的继续加载与去重由 Rust 单测覆盖（`crates/dailybooks-service/src/feed.rs`）。
+- **听书**、**iOS**、**桌面安装包**：本次没涉及，状态与 v3.1.0 相同。
+- 模拟器上的滑动流畅度不代表真机，动画手感请在手机上确认。
+
+## 怎么复测
+
+```bash
+# 1) 单测
+cargo test -p dailybooks-net -p dailybooks-service
+cd mobile && flutter test
+
+# 2) 模拟器（挖孔模拟 + 看阅读器）
+adb shell cmd overlay enable com.android.internal.display.cutout.emulation.hole
+# 打开「测试书」→ 截屏看首行是否在挖孔下方、页脚是否有时间和页码
+```
+
+旧的复现截图（修复前）：`cutout-bug-2026-12-26.png`、`turn-overlap-1-2026-12-26.png`、`turn-overlap-2-2026-12-26.png`。
