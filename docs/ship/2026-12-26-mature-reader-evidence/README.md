@@ -12,7 +12,7 @@
 | AC2 | 探测有总时长上限（25 秒），失败给中文原因 | 通过（断网：提示「所有候选入口都没有响应，请稍后再试」） | `shots/07-zlib-offline-error.png`；`door.rs` 单测 |
 | AC3 | 登录遇到 503/403 自动换入口重试一次并给中文原因 | 代码与单测完成；**真机登录未验**（需要用户自己的 Z-Library 账号） | `zlib.rs` 22 项单测通过 |
 | AC4 | 推荐页没有任何加载按钮，滑到底自动往后追加；到底显示「已经到底了，下拉可重新开始」；右上角没有「换一批」 | 通过（右上角只剩刷新；滑到底自动加载并显示到底提示） | `shots/02-feed-no-buttons.png`、`shots/03-feed-exhausted.png`；`mobile/test/feed_continue_test.dart` 2 项、Rust `feed` 3 项 |
-| AC5 | 挖孔屏：正文不被摄像头挡住，横屏同样 | 通过（挖孔模拟下首行文字在挖孔下方） | `shots/04-reader-cutout-footer.png` |
+| AC5 | 挖孔屏：正文不被摄像头挡住，横屏同样 | 通过（挖孔模拟下首行文字在挖孔下方；顶栏也在挖孔下方） | `shots/04-reader-cutout-footer.png`、`shots/08-reader-menu-cutout.png` |
 | AC6 | 左右滑动可以翻页；有可见动画；不重叠出重影字；连点不丢；系统关动画仍能翻 | 通过（录屏逐帧可见翻页过程，新页不透明盖住旧页） | `shots/05-turn-mid-animation.png`；`mobile/test/page_turn_test.dart` 10 项 |
 | AC6b | 阅读器外观参照多看阅读 | 通过（每页底部时间 + 页码/百分比；在线章节标题居中） | `shots/04-reader-cutout-footer.png` |
 | AC7 | 胶囊栏选中高亮占满整格（约 1/3 宽），图标/字号放大 | 通过（高亮块占胶囊宽 30%，旧版 24%） | `shots/01-tabbar-shelf.png`；`mobile/test/tabbar_test.dart` |
