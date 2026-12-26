@@ -17,6 +17,7 @@ Playwright 的同步 API 有线程亲和性（greenlet 只能在自己创建它�
 """
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import sys
@@ -25,6 +26,8 @@ import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
+
+log = logging.getLogger(__name__)
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -240,6 +243,28 @@ def _absolute(href: str, base: str = DEFAULT_BASE) -> str:
     return href if href.startswith("http") else base.rstrip("/") + "/" + href.lstrip("/")
 
 
+# ------------------------------------------------------------------ 浏览器会话持久化
+
+def _browser_state_path():
+    """Playwright 登录态（cookies）持久化路径；Z-Library 的浏览器校验每次都要
+    20~60 秒，保存 cookies 后重启服务/新开页面可直接复用，不必重复过校验。"""
+    from .. import config
+
+    return config.data_home() / "zlib_browser_state.json"
+
+
+def _save_browser_state(session: "ZlibSession") -> None:
+    """在工作线程里把当前上下文的 storage_state 写到数据目录（600 权限）。"""
+    try:
+        from .. import config
+
+        path = _browser_state_path()
+        session._ctx.storage_state(path=str(path))
+        config.harden(path)
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ 专属工作线程
 
 
@@ -304,9 +329,16 @@ class ZlibSession:
         if browser_path:
             launch_kwargs["executable_path"] = browser_path
         self._browser = self._pw.chromium.launch(**launch_kwargs)
-        self._ctx = self._browser.new_context(
-            user_agent=UA, locale="zh-CN", viewport={"width": 1360, "height": 900}
-        )
+        context_kwargs: dict = {
+            "user_agent": UA, "locale": "zh-CN", "viewport": {"width": 1360, "height": 900},
+        }
+        state_path = _browser_state_path()
+        if state_path.exists():
+            try:
+                context_kwargs["storage_state"] = str(state_path)
+            except Exception:
+                pass
+        self._ctx = self._browser.new_context(**context_kwargs)
         self._ctx.add_init_script(
             "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})"
         )
@@ -371,30 +403,77 @@ class ZlibClient:
     def _login_with(self, email: str, password: str) -> dict:
         base = base_url()
 
-        def work(page):
-            page.goto(f"{base}/login", timeout=60000, wait_until="domcontentloaded")
-            page.wait_for_selector("#loginForm input[name=email]", timeout=30000)
-            page.fill("#loginForm input[name=email]", email)
-            page.fill("#loginForm input[name=password]", password)
-            page.locator(
-                "#loginForm button[name=submit], #loginForm input[name=submit]"
-            ).first.click()
-            deadline = time.time() + 25
-            while time.time() < deadline:
-                if any(c.get("name") == "remix_userkey" for c in self.session._ctx.cookies()):
-                    break
-                time.sleep(0.3)
-            # cookie 出现不代表服务端会话已经生效，立刻跳转会读到未登录页面。
-            # 实测需要再等 3 秒左右，下载页才会显示额度。
-            time.sleep(3)
-            page.goto(f"{base}/profile", timeout=60000, wait_until="domcontentloaded")
-            for _ in range(12):
-                if "/profile/" in page.url:
-                    return {"profile": page.url, "address": base}
-                time.sleep(1.5)
-            raise RuntimeError("登录未成功（没有跳到个人页），请检查邮箱密码或入口地址")
+        def _has_key() -> bool:
+            try:
+                return any(
+                    c.get("name") == "remix_userkey"
+                    for c in self.session._ctx.cookies()
+                )
+            except Exception:
+                return False
 
-        result = self.session.run(work, timeout=180)
+        def work(page):
+            had_key = _has_key()
+            # Z-Library 现在会先返回 503 的 "Checking your browser ..." 校验页，
+            # 页面里的 JS 通过后再跳转，可能持续 20~90 秒（重复尝试时更久）。
+            # 如果上下文里已经带着持久化的登录 cookie，直接去下载页验证，
+            # 完全跳过登录页和校验。
+            if not _has_key():
+                log.info("Z-Library 登录：打开登录页（可能先经过浏览器校验）")
+                page.goto(f"{base}/login", timeout=120000, wait_until="domcontentloaded")
+                log.info("Z-Library 登录：登录页已到（%s）", page.title()[:40])
+                deadline = time.time() + 150
+                form_ready = False
+                while time.time() < deadline:
+                    try:
+                        email_input = page.locator("#loginForm input[name=email]")
+                        if email_input.count() > 0 and email_input.first.is_visible():
+                            form_ready = True
+                            log.info("Z-Library 登录：表单可见，填写账号")
+                            break
+                    except Exception:
+                        pass
+                    if _has_key():
+                        break          # 已是登录态，不需要表单
+                    time.sleep(0.8)
+
+                if form_ready and not _has_key():
+                    try:
+                        page.fill("#loginForm input[name=email]", email)
+                        page.fill("#loginForm input[name=password]", password)
+                        page.locator(
+                            "#loginForm button[name=submit], #loginForm input[name=submit]"
+                        ).first.click(timeout=8000, no_wait_after=True)
+                        log.info("Z-Library 登录：已点击登录")
+                    except Exception as exc:
+                        log.info("Z-Library 登录：click 返回 %s", type(exc).__name__)
+                        # 点击触发的导航/校验页跳转会让 click 等待超时；是否成功看 cookie
+                        pass
+                    deadline = time.time() + 150
+                    while time.time() < deadline:
+                        if _has_key():
+                            log.info("Z-Library 登录：拿到会话 cookie")
+                            break
+                        time.sleep(0.8)
+
+            if not _has_key():
+                raise RuntimeError(
+                    "登录未成功（没有拿到会话 cookie，可能浏览器校验未通过），"
+                    "请稍后重试或检查入口地址"
+                )
+
+            # 保存登录态，后续额度查询/下载/重启服务直接复用，不必重新过校验。
+            # 不再强制打开下载页验证/读额度：额度与下载页各自会按需导航；
+            # 带着持久化 cookie 重启时这里直接返回，登录不再被浏览器校验拖住。
+            if not had_key:
+                _save_browser_state(self.session)
+                try:
+                    time.sleep(1.0)
+                except Exception:
+                    pass
+            return {"profile": "", "address": base}
+
+        result = self.session.run(work, timeout=600)
         self._logged_in = True
         return result
 
@@ -405,7 +484,10 @@ class ZlibClient:
         info = self._login_with(email, password)
         set_secret("zlib_email", email)
         set_secret("zlib_password", password)
-        return {"email": email, "address": info["address"]}
+        result = {"email": email, "address": info["address"]}
+        if isinstance(info.get("quota"), dict):
+            result["quota"] = info["quota"]
+        return result
 
     def logout(self) -> None:
         from ..db import delete_secret
@@ -427,51 +509,46 @@ class ZlibClient:
     def quota(self) -> dict:
         def work(page):
             base = base_url()
-            page.goto(f"{base}/users/downloads", timeout=60000, wait_until="domcontentloaded")
+            page.goto(f"{base}/users/downloads", timeout=90000, wait_until="domcontentloaded")
             # 额度是页面加载后异步拉取的：`.d-count` 元素早就在 DOM 里了，
-            # 但文本先是空的，几秒后才变成 "0/10"。只等元素会出现，
-            # inner_text() 拿到空串，就会误报「登录已失效」。
-            # downloads 页要等页面完全 load（含异步请求）才有额度元素，
-            # domcontentloaded 之后还差好几秒。
-            try:
-                page.wait_for_load_state("load", timeout=30000)
-            except Exception:
-                pass
-            try:
-                page.wait_for_selector(".dstats-info .d-count", timeout=30000)
-            except Exception:
-                raise RuntimeError("页面上没找到今日下载额度（可能登录已失效）") from None
-
+            # 但文本先是空的，几秒后才变成 "0/10"；站点还可能先弹浏览器校验页。
+            # 统一轮询到出现「数字/数字」为止，不依赖固定的 load 事件时序。
             raw = ""
-            deadline = time.time() + 20
+            deadline = time.time() + 75
             while time.time() < deadline:
                 try:
-                    raw = page.locator(".dstats-info .d-count").first.inner_text()
+                    locations = page.locator(".dstats-info .d-count")
+                    if locations.count() > 0:
+                        raw = locations.first.inner_text() or ""
                 except Exception:
                     raw = ""
-                if re.search(r"\d+\s*/\s*\d+", raw or ""):
-                    break
-                page.wait_for_timeout(800)
-            m = re.search(r"(\d+)\s*/\s*(\d+)", raw or "")
-            if not m:
-                raise RuntimeError(f"页面上没等到下载额度（读到 {raw!r}），可能登录已失效")
-            used, limit = int(m.group(1)), int(m.group(2))
-            try:
-                reset_text = re.sub(
-                    r"\s+", " ", page.locator(".dstats-info .d-reset").first.inner_text()
-                ).strip()
-            except Exception:
-                reset_text = ""
-            return {
-                "ok": True, "used": used, "limit": limit,
-                "remaining": max(0, limit - used), "reset_text": reset_text,
-                "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            }
+                m = re.search(r"(\d+)\s*/\s*(\d+)", raw)
+                if m:
+                    used, limit = int(m.group(1)), int(m.group(2))
+                    try:
+                        reset_text = re.sub(
+                            r"\s+", " ",
+                            page.locator(".dstats-info .d-reset").first.inner_text(),
+                        ).strip()
+                    except Exception:
+                        reset_text = ""
+                    return {
+                        "ok": True, "used": used, "limit": limit,
+                        "remaining": max(0, limit - used), "reset_text": reset_text,
+                        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    }
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"页面上没等到下载额度（读到 {raw!r}），可能仍在校验浏览器或登录已失效"
+            )
 
         try:
             return self.session.run(work, timeout=180)
         except Exception:
-            # 额度页偶尔会读到未登录状态：重新登录再来一次
+            # 额度页偶尔会读到未登录/校验状态：重新登录再来一次
             self._logged_in = False
             self._ensure_login()
             return self.session.run(work, timeout=180)
@@ -481,12 +558,30 @@ class ZlibClient:
         def work(page):
             base = base_url()
             q = urllib.parse.quote(title, safe="")
-            page.goto(f"{base}/s/{q}?", timeout=60000, wait_until="domcontentloaded")
-            page.wait_for_selector("z-bookcard", timeout=25000)
-            time.sleep(0.8)
-            return page.locator("z-bookcard").evaluate_all(CARD_JS)
+            page.goto(f"{base}/s/{q}?", timeout=120000, wait_until="domcontentloaded")
+            # 搜索页同样可能先弹 503 的浏览器校验页，校验通过后才渲染结果；
+            # 旧代码只等 25 秒，常直接超时当「没搜到」。这里轮询到出现结果卡片，
+            # 或页面已正常加载且确定无结果再返回 []。
+            deadline = time.time() + 100
+            empty_since: float | None = None
+            while time.time() < deadline:
+                try:
+                    if page.locator("z-bookcard").count() > 0:
+                        time.sleep(0.8)
+                        return page.locator("z-bookcard").evaluate_all(CARD_JS)
+                    page_title = page.title() or ""
+                    if "Checking your browser" not in page_title and "Just a moment" not in page_title:
+                        empty_since = empty_since or time.time()
+                        if time.time() - empty_since > 4:
+                            return []
+                    else:
+                        empty_since = None
+                except Exception:
+                    pass
+                time.sleep(0.8)
+            return []
 
-        return self.session.run(work, timeout=120)
+        return self.session.run(work, timeout=150)
 
     def find_best(self, title: str, prefer: str = "epub") -> dict | None:
         cards = self.search(title)

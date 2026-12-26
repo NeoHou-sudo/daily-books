@@ -384,6 +384,21 @@ def download_rows() -> list[dict]:
         if title and key and key not in seen:
             seen.add(key)
             out.append({"title": title, "author": clean_author(item.get("author") or "")})
+    # 实际下载成功记录（downloads 表）也必须算已拥有：不能只依赖快照里的下载历史，
+    # 否则「乙女游戏逃生版」这类刚下载过的书还会被推荐。
+    try:
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT title FROM downloads WHERE ok = 1 AND title IS NOT NULL"
+            ).fetchall()
+    except Exception:
+        rows = []
+    for row in rows:
+        title = clean_text(row["title"] or "")
+        key = core_key(title)
+        if title and key and key not in seen:
+            seen.add(key)
+            out.append({"title": title, "author": ""})
     return out
 
 

@@ -15,6 +15,7 @@ def _isolated_home():
     os.environ["DAILY_BOOKS_HOME"] = tmp
     os.environ["DAILY_BOOKS_DOWNLOADS"] = str(Path(tmp) / "downloads")
     os.environ["DAILY_BOOKS_NO_AUTO_ENRICH"] = "1"   # 测试不联网补简介/短评
+    os.environ["DAILY_BOOKS_NO_AUTO_SYNC"] = "1"     # 测试不在启动时联网刷新书库
     yield Path(tmp)
     # 不主动删除，方便失败时排查；系统临时目录会自己清理
 

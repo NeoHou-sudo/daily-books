@@ -1535,6 +1535,14 @@ def today_booklist(count: int | None = None) -> dict:
     cached["books"] = books
     cached["count"] = len(books)
     save_booklist(day, books, pool)
+    if added:
+        # 从候选池补进来的书也要补豆瓣简介/高赞短评（后台，不阻塞本次响应）
+        try:
+            from . import book_content
+
+            book_content.schedule_enrichment(day)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("补位后简介调度失败：%s: %s", type(exc).__name__, exc)
     return cached
 
 

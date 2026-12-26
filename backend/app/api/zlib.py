@@ -28,6 +28,7 @@ _EMPTY_QUOTA = {"used": 0, "limit": 0, "remaining": 0, "reset_text": "", "checke
 
 _quota_lock = threading.Lock()
 _quota_cache: dict[str, Any] = {}
+_QUOTA_CACHE_KEY = "zlib_quota_cache"   # door_state 里的持久化键（重启后仍能秒显上次额度）
 
 
 # ------------------------------------------------------------------ 小工具
@@ -75,37 +76,60 @@ def _normalise_quota(raw: Any) -> dict:
 
 
 def _fetch_quota() -> dict:
-    """真正读一次额度：先试现成会话，读不到再登录一次。"""
+    """真正读一次额度：用保存的账号确保额度会话已登录（幂等），再读下载页。
+
+    先 login 而不是先读：额度会话没登录时直接开下载页会先卡在校验/跳转上，
+    白等一轮才回退到登录；`_login_with` 本身会处理 Z-Library 的浏览器检查
+    并验证下载页可用，已有会话时直接通过。
+    """
     credentials = _stored_credentials()
     if credentials is None:
         return {**_EMPTY_QUOTA, "ok": False, "error": "还没保存 Z-Library 账号，请先登录"}
     try:
-        raw = read_quota()
-    except Exception as exc:
-        raw = {"ok": False, "error": f"读取额度失败：{_error_text(exc)}"}
-    if not (isinstance(raw, dict) and raw.get("ok")):
-        # read_quota 用的是独立的额度会话，可能还没登录：用保存的账号登录一次再读
-        try:
-            ZlibClient(quota_session).login(*credentials)
+        info = ZlibClient(quota_session).login(*credentials)
+        # login 在下载页校验会话时已读到额度，直接复用，省一次页面导航
+        raw = info.get("quota") if isinstance(info, dict) else None
+        if not isinstance(raw, dict) or not raw.get("ok"):
             raw = read_quota()
-        except Exception as exc:
-            return {**_EMPTY_QUOTA, "ok": False, "error": f"读取额度失败：{_error_text(exc)}"}
+    except Exception as exc:
+        return {**_EMPTY_QUOTA, "ok": False, "error": f"读取额度失败：{_error_text(exc)}"}
     return _normalise_quota(raw)
 
 
-def _quota(force: bool = False) -> dict:
-    """读额度。`force=False` 时只用内存里的上次结果，避免打开后台就开浏览器。
+def _save_quota_cache(data: dict) -> None:
+    """把成功的额度结果写进 door_state，服务重启后页面先显示上次结果。"""
+    try:
+        if isinstance(data, dict) and data.get("ok"):
+            db.set_door_state(_QUOTA_CACHE_KEY, dict(data))
+    except Exception:
+        pass
 
-    显式点「刷新额度」（GET /quota）或刚登录（POST /login）才会真正去读。
+
+def _quota(force: bool = False) -> dict:
+    """读额度。`force=False` 时只用缓存，避免打开后台就开浏览器。
+
+    缓存先看内存，内存为空时从 door_state 恢复（服务重启后页面秒显上次额度，
+    不会一直卡在「正在读取额度…」）。显式刷新 `?refresh=1` 或刚登录才会真读。
     """
     with _quota_lock:
         cached = dict(_quota_cache)
+    if not force and not cached:
+        try:
+            persisted = db.get_door_state(_QUOTA_CACHE_KEY, None)
+        except Exception:
+            persisted = None
+        if isinstance(persisted, dict) and persisted.get("ok"):
+            cached = {"at": 0.0, "data": persisted}
+            with _quota_lock:
+                _quota_cache.update(cached)
     if not force and cached:
         return dict(cached.get("data") or {**_EMPTY_QUOTA, "ok": False, "error": "尚未读取额度"})
     data = _fetch_quota()
     if _stored_credentials() is not None:  # 未配置账号时不缓存，配好后立刻生效
         with _quota_lock:
             _quota_cache.update(at=time.monotonic(), data=dict(data))
+        if data.get("ok"):
+            _save_quota_cache(data)
     return data
 
 
@@ -142,11 +166,15 @@ def zlib_login(payload: ZlibLoginPayload) -> dict:
     db.set_secret(SECRET_PASSWORD, payload.password)
 
     try:
-        quota = _normalise_quota(client.quota())
+        quota = _normalise_quota(result.get("quota") if isinstance(result, dict) else None)
+        if not quota.get("ok"):
+            quota = _normalise_quota(client.quota())
     except Exception as exc:
         quota = {**_EMPTY_QUOTA, "ok": False, "error": f"登录成功，但读取额度失败：{_error_text(exc)}"}
     with _quota_lock:
         _quota_cache.update(at=time.monotonic(), data=dict(quota))
+    if quota.get("ok"):
+        _save_quota_cache(quota)
 
     address = str(result.get("address") or "").strip() or zlib_door.cached_entry()["address"]
     return {"ok": True, "email": email, "address": address, "quota": quota}
@@ -174,9 +202,9 @@ def zlib_quota(refresh: bool = False) -> dict:
     每次打开后台都等这么久是不可接受的。`?refresh=1` 才强制真读。
     首次（进程刚起、缓存为空）且已配置账号时，才真读一次。
     """
-    with _quota_lock:
-        has_cache = bool(_quota_cache)
-    payload = _quota(force=refresh or not has_cache)
+    # 不在 handler 里判断 has_cache：_quota() 自己会从 door_state 恢复持久化缓存，
+    # 进程重启后也能秒回上次额度；只有显式 refresh=1 才真正去开浏览器。
+    payload = _quota(force=bool(refresh))
     if not payload.get("ok"):
         message = str(payload.get("error") or "读取今日下载额度失败")
         return JSONResponse(

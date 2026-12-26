@@ -182,3 +182,12 @@
   CLI `daily-books enrich-content [--day YYYY-MM-DD] [--force]`。
 - 豆瓣无条目的书（如部分网文/合集）：保持空简介，前端继续显示兜底推荐语；
   不编造内容。
+
+## 启动自动同步（v2.1.1）
+
+- 设置项 `startup_sync`（默认 `true`）：每次启动服务时后台重算今日书单，并尝试登录
+  Z-Library 抓取最新线上书库 / 下载历史（`library_sync` 线程，不阻塞启动）。
+- 已下载成功的书（`downloads.ok = 1`）一律视为已拥有并从推荐剔除。
+- 最近一次同步状态在 `door_state["library_sync"]`：
+  `{ok, started_at, finished_at, library, downloads, count, skipped, error}`。
+- 测试环境可用 `DAILY_BOOKS_NO_AUTO_SYNC=1` 关闭启动同步。

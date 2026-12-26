@@ -111,6 +111,8 @@ DEFAULTS: dict = {
     "auto_refill": True,
     # 生成书单后在后台补齐豆瓣简介/高赞短评（热路径不等它）
     "content_auto_enrich": True,
+    # 每次启动本地服务后：后台刷新 Z-Library 书库/下载历史并重算今日推荐
+    "startup_sync": True,
     "theme": "warm",
     "llm_enabled": False,
     "llm_provider_id": "",
