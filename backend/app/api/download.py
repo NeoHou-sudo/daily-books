@@ -48,6 +48,12 @@ def _run(job_id: str, titles: list[str], prefer: str) -> None:
                           "error": f"{type(exc).__name__}: {exc}"}
             if result.get("ok"):
                 ok_count += 1
+                try:
+                    from .zlib import note_quota_used
+
+                    note_quota_used(1)
+                except Exception:
+                    pass
             with _lock:
                 job = _jobs.get(job_id)
                 if job is None:
@@ -111,12 +117,17 @@ def create_download_job(titles: list[str]) -> dict:
     with _lock:
         if _current is not None:
             raise HTTPException(409, "已有下载任务在进行中，请等它结束")
-        quota = zlib_client.read_quota()
-        if not quota.get("ok"):
-            raise HTTPException(503, f"读取下载额度失败：{quota.get('error') or '未知错误'}")
-        remaining = int(quota.get("remaining") or 0)
-        if remaining < len(titles):
-            raise HTTPException(409, f"剩余下载额度不足：剩余 {remaining}，本次要下 {len(titles)}")
+        # 不在提交请求里开浏览器实时读额度：Z-Library 的浏览器校验可能要几十秒
+        # 甚至几分钟，旧实现会让按钮一直卡在「正在提交 N 本…」。
+        # 用页面已经拿到的额度缓存做快速校验；实际下载时站点仍会按真实额度放行/拒绝。
+        from .zlib import cached_quota
+
+        quota = cached_quota()
+        remaining: int | None = None
+        if quota.get("ok") and quota.get("remaining") is not None:
+            remaining = int(quota.get("remaining") or 0)
+            if remaining < len(titles):
+                raise HTTPException(409, f"剩余下载额度不足：剩余 {remaining}，本次要下 {len(titles)}")
         job_id = secrets.token_hex(8)
         _jobs[job_id] = {"state": "running", "total": len(titles), "finished": 0,
                          "results": [], "error": "", "created_at": time.time()}
@@ -127,7 +138,10 @@ def create_download_job(titles: list[str]) -> dict:
     prefer = str(priority[0]) if priority else "epub"
     threading.Thread(target=_run, args=(job_id, titles, prefer),
                      name=f"download-{job_id}", daemon=True).start()
-    return {"ok": True, "job_id": job_id, "total": len(titles), "remaining": remaining}
+    payload: dict = {"ok": True, "job_id": job_id, "total": len(titles)}
+    if remaining is not None:
+        payload["remaining"] = remaining
+    return payload
 
 
 @router.post("")

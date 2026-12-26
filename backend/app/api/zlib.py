@@ -96,6 +96,43 @@ def _fetch_quota() -> dict:
     return _normalise_quota(raw)
 
 
+def cached_quota() -> dict:
+    """只读缓存额度（内存或持久化 door_state），绝不开浏览器。"""
+    global _quota_cache
+    with _quota_lock:
+        cached = dict(_quota_cache).get("data")
+    if isinstance(cached, dict) and cached.get("ok"):
+        return dict(cached)
+    try:
+        persisted = db.get_door_state(_QUOTA_CACHE_KEY, None)
+    except Exception:
+        persisted = None
+    if isinstance(persisted, dict) and persisted.get("ok"):
+        with _quota_lock:
+            if not _quota_cache.get("data"):
+                _quota_cache.update(at=0.0, data=dict(persisted))
+        return dict(persisted)
+    return {}
+
+
+def note_quota_used(count: int = 1) -> None:
+    """一次下载成功后本地扣减缓存额度，避免页面继续显示旧剩余数。"""
+    if count <= 0:
+        return
+    with _quota_lock:
+        cached = _quota_cache.get("data")
+        if not (isinstance(cached, dict) and cached.get("ok")):
+            return
+        updated = dict(cached)
+        limit = int(updated.get("limit") or 0)
+        used = min(limit, int(updated.get("used") or 0) + count) if limit > 0 else int(updated.get("used") or 0) + count
+        updated["used"] = used
+        updated["remaining"] = max(0, limit - used) if limit > 0 else max(0, int(updated.get("remaining") or 0) - count)
+        updated["checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        _quota_cache.update(at=time.monotonic(), data=updated)
+    _save_quota_cache(updated)
+
+
 def _save_quota_cache(data: dict) -> None:
     """把成功的额度结果写进 door_state，服务重启后页面先显示上次结果。"""
     try:

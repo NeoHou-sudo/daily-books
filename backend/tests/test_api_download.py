@@ -9,7 +9,6 @@ import pytest
 @pytest.fixture()
 def fake_download(monkeypatch):
     """把 Z-Library 客户端和额度读取都替换掉，避免真的联网。"""
-    from app.api import download as download_api
     from app.services import zlib_client
 
     state = {"remaining": 10, "fail_titles": {"坏书"}}
@@ -22,9 +21,12 @@ def fake_download(monkeypatch):
                     "ext": "epub", "rating": 5.0, "size": 1024, "seconds": 0.1}
 
     monkeypatch.setattr(zlib_client, "get_client", lambda: FakeClient())
-    monkeypatch.setattr(download_api.zlib_client, "read_quota",
+    from app.api import zlib as zlib_api
+
+    monkeypatch.setattr(zlib_api, "cached_quota",
                         lambda: {"ok": True, "used": 0, "limit": 10,
                                  "remaining": state["remaining"]})
+    monkeypatch.setattr(zlib_api, "note_quota_used", lambda count=1: None)
     return state
 
 
@@ -79,3 +81,20 @@ def test_history_records_results(auth_client, fake_download):
     _wait(body["job_id"], auth_client)
     items = auth_client.get("/api/download/history").json()["items"]
     assert any(item["title"] == "历史书" and item["ok"] for item in items)
+
+
+def test_submit_never_opens_browser_to_read_quota(auth_client, fake_download, monkeypatch):
+    """提交下载必须毫秒级返回：不能因为实时读额度（要过 Z-Library 浏览器校验）卡住。"""
+    from app.api import zlib as zlib_api
+
+    def boom(*args, **kwargs):
+        raise AssertionError("提交下载不应在请求线程里打开浏览器读实时额度")
+
+    monkeypatch.setattr(zlib_api, "cached_quota",
+                        lambda: {"ok": True, "used": 2, "limit": 10, "remaining": 8})
+    monkeypatch.setattr(zlib_api, "_fetch_quota", boom)
+    r = auth_client.post("/api/download", json={"titles": ["好书A"]})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["remaining"] == 8
+    assert _wait(body["job_id"], auth_client)["state"] == "done"
