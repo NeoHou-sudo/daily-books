@@ -97,6 +97,9 @@ def scan_text(text: str, allow_email: bool = False) -> list[tuple[str, str]]:
                 domain = value.split("@")[-1].lower()
                 if domain in SAFE_EMAIL_DOMAINS:
                     continue
+                # 图标文件名如 `128x128@2x.png` 会被邮箱正则误伤
+                if re.search(r"\.(?:png|jpe?g|gif|svg|webp|ico|icns|bmp)$", value, re.I):
+                    continue
             else:
                 # 赋值类规则：只检查引号里的值，别把 `PASSWORD = "..."` 整行当密钥
                 quoted = re.search(r"""["']([^"']+)["']""", value)

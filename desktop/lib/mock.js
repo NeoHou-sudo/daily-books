@@ -825,7 +825,7 @@ function maskKey(key) {
 }
 
 let llmProviders = [
-  { id: 'llm-1', name: 'DeepSeek（示例）', kind: 'openai', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', enabled: true, has_key: true, key_mask: 'sk-••••••••7f3a', api_key: 'sk-demo-key-7f3a' },
+  { id: 'llm-1', name: 'DeepSeek（示例）', kind: 'openai', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', enabled: true, has_key: true, key_mask: 'sk-••••••••7f3a', api_key: 'example-demo-key-7f3a' },
   { id: 'llm-2', name: '本地 Ollama（示例）', kind: 'openai', base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b', enabled: false, has_key: false, key_mask: '', api_key: '' },
 ];
 
@@ -859,14 +859,14 @@ let mailAccounts = [
   {
     id: 1,
     name: 'QQ 邮箱（示例）',
-    email: 'reader@qq.com',
+    email: 'reader@example.com',
     smtp_host: 'smtp.qq.com',
     smtp_port: 465,
     imap_host: 'imap.qq.com',
     imap_port: 993,
     has_password: true,
     use_ssl: true,
-    password: 'demo-auth-code',
+    password: 'example-demo',
   },
 ];
 
@@ -934,7 +934,7 @@ function backupRestoreSummary() {
 const webdav = {
   url: 'https://dav.example.com/remote.php/dav/files/reader',
   username: 'reader',
-  password: 'demo-webdav-pass',
+  password: 'example-demo',
   has_password: true,
   dir: '/daily-books/',
   auto_sync: false,

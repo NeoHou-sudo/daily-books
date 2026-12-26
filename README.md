@@ -3,12 +3,34 @@
 > 按你的阅读口味，每天挑几本书；点标签逛自己的线上书库；勾选一键下载到本地。
 
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
-前台是网页和安卓 App。**Windows / macOS / Linux 原生运行，安卓装 APK 后完全本地离线运行。**
-书单生成本地毫秒级完成（详见 [性能报告](docs/PERFORMANCE.md)）。
+前台是网页和安卓 App。
+
+**v3.0.0（2026-12-26）起是多端原生版**：推荐 / 书库 / 书源 / 听书 / 备份都下沉到一套 Rust 核心
+（`crates/`），安卓是 Flutter 三栏原生界面，桌面是 Tauri 2 壳。安卓装 APK 后完全本地离线运行。
 
 <p align="center">
-  <img src="docs/screenshots/booklist.png" width="820" alt="今日书单">
+  <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3 原生版界面
+
+下面是 2026-12-25 在安卓模拟器上做验收时截的图（原图与验收记录见
+[`docs/ship/2026-12-25-android-acceptance/`](docs/ship/2026-12-25-android-acceptance/)）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="230"><br>推荐图书（浅色）</td>
+    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/12-release-feed-dark.jpg" width="230"><br>推荐图书（深色）</td>
+    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/03-shelf-ibooks.jpg" width="230"><br>iBooks 仿真书架</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/04-settings-light.jpg" width="230"><br>设置（主题 / 字号 / 行距）</td>
+    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/06-import-epub.jpg" width="230"><br>导入 EPUB（读取书内元数据）</td>
+    <td align="center"><img src="docs/ship/2026-12-25-android-acceptance/08-reader-txt.jpg" width="230"><br>阅读器（TXT 分页 / 可调字号）</td>
+  </tr>
+</table>
+
+桌面端（Tauri 2 + 静态前端）本次不提供安装包，可源码运行：`cargo install tauri-cli --version "^2" && cargo tauri dev`。
 
 ---
 
@@ -26,7 +48,7 @@
 | **后台管理** | 网页后台：登录 Z-Library、绑邮箱、配大模型、改进度、看历史 |
 | **自动找入口** | Z-Library 域名老变，内置入口探测；配合 Magic Email 可用邮箱自动取新地址 |
 | **大模型接入** | 支持任意 OpenAI 兼容接口（DeepSeek / Kimi / 通义 / Ollama…）和 Anthropic，用来生成推荐理由 |
-| **安卓客户端** | Flutter 原生 App，**纯 Dart 本地引擎，完全离线运行、不依赖任何服务器**（推荐/标签/口味/书库/换一批都在手机本机） |
+| **安卓客户端** | Flutter 原生 App + **Rust 核心（FFI）**，完全离线运行、不依赖任何服务器；三栏界面（推荐图书 / 书架 / 设置）、iBooks 仿真书架、TXT/EPUB/PDF 阅读器、听书 |
 
 ---
 
@@ -283,6 +305,8 @@ git push origin main          # origin 为 SSH 地址
 git tag -a v3.0.0 -m "..."
 git push origin v3.0.0
 gh release create v3.0.0 --notes-file /tmp/notes.md --verify-tag
+
+# 5. 更新 README：功能表、版本描述，并把当次验收截图放进「原生版界面」一节
 ```
 
 安卓的 Rust 动态库（`mobile/android/app/src/main/jniLibs/`）不入库，CI 会用 `scripts/build_android_rust.sh` 重新编译。
