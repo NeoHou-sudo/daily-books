@@ -10,6 +10,12 @@ pluginManagement {
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
     repositories {
+        maven { url 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' }
+        maven { url 'https://repo.huaweicloud.com/repository/maven/' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        maven { url 'https://maven.aliyun.com/repository/central' }
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -20,6 +26,24 @@ plugins {
     id "dev.flutter.flutter-plugin-loader" version "1.0.0"
     id "com.android.application" version "9.3.1" apply false
     id "org.jetbrains.kotlin.android" version "2.4.20" apply false
+}
+
+// Gradle 9 默认「优先 settings 仓库」策略不允许子项目再声明仓库，
+// 而这里 pluginManagement 仓库被用来做国内镜像加速，故显式声明该模式。
+// （Gradle 9 规定 pluginManagement {} 与 plugins {} 之间不能插入其它语句，
+//   所以这段只能放在 plugins {} 之后）
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        maven { url 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' }
+        maven { url 'https://repo.huaweicloud.com/repository/maven/' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        maven { url 'https://maven.aliyun.com/repository/central' }
+        maven { url 'https://storage.flutter-io.cn/download.flutter.io' }
+        google()
+        mavenCentral()
+    }
 }
 
 include ":app"

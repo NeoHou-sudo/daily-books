@@ -1,0 +1,15 @@
+[package]
+name = "dailybooks-tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daily Books v3 TTS：平台原生语音合成（macOS AVSpeech / Windows SAPI / Linux speech-dispatcher）"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

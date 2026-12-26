@@ -39,9 +39,9 @@ class QuotaBar extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              const Icon(Icons.cloud_download_outlined, size: 16, color: kMuted),
+              Icon(Icons.cloud_download_outlined, size: 16, color: kMuted),
               const SizedBox(width: 6),
-              const Text(
+              Text(
                 'Z-Library 下载额度',
                 style: TextStyle(fontSize: 13, color: kMuted),
               ),
@@ -70,7 +70,7 @@ class QuotaBar extends StatelessWidget {
             const SizedBox(height: 6),
             Text(
               resetText,
-              style: const TextStyle(fontSize: 11, color: kMuted),
+              style: TextStyle(fontSize: 11, color: kMuted),
             ),
           ],
         ],

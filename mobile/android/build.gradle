@@ -1,10 +1,6 @@
 // 根构建脚本：仓库与子项目构建目录统一放到 mobile/build。
-allprojects {
-    repositories {
-        google()
-        mavenCentral()
-    }
-}
+// 依赖仓库（含国内镜像）统一在 settings.gradle 的 dependencyResolutionManagement 里声明，
+// 这里不再重复，否则 Gradle 9 会报「settings 优先」冲突。
 
 rootProject.buildDir = "../build"
 subprojects {

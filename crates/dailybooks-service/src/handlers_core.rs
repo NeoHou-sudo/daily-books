@@ -1,0 +1,635 @@
+//! 基础 / 设置 / 口味 / 推荐书单 / 反馈 / 书库目录 handlers。
+
+use crate::{
+    err, get_i64_or, get_opt_bool, get_opt_i64, get_opt_str, require_str, to_json, AppService,
+};
+use dailybooks_core::model::{Book, Booklist, DoubanItem, Snapshot};
+use dailybooks_core::{catalog, feedback, recommender, tags, taste, taxonomy};
+use dailybooks_store as store;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<Value> {
+    let result = match method {
+        "app.info" => app_info(svc),
+        "settings.get" => settings_get(svc),
+        "settings.update" => settings_update(svc, params),
+        "taste.list" => taste_list(svc),
+        "taste.reset" => taste_reset(svc),
+        "books.today" => books_today(svc, params),
+        "books.refresh" => books_refresh(svc, params),
+        "books.reshuffle" => books_reshuffle(svc, params),
+        "books.refill" => books_refill(svc, params),
+        "books.history" => books_history(svc, params),
+        "books.fill_llm_why" => books_fill_llm_why(svc, params),
+        "feedback.list" => feedback_list(svc),
+        "feedback.set" => feedback_set(svc, params),
+        "feedback.remove" => feedback_remove(svc, params),
+        "feedback.bias" => feedback_bias(svc),
+        "catalog.tags" => catalog_tags(svc),
+        "catalog.formats" => catalog_formats(svc),
+        "catalog.search" => catalog_search(svc, params),
+        "catalog.import" => catalog_import(svc, params),
+        "catalog.stats" => catalog_stats(svc),
+        "catalog.refresh_douban" => catalog_refresh_douban(svc),
+        "catalog.seed_douban" => catalog_seed_douban(svc),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(value) => value,
+        Err(message) => err(message),
+    })
+}
+
+fn platform_label() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "android" => "Android",
+        "ios" => "iOS",
+        other => other,
+    }
+}
+
+// ------------------------------------------------------------------ app / settings
+
+fn app_info(svc: &AppService) -> Result<Value, String> {
+    Ok(json!({
+        "ok": true,
+        "name": "每日书单 Daily Books",
+        "version": env!("CARGO_PKG_VERSION"),
+        "data_home": svc.data_home.to_string_lossy(),
+        "db_path": svc.db_path.to_string_lossy(),
+        "platform": platform_label(),
+    }))
+}
+
+fn settings_get(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "settings": settings}))
+}
+
+fn settings_update(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    // `save_settings` 内部只接受白名单键并丢弃机密键。
+    let settings = store::save_settings(&conn, params).map_err(|e| e.to_string())?;
+    svc.apply_tts_settings(&settings);
+    Ok(json!({"ok": true, "settings": settings}))
+}
+
+// ------------------------------------------------------------------ taste
+
+fn taste_list(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let rows = taste::load_taste(&conn).map_err(|e| e.to_string())?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(tag_key, (alpha, beta))| {
+            let bias = if alpha + beta > 0.0 {
+                (alpha / (alpha + beta) * 100.0).round() / 100.0
+            } else {
+                0.5
+            };
+            json!({"tag_key": tag_key, "alpha": alpha, "beta": beta, "bias": bias})
+        })
+        .collect();
+    Ok(json!({"ok": true, "items": items}))
+}
+
+fn taste_reset(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    taste::reset_taste(&conn).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true}))
+}
+
+// ------------------------------------------------------------------ books
+
+fn settings_book_count(settings: &Value) -> i64 {
+    settings
+        .get("book_count")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        })
+        .unwrap_or(10)
+        .clamp(1, 50)
+}
+
+fn resolve_book_count(params: &Value, settings: &Value) -> Result<usize, String> {
+    let raw = match get_opt_i64(params, "count")? {
+        Some(n) => n,
+        None => settings_book_count(settings),
+    };
+    Ok(raw.clamp(1, 50) as usize)
+}
+
+fn load_douban_pool_explicit(home: &Path) -> Vec<DoubanItem> {
+    let path = home.join("douban_pool.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<DoubanItem>>(&text).unwrap_or_default()
+}
+
+fn build_options(svc: &AppService, settings: &Value, count: usize) -> recommender::BuildOptions {
+    let explore_ratio = settings
+        .get("explore_ratio")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())
+        .unwrap_or(0.2);
+    let zlib_base = settings
+        .get("zlib_base")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    recommender::BuildOptions {
+        count,
+        allow_network: false,
+        explore_ratio,
+        today: String::new(),
+        current_year: 0,
+        zlib_base,
+        douban_pool: load_douban_pool_explicit(&svc.data_home),
+        searcher: None,
+    }
+}
+
+fn booklist_value(list: &Booklist) -> Value {
+    json!({
+        "ok": true,
+        "day": list.day,
+        "count": list.books.len() as i64,
+        "books": list.books,
+    })
+}
+
+fn books_today(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let want = resolve_book_count(params, &settings)?;
+    let opts = build_options(svc, &settings, want);
+    let list =
+        recommender::today_booklist(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
+    Ok(booklist_value(&list))
+}
+
+fn books_refresh(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let want = resolve_book_count(params, &settings)?;
+    let opts = build_options(svc, &settings, want);
+    let list = recommender::generate(&conn, &opts).map_err(|e| e.to_string())?;
+    Ok(booklist_value(&list))
+}
+
+fn books_reshuffle(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let want = resolve_book_count(params, &settings)?;
+    let opts = build_options(svc, &settings, want);
+    let list =
+        recommender::reshuffle(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
+    Ok(booklist_value(&list))
+}
+
+fn books_refill(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let only_remove = get_opt_bool(params, "only_remove")?.unwrap_or(false);
+    let want = settings_book_count(&settings) as usize;
+    let opts = build_options(svc, &settings, want);
+    let list = recommender::refill(&conn, None, only_remove, &opts).map_err(|e| e.to_string())?;
+    let refilled = list.refilled.unwrap_or(0);
+    Ok(json!({
+        "ok": true,
+        "day": list.day,
+        "count": list.books.len() as i64,
+        "books": list.books,
+        "refilled": refilled,
+    }))
+}
+
+fn books_history(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let limit = get_i64_or(params, "limit", 14)?;
+    let rows = recommender::history(&conn, limit).map_err(|e| e.to_string())?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|item| {
+            json!({
+                "day": item.day,
+                "count": item.books.len() as i64,
+                "books": item.books,
+            })
+        })
+        .collect();
+    Ok(json!({"ok": true, "items": items}))
+}
+
+fn active_provider(
+    conn: &Connection,
+    settings: &Value,
+) -> Result<Option<store::LlmProvider>, String> {
+    let providers = store::list_providers(conn).map_err(|e| e.to_string())?;
+    let preferred = settings
+        .get("llm_provider_id")
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    let chosen = providers
+        .iter()
+        .filter(|p| p.enabled)
+        .find(|p| !preferred.is_empty() && p.id.to_string() == preferred)
+        .or_else(|| providers.iter().find(|p| p.enabled))
+        .cloned();
+    Ok(chosen)
+}
+
+fn books_fill_llm_why(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let day = match get_opt_str(params, "day")? {
+        Some(d) if !d.is_empty() => d,
+        _ => store::today_local(),
+    };
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let Some(provider) = active_provider(&conn, &settings)? else {
+        return Ok(json!({"ok": true, "updated": 0}));
+    };
+    let api_key = match store::get_provider_key(&conn, provider.id).map_err(|e| e.to_string())? {
+        Some(key) if !key.trim().is_empty() => key,
+        _ => return Ok(json!({"ok": true, "updated": 0})),
+    };
+    let Some(mut list) = recommender::get_booklist(&conn, &day).map_err(|e| e.to_string())?
+    else {
+        return Ok(json!({"ok": true, "updated": 0}));
+    };
+    let targets: Vec<Book> = list
+        .books
+        .iter()
+        .filter(|book| book.why_source != "llm")
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return Ok(json!({"ok": true, "updated": 0}));
+    }
+
+    let listing = targets
+        .iter()
+        .enumerate()
+        .map(|(idx, book)| {
+            let author = if book.author.trim().is_empty() {
+                "作者未知"
+            } else {
+                book.author.trim()
+            };
+            format!(
+                "{}. 《{}》｜{}｜{}｜{}",
+                idx + 1,
+                book.title,
+                author,
+                book.category,
+                book.source_label
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let messages = vec![
+        (
+            "system".to_string(),
+            "你是中文图书编辑，推荐语简洁、具体、不夸张，不使用感叹号。".to_string(),
+        ),
+        (
+            "user".to_string(),
+            format!(
+                "下面是今天的候选书单。请为每一本写一句话推荐理由（20~40 个汉字），\
+                 说明它适合什么样的读者或阅读场景。严格按「序号. 理由」的格式逐行输出，\
+                 不要重复书名，不要编造评分、销量或奖项。\n\n{listing}"
+            ),
+        ),
+    ];
+    let net_provider = dailybooks_net::llm::LlmProvider {
+        id: provider.id,
+        name: provider.name.clone(),
+        kind: provider.kind.clone(),
+        base_url: provider.base_url.clone(),
+        model: provider.model.clone(),
+        api_key,
+        enabled: provider.enabled,
+    };
+    // 失败静默：不影响书单，updated 返回 0。
+    let reply = match dailybooks_net::llm::chat(
+        &net_provider,
+        &messages,
+        0.7,
+        dailybooks_net::llm::DEFAULT_TIMEOUT,
+    ) {
+        Ok(reply) => reply,
+        Err(_) => return Ok(json!({"ok": true, "updated": 0})),
+    };
+    let reasons = recommender::parse_llm_reasons(&reply, &targets);
+    if reasons.is_empty() {
+        return Ok(json!({"ok": true, "updated": 0}));
+    }
+    let mut updated = 0i64;
+    for book in list.books.iter_mut() {
+        if let Some(text) = reasons.get(&taxonomy::core_key(&book.title)) {
+            if book.why != *text || book.why_source != "llm" {
+                book.why = text.clone();
+                book.why_source = "llm".to_string();
+                updated += 1;
+            }
+        }
+    }
+    if updated > 0 {
+        recommender::save_booklist(&conn, &day, &list.books, &list.pool)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(json!({"ok": true, "updated": updated}))
+}
+
+// ------------------------------------------------------------------ feedback
+
+fn feedback_list(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let items = feedback::list_feedback(&conn).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "items": items}))
+}
+
+fn catalog_hint(conn: &Connection, title: &str) -> (String, String) {
+    let like = format!("%{title}%");
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT category, author FROM catalog_books WHERE title = ?1 OR title LIKE ?2 LIMIT 1",
+            rusqlite::params![title, like],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    row.unwrap_or((String::new(), String::new()))
+}
+
+fn feedback_set(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let title = require_str(params, "title", "缺少书名 title")?;
+    let verdict = require_str(params, "verdict", "缺少 verdict（只能是 like 或 dislike）")?;
+    if !feedback::VALID_VERDICTS.contains(&verdict.as_str()) {
+        return Err(format!(
+            "verdict 只能是 like 或 dislike（收到 {verdict:?}）"
+        ));
+    }
+    let title_key = get_opt_str(params, "title_key")?.unwrap_or_default();
+    let family_param = get_opt_str(params, "family")?.unwrap_or_default();
+    let (category, author) = catalog_hint(&conn, &title);
+    let family = if !family_param.is_empty() {
+        family_param
+    } else if !category.trim().is_empty() {
+        taxonomy::family_of(category.trim())
+    } else {
+        String::new()
+    };
+
+    let row = feedback::set_feedback(&conn, &title, &verdict, &family, &title_key)
+        .map_err(|e| e)?;
+    // 多维口味学习：按书名 / 书库分类打标签后更新 α / β。
+    let tag_list = tags::tag_book(&title, &author, &category);
+    taste::update_tags(&conn, &tag_list, verdict == "like").map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "ok": true,
+        "title_key": row.title_key,
+        "verdict": row.verdict,
+    }))
+}
+
+fn feedback_remove(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let title_key = require_str(params, "title_key", "缺少 title_key")?;
+    feedback::remove_feedback(&conn, &title_key).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true}))
+}
+
+fn feedback_bias(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let map = feedback::family_bias(&conn).map_err(|e| e.to_string())?;
+    let disliked = feedback::disliked_keys(&conn).map_err(|e| e.to_string())?.len();
+    Ok(json!({"ok": true, "family_bias": map, "disliked": disliked}))
+}
+
+// ------------------------------------------------------------------ catalog
+
+fn catalog_tags(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let tags = catalog::tags(&conn).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "tags": tags}))
+}
+
+fn catalog_formats(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let disabled: Vec<String> = settings
+        .get("format_disabled")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let formats = catalog::formats(&conn, &disabled).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "formats": formats}))
+}
+
+fn catalog_search(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let tag = get_opt_str(params, "tag")?.unwrap_or_default();
+    let q = get_opt_str(params, "q")?.unwrap_or_default();
+    let format = get_opt_str(params, "format")?.unwrap_or_default();
+    let page = get_i64_or(params, "page", 1)?;
+    let default_page_size = settings
+        .get("catalog_page_size")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        })
+        .unwrap_or(24);
+    let page_size = get_i64_or(params, "page_size", default_page_size)?;
+    let base_owned = settings
+        .get("zlib_base")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let base = if base_owned.is_empty() {
+        None
+    } else {
+        Some(base_owned.as_str())
+    };
+    let result = catalog::search(&conn, &tag, &q, page, page_size, false, &format, base)
+        .map_err(|e| e.to_string())?;
+    to_json(&result)
+}
+
+fn snapshot_from_value(value: &Value) -> Result<Snapshot, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "snapshot 必须是对象".to_string())?;
+    let mut snap = Snapshot::default();
+    if let Some(v) = obj.get("captured_at").filter(|v| !v.is_null()) {
+        snap.captured_at = v
+            .as_str()
+            .ok_or_else(|| "snapshot.captured_at 必须是字符串".to_string())?
+            .to_string();
+    }
+    if let Some(v) = obj.get("library").filter(|v| !v.is_null()) {
+        snap.library = v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "snapshot.library 必须是数组".to_string())?;
+    }
+    if let Some(v) = obj.get("downloads").filter(|v| !v.is_null()) {
+        snap.downloads = v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "snapshot.downloads 必须是数组".to_string())?;
+    }
+    if let Some(v) = obj.get("zrecommend").filter(|v| !v.is_null()) {
+        snap.zrecommend = v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "snapshot.zrecommend 必须是数组".to_string())?;
+    }
+    if let Some(v) = obj.get("zlib_hot_queries").filter(|v| !v.is_null()) {
+        let map = v
+            .as_object()
+            .ok_or_else(|| "snapshot.zlib_hot_queries 必须是对象".to_string())?;
+        let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for (key, item) in map {
+            let arr = item.as_array().cloned().ok_or_else(|| {
+                format!("snapshot.zlib_hot_queries.{key} 必须是数组")
+            })?;
+            out.insert(key.clone(), arr);
+        }
+        snap.zlib_hot_queries = out;
+    }
+    Ok(snap)
+}
+
+fn catalog_import(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let mut library: Vec<Value> = Vec::new();
+    let mut downloads: Vec<Value> = Vec::new();
+    let mut library_given = false;
+    let mut snapshot_meta: Option<Snapshot> = None;
+
+    if let Some(snap) = params.get("snapshot").filter(|v| !v.is_null()) {
+        if let Some(arr) = snap.as_array() {
+            library = arr.clone();
+            library_given = true;
+        } else if snap.is_object() {
+            let meta = snapshot_from_value(snap)?;
+            if snap.get("library").is_some() {
+                library = meta.library.clone();
+                library_given = true;
+            }
+            downloads = meta.downloads.clone();
+            snapshot_meta = Some(meta);
+        } else {
+            return Err("snapshot 必须是对象或数组".to_string());
+        }
+    }
+    if let Some(lib) = params.get("library").filter(|v| !v.is_null()) {
+        library = lib
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "library 必须是数组".to_string())?;
+        library_given = true;
+    }
+    if let Some(dl) = params.get("downloads").filter(|v| !v.is_null()) {
+        downloads = dl
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "downloads 必须是数组".to_string())?;
+    }
+    if !library_given {
+        return Err("缺少 library 数组（请提供书库快照 JSON）".to_string());
+    }
+    if let Some(meta) = snapshot_meta.as_mut() {
+        meta.library = library.clone();
+        meta.downloads = downloads.clone();
+    }
+    let result = catalog::import_snapshot(&conn, &library, &downloads, snapshot_meta.as_ref())
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "imported": result.imported,
+        "skipped": result.skipped,
+    }))
+}
+
+fn catalog_stats(svc: &AppService) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let stats = catalog::stats(&conn).map_err(|e| e.to_string())?;
+    to_json(&stats)
+}
+
+/// 抓取豆瓣榜单并落盘为候选池（`douban_pool.json`）。
+fn save_douban_pool(svc: &AppService, pool: &[DoubanItem]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&pool)
+        .map_err(|e| format!("序列化豆瓣候选池失败：{e}"))?;
+    let path = svc.data_home.join("douban_pool.json");
+    let tmp = svc.data_home.join(".douban_pool.json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入豆瓣缓存失败：{e}"))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("保存豆瓣缓存失败：{e}"))?;
+    Ok(())
+}
+
+fn catalog_refresh_douban(svc: &AppService) -> Result<Value, String> {
+    let pool = dailybooks_net::douban::fetch_douban_pool(dailybooks_net::douban::HTTP_TIMEOUT)?;
+    save_douban_pool(svc, &pool)?;
+    Ok(json!({"ok": true, "count": pool.len()}))
+}
+
+/// 首次启动冷启动：抓一份豆瓣榜单存成候选池。
+///
+/// 豆瓣书目**不**写进 `catalog_books`：那里的行代表「已拥有 / 可下载」的书，
+/// 写进去会被推荐算法当成已拥有而排除。这里只落 `douban_pool.json`，
+/// 由推荐模块当作候选来源使用（标题 / 评分 / 标签都是豆瓣原样数据）。
+fn catalog_seed_douban(svc: &AppService) -> Result<Value, String> {
+    // 当天已经抓过就直接复用，避免每次启动都等网络。
+    let path = svc.data_home.join("douban_pool.json");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if let Ok(modified) = meta.modified() {
+            let age = std::time::SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default();
+            if age.as_secs() < 6 * 3600 {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Ok(pool) = serde_json::from_str::<Vec<DoubanItem>>(&text) {
+                        if pool.iter().any(|item| !item.cover.is_empty()) {
+                            return Ok(json!({"ok": true, "count": pool.len() as i64, "cached": true}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pool = dailybooks_net::douban::fetch_douban_pool(dailybooks_net::douban::HTTP_TIMEOUT)?;
+    if pool.is_empty() {
+        return Err("豆瓣榜单暂时没有返回内容，请检查网络后重试".to_string());
+    }
+    save_douban_pool(svc, &pool)?;
+    Ok(json!({"ok": true, "count": pool.len() as i64}))
+}

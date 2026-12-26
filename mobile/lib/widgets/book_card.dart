@@ -115,7 +115,7 @@ class BookCard extends StatelessWidget {
                 ),
                 child: Text(
                   '${index + 1}',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 13,
                     color: kMuted,
                     fontWeight: FontWeight.w600,
@@ -129,7 +129,7 @@ class BookCard extends StatelessWidget {
                   children: <Widget>[
                     Text(
                       book.title.isEmpty ? '未命名' : book.title,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w600,
                         color: kInk,
@@ -140,14 +140,14 @@ class BookCard extends StatelessWidget {
                       const SizedBox(height: 4),
                       Text(
                         book.authorLine,
-                        style: const TextStyle(fontSize: 12, color: kMuted),
+                        style: TextStyle(fontSize: 12, color: kMuted),
                       ),
                     ],
                     if (book.why.isNotEmpty) ...<Widget>[
                       const SizedBox(height: 6),
                       Text(
                         book.why,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13,
                           color: kInk,
                           height: 1.4,
@@ -158,7 +158,7 @@ class BookCard extends StatelessWidget {
                       const SizedBox(height: 4),
                       Text(
                         book.note,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11,
                           color: kMuted,
                           height: 1.4,
@@ -197,7 +197,7 @@ class BookCard extends StatelessWidget {
                               borderRadius: BorderRadius.circular(6),
                               border: Border.all(color: kLine),
                             ),
-                            child: Text(tag, style: const TextStyle(fontSize: 10.5, color: kMuted)),
+                            child: Text(tag, style: TextStyle(fontSize: 10.5, color: kMuted)),
                           );
                         }).toList(),
                       ),
@@ -276,7 +276,7 @@ class CatalogCard extends StatelessWidget {
                   Expanded(
                     child: Text(
                       book.title.isEmpty ? '未命名' : book.title,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
                         color: kInk,
@@ -297,7 +297,7 @@ class CatalogCard extends StatelessWidget {
               const SizedBox(height: 4),
               Text(
                 book.metaLine,
-                style: const TextStyle(fontSize: 12, color: kMuted),
+                style: TextStyle(fontSize: 12, color: kMuted),
               ),
               if (book.category.isNotEmpty || book.filesize.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 8),

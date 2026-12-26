@@ -1,0 +1,32 @@
+[package]
+name = "dailybooks-scraper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daily Books v3 书源规则引擎：JSON 声明式规则（CSS + 正则 + JSON），可选 boa JS 扩展"
+
+[features]
+default = ["js"]
+js = ["dep:boa_engine"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+scraper.workspace = true
+reqwest.workspace = true
+encoding_rs.workspace = true
+chardetng.workspace = true
+urlencoding.workspace = true
+url = "2"
+base64.workspace = true
+md-5.workspace = true
+hex-literal.workspace = true
+sxd-document.workspace = true
+sxd-xpath.workspace = true
+serde_json_path.workspace = true
+boa_engine = { version = "0.20", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

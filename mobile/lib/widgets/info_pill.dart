@@ -4,13 +4,14 @@ import '../theme/app_theme.dart';
 
 /// 小号信息标签（分类、评分、格式等）。
 class InfoPill extends StatelessWidget {
-  const InfoPill({super.key, required this.text, this.color = kMuted});
+  InfoPill({super.key, required this.text, this.color});
 
   final String text;
-  final Color color;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
+    final Color ink = color ?? kMuted;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(

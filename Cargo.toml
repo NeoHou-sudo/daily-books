@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dailybooks-core",
+    "crates/dailybooks-store",
+    "crates/dailybooks-net",
+    "crates/dailybooks-scraper",
+    "crates/dailybooks-tts",
+    "crates/dailybooks-service",
+    "crates/dailybooks-ffi",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["NeoHou"]
+repository = "https://github.com/NeoHou-sudo/daily-books"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+urlencoding = "2"
+base64 = "0.22"
+ring = "0.17"
+md-5 = "0.10"
+hex-literal = "0.4"
+sxd-document = "0.3"
+sxd-xpath = "0.4"
+serde_json_path = "0.7"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "multipart", "charset", "gzip"] }
+scraper = "0.20"
+encoding_rs = "0.8"
+chardetng = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

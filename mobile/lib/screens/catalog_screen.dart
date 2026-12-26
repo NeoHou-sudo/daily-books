@@ -257,13 +257,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
             width: 72,
             child: Text(
               label,
-              style: const TextStyle(fontSize: 12, color: kMuted),
+              style: TextStyle(fontSize: 12, color: kMuted),
             ),
           ),
           Expanded(
             child: Text(
               value,
-              style: const TextStyle(fontSize: 12, color: kInk, height: 1.4),
+              style: TextStyle(fontSize: 12, color: kInk, height: 1.4),
             ),
           ),
         ],
@@ -382,7 +382,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         children: <Widget>[
           Text(
             _tag == _allTag ? '共 $_total 本' : '「$_tag」共 $_total 本',
-            style: const TextStyle(fontSize: 12, color: kMuted),
+            style: TextStyle(fontSize: 12, color: kMuted),
           ),
           const Spacer(),
           if (_loading)
@@ -398,7 +398,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   Widget _buildContent() {
     if (_loading && _books.isEmpty) {
-      return const Center(
+      return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
@@ -419,7 +419,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           Text(
             _error,
             textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 13, color: kInk, height: 1.6),
+            style: TextStyle(fontSize: 13, color: kInk, height: 1.6),
           ),
           const SizedBox(height: 16),
           Center(
@@ -435,7 +435,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     if (_books.isEmpty) {
       return ListView(
         padding: const EdgeInsets.all(24),
-        children: const <Widget>[
+        children: <Widget>[
           SizedBox(height: 60),
           Icon(Icons.local_library_outlined, size: 48, color: kMuted),
           SizedBox(height: 12),
@@ -469,7 +469,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   Widget _buildPager() {
     if (_total == 0) return const SizedBox.shrink();
     return Container(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: kCard,
         border: Border(top: BorderSide(color: kLine)),
       ),
@@ -489,7 +489,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
               ),
               Text(
                 '$_page / $_pages',
-                style: const TextStyle(fontSize: 13, color: kInk),
+                style: TextStyle(fontSize: 13, color: kInk),
               ),
               IconButton(
                 onPressed: _page < _pages && !_loading

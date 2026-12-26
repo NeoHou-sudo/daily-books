@@ -1,0 +1,42 @@
+name: Rust / Desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-test:
+    name: Rust 测试（核心 + 服务，Ubuntu）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（stable）
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: 跑测试（不含 Tauri 桌面壳）
+        run: cargo test --workspace --exclude dailybooks-desktop
+
+  desktop-check:
+    name: Tauri 桌面壳编译检查（macOS）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（stable）
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查桌面端（含 Tauri 后端、前端静态资源）
+        run: cargo check -p dailybooks-desktop

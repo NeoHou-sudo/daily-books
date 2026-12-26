@@ -1,0 +1,19 @@
+[package]
+name = "dailybooks-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daily Books v3 核心：推荐算法、标签、口味、目录、数据模型、EPUB 元数据"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+chrono.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+urlencoding.workspace = true
+sha2.workspace = true
+zip.workspace = true
+quick-xml.workspace = true

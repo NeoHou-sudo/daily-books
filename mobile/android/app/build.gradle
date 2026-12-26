@@ -23,6 +23,11 @@ android {
         versionName = flutter.versionName
     }
 
+    lint {
+        // 发布包不做 lint 静态检查（本机内存/磁盘紧张，且 analyze 已覆盖）。
+        checkReleaseBuilds false
+        abortOnError false
+    }
     buildTypes {
         release {
             // 没有签名文件时也能直接 flutter build apk --release（用 debug 签名）。

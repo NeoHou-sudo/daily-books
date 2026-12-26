@@ -359,7 +359,7 @@ class _BookListScreenState extends State<BookListScreen> {
               const SizedBox(width: 6),
               Text(
                 '正在下载 $_finished / $_total',
-                style: const TextStyle(fontSize: 13, color: kInk),
+                style: TextStyle(fontSize: 13, color: kInk),
               ),
             ],
           ),
@@ -374,7 +374,7 @@ class _BookListScreenState extends State<BookListScreen> {
             ),
           ),
           const SizedBox(height: 6),
-          const Text(
+          Text(
             '离线模式：下载会打开浏览器，由 Z-Library 网页完成。',
             style: TextStyle(fontSize: 11, color: kMuted),
           ),
@@ -409,7 +409,7 @@ class _BookListScreenState extends State<BookListScreen> {
 
   Widget _buildBody() {
     if (_loading && _books.isEmpty) {
-      return const Center(
+      return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
@@ -428,7 +428,7 @@ class _BookListScreenState extends State<BookListScreen> {
         onRefresh: _load,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
-          children: const <Widget>[
+          children: <Widget>[
             SizedBox(height: 120),
             Icon(Icons.menu_book_outlined, size: 48, color: kMuted),
             SizedBox(height: 12),
@@ -477,7 +477,7 @@ class _BookListScreenState extends State<BookListScreen> {
         Text(
           message,
           textAlign: TextAlign.center,
-          style: const TextStyle(fontSize: 13, color: kInk, height: 1.6),
+          style: TextStyle(fontSize: 13, color: kInk, height: 1.6),
         ),
         const SizedBox(height: 16),
         Center(
@@ -494,7 +494,7 @@ class _BookListScreenState extends State<BookListScreen> {
   Widget _buildDownloadBar() {
     final int selectedCount = _selected.length;
     return Container(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: kCard,
         border: Border(top: BorderSide(color: kLine)),
       ),
@@ -511,7 +511,7 @@ class _BookListScreenState extends State<BookListScreen> {
                   Expanded(
                     child: Text(
                       '已选 $selectedCount / ${_books.length} 本',
-                      style: const TextStyle(fontSize: 13, color: kInk),
+                      style: TextStyle(fontSize: 13, color: kInk),
                     ),
                   ),
                   TextButton(

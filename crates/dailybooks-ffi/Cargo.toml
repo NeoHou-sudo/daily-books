@@ -1,0 +1,16 @@
+[package]
+name = "dailybooks-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daily Books v3 C ABI（Android .so）"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+dailybooks-service = { path = "../dailybooks-service" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

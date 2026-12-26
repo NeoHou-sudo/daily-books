@@ -47,3 +47,14 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# ---- Rust（v3）----
+/target/
+**/*.rs.bk
+.cargo/.env
+# 本地备份与恢复副本
+*.dailybooks-backup.zip
+restored-daily-books.db
+
+# ---- Android 原生库：由 scripts/build_android_rust.sh 生成，不入库（CI 会重编）----
+mobile/android/app/src/main/jniLibs/

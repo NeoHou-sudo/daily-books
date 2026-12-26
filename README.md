@@ -137,8 +137,8 @@ Beta 分布零依赖、可解释、能直接对应到「这个标签你偏好了
 
 ## 安卓客户端（完全本地、不需要服务器）
 
-`mobile/` 是 Flutter 工程，**v2 起是离线本地版**：推荐引擎用纯 Dart 重写并打包进 APK，
-所有计算在本机完成，不连接电脑、不需要任何后端服务。
+`mobile/` 是 Flutter 工程，**v3 起是离线本地版**：推荐 / 书库 / 书源 / 听书 / 备份都在 Rust 核心
+（`crates/`）里，通过 FFI 打进 APK，所有计算在本机完成，不连接电脑、不需要任何后端服务。
 
 - **装 APK**：到本仓库的 **Releases** 页面下载 `app-release.apk`
 - **自己构建**：装好 Flutter 后 `cd mobile && flutter pub get && flutter test && flutter build apk --release`
@@ -256,34 +256,36 @@ cd mobile && flutter test                                  # 本地引擎测试�
 
 详见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 
-### 发版流程
+### 发版流程（v3）
 
-版本号只在 **`backend/app/__init__.py` 的 `__version__`** 定义一处，
-`pyproject.toml` 用 `dynamic = ["version"]` 从那里读，别处不要写死。
+版本号在三个地方保持一致（v3 没有 `backend/` 目录）：
 
-每次功能改动都要走完这四步：
+- `Cargo.toml` 的 `[workspace.package] version`
+- `src-tauri/tauri.conf.json` 的 `version`
+- `mobile/pubspec.yaml` 的 `version`（`+` 后面是安卓版本号，每次发版递增）
+
+每次发版走完这四步：
 
 ```bash
-# 1. 升版本号（唯一一处）
-#    改 backend/app/__init__.py 的 __version__
-#    同步 mobile/pubspec.yaml 和设置页显示的版本
+# 1. 升版本号（上面三处）
 
-# 2. 在 CHANGELOG.md 顶部加一节，写清新增 / 修复 / 性能
+# 2. 在 CHANGELOG.md 顶部加一节，写清新增 / 修复 / 已知问题
 
 # 3. 跑完本地检查
-pytest -q
-ruff check backend
-python scripts/check_secrets.py
+cargo test --workspace --exclude dailybooks-desktop
+cd mobile && flutter test && cd ..
+python3 scripts/check_secrets.py
 
-# 4. 提交、打 tag、发版（release 会触发 Android 构建并自动上传 APK）
-git commit -am "feat: ..."
-git push origin main
-git tag -a v1.1.0 -m "..."
-git push origin v1.1.0
-gh release create v1.1.0 --notes-file /tmp/notes.md --verify-tag
+# 4. 提交、打 tag、发版（release 事件会触发 Android 构建并自动把 APK 挂到 Release）
+git add <具体文件>          # 不要用 git commit -a
+git commit -m "feat: ..."
+git push origin main          # origin 为 SSH 地址
+git tag -a v3.0.0 -m "..."
+git push origin v3.0.0
+gh release create v3.0.0 --notes-file /tmp/notes.md --verify-tag
 ```
 
-CI 里的「Version is readable from a single source」这一步会在版本号读不出来时失败。
+安卓的 Rust 动态库（`mobile/android/app/src/main/jniLibs/`）不入库，CI 会用 `scripts/build_android_rust.sh` 重新编译。
 
 ---
 

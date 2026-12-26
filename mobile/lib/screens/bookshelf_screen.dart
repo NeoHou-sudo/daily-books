@@ -1,0 +1,1218 @@
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../rust/native_bridge.dart';
+import '../theme/app_prefs.dart';
+import '../theme/app_theme.dart';
+import '../widgets/shelf_board.dart';
+import '../widgets/info_pill.dart';
+import '../widgets/tag_chip.dart';
+import 'reader_screen.dart';
+
+/// 书架：分组 chips + 状态筛选 + 排序 + 搜索，支持批量操作与本地导入。
+///
+/// 数据全部来自 Rust 引擎（[NativeBridge]）；引擎不可用时显示提示并保留旧功能。
+class BookshelfScreen extends StatefulWidget {
+  const BookshelfScreen({super.key, this.bridge});
+
+  final NativeBridge? bridge;
+
+  @override
+  State<BookshelfScreen> createState() => BookshelfScreenState();
+}
+
+class BookshelfScreenState extends State<BookshelfScreen> {
+  static const Map<String, String> _statusLabels = <String, String>{
+    'want': '想读',
+    'reading': '在读',
+    'finished': '读完',
+    'dropped': '搁置',
+  };
+
+  static const Map<String, String> _sortLabels = <String, String>{
+    'updated_at_desc': '最近阅读',
+    'added_at_desc': '加入时间',
+    'title_asc': '标题',
+    'author_asc': '作者',
+    'progress_desc': '阅读进度',
+  };
+
+  final TextEditingController _searchController = TextEditingController();
+
+  List<Map<String, dynamic>> _items = const <Map<String, dynamic>>[];
+  List<Map<String, dynamic>> _groups = const <Map<String, dynamic>>[];
+  String _group = '';
+  String _status = '';
+  String _sortChoice = 'updated_at_desc';
+  String _query = '';
+  int _total = 0;
+  bool _loading = true;
+  bool _busy = false;
+  String _error = '';
+
+  bool _selectionMode = false;
+  final Set<int> _selected = <int>{};
+
+  NativeBridge? get _bridge {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null || !bridge.available) return null;
+    return bridge;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (_bridge != null) {
+      _loadAll();
+    } else {
+      _loading = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  String get _sortField {
+    final int idx = _sortChoice.lastIndexOf('_');
+    return idx <= 0 ? _sortChoice : _sortChoice.substring(0, idx);
+  }
+
+  String get _order => _sortChoice.endsWith('_asc') ? 'asc' : 'desc';
+
+  /// 外部（切到书架栏位、导入完成）触发重新读取。
+  Future<void> refresh() => _loadAll();
+
+  Future<void> _loadAll() async {
+    await _loadGroups();
+    await _loadItems();
+  }
+
+  Future<void> _refresh() async {
+    await _loadGroups();
+    await _loadItems();
+  }
+
+  Future<void> _loadGroups() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    final Map<String, dynamic> res = await bridge.call('bookshelf.groups');
+    if (!mounted) return;
+    if (res['ok'] == true && res['items'] is List) {
+      final List<Map<String, dynamic>> groups = (res['items'] as List)
+          .whereType<Map>()
+          .map((Map e) => Map<String, dynamic>.from(e))
+          .toList(growable: false);
+      setState(() => _groups = groups);
+    }
+  }
+
+  Future<void> _loadItems() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    if (!_loading || _error.isNotEmpty) {
+      setState(() {
+        _loading = true;
+        _error = '';
+      });
+    }
+    final Map<String, dynamic> params = <String, dynamic>{
+      'sort': _sortField,
+      'order': _order,
+    };
+    if (_group.isNotEmpty) params['group'] = _group;
+    if (_status.isNotEmpty) params['status'] = _status;
+    if (_query.isNotEmpty) params['q'] = _query;
+    final Map<String, dynamic> res = await bridge.call('bookshelf.list', params);
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      final List<Map<String, dynamic>> items = res['items'] is List
+          ? (res['items'] as List)
+              .whereType<Map>()
+              .map((Map e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+      setState(() {
+        _items = items;
+        _total = res['total'] is num ? (res['total'] as num).toInt() : items.length;
+        _loading = false;
+        _selected.removeWhere(
+          (int id) => !items.any((Map<String, dynamic> e) => _intOf(e['id']) == id),
+        );
+        if (_selected.isEmpty) _selectionMode = false;
+      });
+    } else {
+      setState(() {
+        _error = '${res['error'] ?? '加载书架失败'}';
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _retryBridge() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) {
+      _showSnack('当前未配置 Rust 引擎');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = '';
+    });
+    await bridge.init();
+    if (!mounted) return;
+    if (bridge.available) {
+      await _loadAll();
+    } else {
+      setState(() => _loading = false);
+      _showSnack(bridge.lastError.isEmpty ? '仍未连接到 Rust 引擎' : bridge.lastError);
+    }
+  }
+
+  List<String> _allGroupNames() {
+    final List<String> names = <String>[];
+    for (final Map<String, dynamic> group in _groups) {
+      final String name = _textOf(group['name']);
+      if (name.isNotEmpty && !names.contains(name)) names.add(name);
+    }
+    if (_group.isNotEmpty && !names.contains(_group)) names.add(_group);
+    return names;
+  }
+
+  List<String> _knownGroups() {
+    final List<String> names = <String>['默认'];
+    for (final String name in _allGroupNames()) {
+      if (!names.contains(name)) names.add(name);
+    }
+    return names;
+  }
+
+  int _groupCount(String name) {
+    for (final Map<String, dynamic> group in _groups) {
+      if (_textOf(group['name']) == name) return _intOf(group['count']);
+    }
+    return 0;
+  }
+
+  int get _allCount {
+    if (_groups.isEmpty) return _total;
+    int sum = 0;
+    for (final Map<String, dynamic> group in _groups) {
+      sum += _intOf(group['count']);
+    }
+    return sum > 0 ? sum : _total;
+  }
+
+  void _selectGroup(String name) {
+    if (_group == name) return;
+    setState(() => _group = name);
+    _loadItems();
+  }
+
+  void _selectStatus(String? value) {
+    if (value == null || value == _status) return;
+    setState(() => _status = value);
+    _loadItems();
+  }
+
+  void _selectSort(String? value) {
+    if (value == null || value == _sortChoice) return;
+    setState(() => _sortChoice = value);
+    _loadItems();
+  }
+
+  void _submitSearch() {
+    final String q = _searchController.text.trim();
+    setState(() => _query = q);
+    _loadItems();
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    if (_query.isEmpty) return;
+    setState(() => _query = '');
+    _loadItems();
+  }
+
+  // ------------------------------------------------------------ 选择与批量
+
+  void _enterSelection(int id) {
+    if (_selectionMode && _selected.contains(id)) return;
+    setState(() {
+      _selectionMode = true;
+      _selected.add(id);
+    });
+  }
+
+  void _toggleSelected(int id) {
+    setState(() {
+      if (_selected.contains(id)) {
+        _selected.remove(id);
+      } else {
+        _selected.add(id);
+      }
+      if (_selected.isEmpty) _selectionMode = false;
+    });
+  }
+
+  void _exitSelection() {
+    if (!mounted) return;
+    setState(() {
+      _selectionMode = false;
+      _selected.clear();
+    });
+  }
+
+  Future<void> _batchStatus() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null || _selected.isEmpty) return;
+    final String? status = await _pickStatus('');
+    if (!mounted || status == null) return;
+    final List<int> ids = _selected.toList();
+    setState(() => _busy = true);
+    final Map<String, dynamic> res = await bridge.call('bookshelf.batch', <String, dynamic>{
+      'ids': ids,
+      'action': 'update',
+      'patch': <String, dynamic>{'status': status},
+    });
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (res['ok'] == true) {
+      final int affected = _countOf(res['affected'], fallback: ids.length);
+      _exitSelection();
+      _showSnack('已把 $affected 本书改为「${_statusLabel(status)}」');
+      await _loadGroups();
+      await _loadItems();
+    } else {
+      _showSnack('批量修改失败：${res['error'] ?? '未知错误'}');
+    }
+  }
+
+  Future<void> _batchDelete() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null || _selected.isEmpty) return;
+    final List<int> ids = _selected.toList();
+    final bool confirmed = await _confirm(
+      '批量删除',
+      '确定从书架删除选中的 ${ids.length} 本书吗？本地文件不会被删除。',
+      '删除',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _busy = true);
+    final Map<String, dynamic> res = await bridge.call('bookshelf.batch', <String, dynamic>{
+      'ids': ids,
+      'action': 'delete',
+    });
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (res['ok'] == true) {
+      final int affected = _countOf(res['affected'], fallback: ids.length);
+      _exitSelection();
+      _showSnack('已删除 $affected 本书');
+      await _loadGroups();
+      await _loadItems();
+    } else {
+      _showSnack('批量删除失败：${res['error'] ?? '未知错误'}');
+    }
+  }
+
+  // ------------------------------------------------------------ 单本操作
+
+  Future<void> _openBook(Map<String, dynamic> entry) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    final String sourceId = _textOf(entry['source_id']);
+    final String sourceUrl = _textOf(entry['source_url']);
+    final String filePath = _textOf(entry['file_path']);
+    final String format = _textOf(entry['format']).toLowerCase();
+    final bool online = format == 'online' ||
+        (filePath.isEmpty && sourceId.isNotEmpty && sourceUrl.isNotEmpty);
+
+    if (online && sourceId.isNotEmpty && sourceUrl.isNotEmpty) {
+      final int chapter = _intOf(entry['current_chapter']);
+      final int id = _intOf(entry['id']);
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (BuildContext context) => ReaderScreen(
+            bridge: bridge,
+            sourceId: sourceId,
+            bookUrl: sourceUrl,
+            chapter: chapter,
+            title: _textOf(entry['title']),
+            author: _textOf(entry['author']),
+            bookId: id > 0 ? id : null,
+            totalChapters: _intOf(entry['total_chapters']),
+          ),
+        ),
+      );
+    } else if (filePath.isNotEmpty) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (BuildContext context) => ReaderScreen(
+            bridge: bridge,
+            book: entry,
+          ),
+        ),
+      );
+    } else {
+      _showSnack('这本书没有可打开的本地文件或书源');
+      return;
+    }
+    if (!mounted) return;
+    await _loadItems();
+  }
+
+  Future<void> _toggleStar(Map<String, dynamic> entry) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    final int id = _intOf(entry['id']);
+    final bool starred = _boolOf(entry['starred']);
+    final Map<String, dynamic> res = await bridge.call('bookshelf.update', <String, dynamic>{
+      'id': id,
+      'starred': !starred,
+    });
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      setState(() => entry['starred'] = !starred);
+    } else {
+      _showSnack('操作失败：${res['error'] ?? '未知错误'}');
+    }
+  }
+
+  Future<void> _editGroup(Map<String, dynamic> entry) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    final String current = _textOf(entry['group_name'], fallback: '默认');
+    final List<String> known = _knownGroups();
+    final TextEditingController controller = TextEditingController(text: current);
+    final String? group = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          title: const Text('移动到分组'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                TextField(
+                  controller: controller,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    hintText: '分组名称',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                if (known.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: known
+                        .map(
+                          (String name) => ActionChip(
+                            label: Text(name, style: const TextStyle(fontSize: 12)),
+                            onPressed: () => Navigator.of(dialogContext).pop(name),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(controller.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
+    );
+    controller.dispose();
+    if (!mounted || group == null) return;
+    final String target = group.trim();
+    if (target.isEmpty || target == current) return;
+    final int id = _intOf(entry['id']);
+    final Map<String, dynamic> res = await bridge.call('bookshelf.update', <String, dynamic>{
+      'id': id,
+      'group_name': target,
+    });
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      _showSnack('已移动到「$target」');
+      await _loadGroups();
+      await _loadItems();
+    } else {
+      _showSnack('修改失败：${res['error'] ?? '未知错误'}');
+    }
+  }
+
+  Future<void> _editStatus(Map<String, dynamic> entry) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    final String current = _textOf(entry['status'], fallback: 'want');
+    final String? status = await _pickStatus(current);
+    if (!mounted || status == null || status == current) return;
+    final int id = _intOf(entry['id']);
+    final Map<String, dynamic> res = await bridge.call('bookshelf.update', <String, dynamic>{
+      'id': id,
+      'status': status,
+    });
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      _showSnack('已改为「${_statusLabel(status)}」');
+      await _loadGroups();
+      await _loadItems();
+    } else {
+      _showSnack('修改失败：${res['error'] ?? '未知错误'}');
+    }
+  }
+
+  Future<void> _deleteEntry(Map<String, dynamic> entry) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    final String title = _textOf(entry['title'], fallback: '未命名');
+    final bool confirmed = await _confirm(
+      '删除书籍',
+      '确定从书架删除「$title」吗？本地文件不会被删除。',
+      '删除',
+    );
+    if (!confirmed || !mounted) return;
+    final int id = _intOf(entry['id']);
+    final Map<String, dynamic> res = await bridge.call('bookshelf.remove', <String, dynamic>{'id': id});
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      _showSnack('已删除「$title」');
+      await _loadGroups();
+      await _loadItems();
+    } else {
+      _showSnack('删除失败：${res['error'] ?? '未知错误'}');
+    }
+  }
+
+  Future<void> _importLocal() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    try {
+      const XTypeGroup group = XTypeGroup(
+        label: '电子书',
+        extensions: <String>['txt', 'epub', 'pdf'],
+      );
+      final XFile? file = await openFile(acceptedTypeGroups: <XTypeGroup>[group]);
+      if (file == null || !mounted) return;
+      final String path = await _resolveImportPath(file);
+      if (!mounted) return;
+      setState(() => _busy = true);
+      final Map<String, dynamic> res = await bridge.call(
+        'bookshelf.import_local',
+        <String, dynamic>{'path': path},
+      );
+      if (!mounted) return;
+      setState(() => _busy = false);
+      if (res['ok'] == true) {
+        final Object? item = res['item'];
+        String title = file.name;
+        if (item is Map) {
+          final String itemTitle = _textOf(item['title']);
+          if (itemTitle.isNotEmpty) title = itemTitle;
+        }
+        _showSnack('已导入：$title');
+        await _loadAll();
+      } else {
+        _showSnack('导入失败：${res['error'] ?? '未知错误'}');
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _showSnack('导入失败：$error');
+    }
+  }
+
+  /// Android 上 `file_selector` 可能返回 `content://` 地址；Rust 只认文件系统路径，
+  /// 拿不到真实路径时把内容复制到 App 临时目录再交给 Rust。
+  Future<String> _resolveImportPath(XFile file) async {
+    final String raw = file.path;
+    try {
+      if (raw.isNotEmpty && !raw.startsWith('content://') && await File(raw).exists()) {
+        return raw;
+      }
+    } catch (_) {
+      // 继续尝试复制到临时目录。
+    }
+    try {
+      final Directory tempDir = await getTemporaryDirectory();
+      final String name = file.name.replaceAll('/', '_').replaceAll('\\', '_');
+      final String safeName = name.isEmpty ? 'import_book' : name;
+      final File copy = File(
+        '${tempDir.path}/import_${DateTime.now().millisecondsSinceEpoch}_$safeName',
+      );
+      await copy.writeAsBytes(await file.readAsBytes(), flush: true);
+      return copy.path;
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  // ------------------------------------------------------------ 对话框
+
+  Future<String?> _pickStatus(String current) {
+    return showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return SimpleDialog(
+          title: const Text('选择状态'),
+          children: _statusLabels.entries.map((MapEntry<String, String> item) {
+            final bool selected = item.key == current;
+            return SimpleDialogOption(
+              onPressed: () => Navigator.of(dialogContext).pop(item.key),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                    size: 18,
+                    color: selected ? kPrimary : kMuted,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(item.value, style: TextStyle(fontSize: 14, color: kInk)),
+                ],
+              ),
+            );
+          }).toList(),
+        );
+      },
+    );
+  }
+
+  Future<bool> _confirm(String title, String message, String actionLabel) async {
+    final bool? result = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(actionLabel),
+          ),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
+  // ------------------------------------------------------------ 界面
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_selectionMode ? '已选 ${_selected.length} 项' : '书架'),
+        actions: <Widget>[
+          if (_selectionMode)
+            TextButton(onPressed: _exitSelection, child: const Text('取消'))
+          else ...<Widget>[
+            Builder(builder: (BuildContext context) {
+              final AppPrefs? prefs = AppPrefsScope.maybeOf(context);
+              final bool ibooks = prefs?.shelfView != 'list';
+              return IconButton(
+                onPressed: prefs == null
+                    ? null
+                    : () => prefs.setShelfView(ibooks ? 'list' : 'ibooks'),
+                tooltip: ibooks ? '切换列表视图' : '切换仿真书架',
+                icon: Icon(ibooks ? Icons.view_list_outlined : Icons.view_module_outlined),
+              );
+            }),
+            IconButton(
+              onPressed: _bridge == null || _busy ? null : _importLocal,
+              tooltip: '导入本地文件',
+              icon: const Icon(Icons.file_upload_outlined),
+            ),
+            IconButton(
+              onPressed: _bridge == null ? null : _refresh,
+              tooltip: '刷新',
+              icon: const Icon(Icons.refresh),
+            ),
+          ],
+        ],
+      ),
+      body: _bridge == null ? _buildUnavailable() : _buildBody(),
+    );
+  }
+
+  Widget _buildUnavailable() {
+    final String detail = (widget.bridge != null && widget.bridge!.lastError.isNotEmpty)
+        ? widget.bridge!.lastError
+        : '未加载 libdailybooks.so，书架与阅读进度暂不可用。旧书单和线上书库仍可正常使用。';
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.bookmarks_outlined, size: 40, color: kMuted),
+            const SizedBox(height: 12),
+            Text(
+              '需要 Rust 引擎',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: kInk),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              detail,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: kMuted, height: 1.5),
+            ),
+            const SizedBox(height: 14),
+            OutlinedButton.icon(
+              onPressed: _retryBridge,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('重试连接'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBody() {
+    return Column(
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: TextField(
+            controller: _searchController,
+            textInputAction: TextInputAction.search,
+            onSubmitted: (_) => _submitSearch(),
+            decoration: InputDecoration(
+              hintText: '搜索书名 / 作者',
+              prefixIcon: Icon(Icons.search, size: 20, color: kMuted),
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: '清除',
+                      icon: Icon(Icons.close, size: 18, color: kMuted),
+                      onPressed: _clearSearch,
+                    ),
+              isDense: true,
+              filled: true,
+              fillColor: kCard,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              hintStyle: TextStyle(fontSize: 13, color: kMuted),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: kLine),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: kLine),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: const BorderSide(color: kPrimary),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: SizedBox(
+            height: 42,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: <Widget>[
+                TagChip(
+                  label: '全部',
+                  count: _allCount,
+                  selected: _group.isEmpty,
+                  onTap: () => _selectGroup(''),
+                ),
+                ..._allGroupNames().map(
+                  (String name) => TagChip(
+                    label: name,
+                    count: _groupCount(name),
+                    selected: _group == name,
+                    onTap: () => _selectGroup(name),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+          child: Row(
+            children: <Widget>[
+              Expanded(child: _buildStatusDropdown()),
+              const SizedBox(width: 8),
+              Expanded(child: _buildSortDropdown()),
+            ],
+          ),
+        ),
+        if (_busy) const LinearProgressIndicator(color: kPrimary, minHeight: 2),
+        if (_selectionMode)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+            child: Row(
+              children: <Widget>[
+                Text(
+                  '已选 ${_selected.length} 项',
+                  style: TextStyle(fontSize: 12, color: kMuted),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: _selected.isEmpty ? null : _batchStatus,
+                  child: const Text('批量改状态'),
+                ),
+                TextButton(
+                  onPressed: _selected.isEmpty ? null : _batchDelete,
+                  child: const Text('批量删除'),
+                ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _refresh,
+            child: AppPrefsScope.maybeOf(context)?.shelfView == 'list'
+                ? _buildListContent()
+                : _buildShelfContent(),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStatusDropdown() {
+    return _dropdownShell(
+      DropdownButton<String>(
+        value: _status,
+        isExpanded: true,
+        isDense: true,
+        underline: const SizedBox.shrink(),
+        iconSize: 18,
+        style: TextStyle(fontSize: 12.5, color: kInk),
+        items: <DropdownMenuItem<String>>[
+          const DropdownMenuItem<String>(
+            value: '',
+            child: Text('全部状态', overflow: TextOverflow.ellipsis),
+          ),
+          ..._statusLabels.entries.map(
+            (MapEntry<String, String> item) => DropdownMenuItem<String>(
+              value: item.key,
+              child: Text(item.value, overflow: TextOverflow.ellipsis),
+            ),
+          ),
+        ],
+        onChanged: _busy ? null : _selectStatus,
+      ),
+    );
+  }
+
+  Widget _buildSortDropdown() {
+    return _dropdownShell(
+      DropdownButton<String>(
+        value: _sortChoice,
+        isExpanded: true,
+        isDense: true,
+        underline: const SizedBox.shrink(),
+        iconSize: 18,
+        style: TextStyle(fontSize: 12.5, color: kInk),
+        items: _sortLabels.entries
+            .map(
+              (MapEntry<String, String> item) => DropdownMenuItem<String>(
+                value: item.key,
+                child: Text(item.value, overflow: TextOverflow.ellipsis),
+              ),
+            )
+            .toList(),
+        onChanged: _busy ? null : _selectSort,
+      ),
+    );
+  }
+
+  Widget _dropdownShell(Widget child) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: kLine),
+      ),
+      child: DropdownButtonHideUnderline(child: child),
+    );
+  }
+
+  Widget _buildShelfContent() {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator(color: kPrimary));
+    }
+    final bool filtered = _query.isNotEmpty || _group.isNotEmpty || _status.isNotEmpty;
+    if (_items.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+        children: <Widget>[
+          Icon(Icons.auto_stories_outlined, size: 46, color: kMuted),
+          const SizedBox(height: 10),
+          Text(
+            filtered ? '没有符合条件的书' : '书架还是空的',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 15, color: kInk, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '可以从「推荐图书」加入书架，或在设置里导入本地 TXT / EPUB / PDF。',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: kMuted, height: 1.5),
+          ),
+          const SizedBox(height: 14),
+          OutlinedButton.icon(
+            onPressed: _bridge == null ? null : _importLocal,
+            icon: const Icon(Icons.file_upload_outlined, size: 18),
+            label: const Text('导入本地文件'),
+          ),
+        ],
+      );
+    }
+    final List<Widget> rows = <Widget>[];
+    for (int i = 0; i < _items.length; i += 3) {
+      final int end = (i + 3 > _items.length) ? _items.length : i + 3;
+      rows.add(
+        SizedBox(
+          height: 196,
+          child: ShelfBoard(
+            items: _items.sublist(i, end),
+            bridge: _bridge,
+            onTapBook: (Map<String, dynamic> entry) {
+              if (_selectionMode) {
+                _toggleSelected(_intOf(entry['id']));
+              } else {
+                _openBook(entry);
+              }
+            },
+            onLongPressBook: (Map<String, dynamic> entry) =>
+                _enterSelection(_intOf(entry['id'])),
+            progressOf: _percentOf,
+          ),
+        ),
+      );
+      rows.add(const SizedBox(height: 10));
+    }
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(10, 4, 10, 24),
+      children: <Widget>[
+        if (_error.isNotEmpty) ...<Widget>[
+          _errorBox(_error),
+          const SizedBox(height: 8),
+        ],
+        ...rows,
+      ],
+    );
+  }
+
+  Widget _buildListContent() {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator(color: kPrimary));
+    }
+    final bool filtered = _query.isNotEmpty || _group.isNotEmpty || _status.isNotEmpty;
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+      children: <Widget>[
+        if (_error.isNotEmpty) ...<Widget>[
+          _errorBox(_error),
+          const SizedBox(height: 8),
+        ],
+        if (_items.isEmpty && _error.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 48),
+            child: Column(
+              children: <Widget>[
+                Icon(Icons.bookmarks_outlined, size: 40, color: kMuted),
+                const SizedBox(height: 10),
+                Text(
+                  filtered ? '没有符合条件的书' : '书架还是空的',
+                  style: TextStyle(fontSize: 14, color: kInk, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 24),
+                  child: Text(
+                    '可以从「书源」搜索后加入书架，或点右上角导入本地 TXT / EPUB / PDF。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: kMuted, height: 1.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ..._items.map(_buildCard),
+      ],
+    );
+  }
+
+  Widget _buildCard(Map<String, dynamic> entry) {
+    final int id = _intOf(entry['id']);
+    final bool selected = _selected.contains(id);
+    final String title = _textOf(entry['title'], fallback: '未命名');
+    final String author = _textOf(entry['author']);
+    final String status = _textOf(entry['status'], fallback: 'want');
+    final String groupName = _textOf(entry['group_name'], fallback: '默认');
+    final String format = _textOf(entry['format']);
+    final bool starred = _boolOf(entry['starred']);
+    final double percent = _percentOf(entry);
+    final int totalChapters = _intOf(entry['total_chapters']);
+    final String category = _textOf(entry['category']);
+    final int pct = percent.round();
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: selected ? const Color(0xFFFBF1E5) : kCard,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: selected ? kPrimary : kLine),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () {
+          if (_selectionMode) {
+            _toggleSelected(id);
+          } else {
+            _openBook(entry);
+          }
+        },
+        onLongPress: () => _enterSelection(id),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 10, 6, 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  if (_selectionMode)
+                    Checkbox(
+                      value: selected,
+                      activeColor: kPrimary,
+                      onChanged: (_) => _toggleSelected(id),
+                    ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          title,
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                            color: kInk,
+                            height: 1.3,
+                          ),
+                        ),
+                        if (author.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 3),
+                          Text(author, style: TextStyle(fontSize: 12, color: kMuted)),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (!_selectionMode)
+                    IconButton(
+                      onPressed: () => _toggleStar(entry),
+                      tooltip: starred ? '取消星标' : '加星标',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        starred ? Icons.star_rounded : Icons.star_border_rounded,
+                        size: 22,
+                        color: starred ? kPrimary : kMuted,
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 5,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  if (format.isNotEmpty) InfoPill(text: format.toUpperCase()),
+                  InfoPill(text: _statusLabel(status)),
+                  if (groupName.isNotEmpty) InfoPill(text: groupName),
+                  if (category.isNotEmpty) InfoPill(text: category),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: LinearProgressIndicator(
+                          value: (percent / 100).clamp(0.0, 1.0).toDouble(),
+                          minHeight: 6,
+                          backgroundColor: kLine,
+                          color: kPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      totalChapters > 0 ? '$pct% · 共 $totalChapters 章' : '$pct%',
+                      style: TextStyle(fontSize: 11, color: kMuted),
+                    ),
+                  ],
+                ),
+              ),
+              if (!_selectionMode)
+                Row(
+                  children: <Widget>[
+                    TextButton.icon(
+                      onPressed: () => _openBook(entry),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        minimumSize: const Size(0, 34),
+                      ),
+                      icon: const Icon(Icons.menu_book_outlined, size: 17),
+                      label: const Text('继续阅读', style: TextStyle(fontSize: 12.5)),
+                    ),
+                    const Spacer(),
+                    PopupMenuButton<String>(
+                      tooltip: '更多操作',
+                      padding: EdgeInsets.zero,
+                      onSelected: (String action) => _handleAction(entry, action),
+                      itemBuilder: (BuildContext context) => const <PopupMenuEntry<String>>[
+                        PopupMenuItem<String>(value: 'group', child: Text('改分组')),
+                        PopupMenuItem<String>(value: 'status', child: Text('改状态')),
+                        PopupMenuItem<String>(value: 'star', child: Text('切换星标')),
+                        PopupMenuItem<String>(value: 'delete', child: Text('删除')),
+                      ],
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _handleAction(Map<String, dynamic> entry, String action) {
+    if (action == 'group') {
+      _editGroup(entry);
+    } else if (action == 'status') {
+      _editStatus(entry);
+    } else if (action == 'star') {
+      _toggleStar(entry);
+    } else if (action == 'delete') {
+      _deleteEntry(entry);
+    }
+  }
+
+  String _statusLabel(String status) => _statusLabels[status] ?? status;
+
+  Widget _errorBox(String message) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF7E3DF),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Icon(Icons.error_outline, size: 18, color: kDanger),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(message, style: const TextStyle(fontSize: 12, color: kDanger, height: 1.5)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+}
+
+String _textOf(Object? raw, {String fallback = ''}) {
+  final String text = raw == null ? '' : '$raw';
+  return text.isEmpty ? fallback : text;
+}
+
+int _intOf(Object? raw) {
+  if (raw is num) return raw.toInt();
+  if (raw is String) return int.tryParse(raw) ?? 0;
+  return 0;
+}
+
+double _doubleOf(Object? raw) {
+  if (raw is num) return raw.toDouble();
+  if (raw is String) return double.tryParse(raw) ?? 0;
+  return 0;
+}
+
+bool _boolOf(Object? raw) {
+  if (raw is bool) return raw;
+  if (raw is num) return raw != 0;
+  if (raw is String) return raw == 'true' || raw == '1';
+  return false;
+}
+
+/// 书架里的 `progress` 是 0~100 的百分比（与桌面端一致）；
+/// 在线书没有百分比时按章节数估算。
+double _percentOf(Map<String, dynamic> entry) {
+  final double raw = _doubleOf(entry['progress']).clamp(0.0, 100.0).toDouble();
+  if (raw > 0) return raw;
+  final String format = _textOf(entry['format']).toLowerCase();
+  final int total = _intOf(entry['total_chapters']);
+  final int current = _intOf(entry['current_chapter']);
+  if (format == 'online' && total > 0 && current > 0) {
+    return (current / total * 100).clamp(0.0, 100.0).toDouble();
+  }
+  return 0;
+}
+
+int _countOf(Object? raw, {int fallback = 0}) {
+  if (raw is num) return raw.toInt();
+  if (raw is List) return raw.length;
+  return fallback;
+}

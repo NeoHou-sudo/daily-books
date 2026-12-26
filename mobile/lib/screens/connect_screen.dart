@@ -251,7 +251,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         : Text(_initialised == false ? '设置密码并连接' : '登录并连接'),
                   ),
                   const SizedBox(height: 12),
-                  const Text(
+                  Text(
                     '密码只保存在你的后端（哈希后入库），App 不会上传到任何第三方。',
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 11, color: kMuted, height: 1.5),
@@ -272,7 +272,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         color: const Color(0xFFF0E4D2),
         borderRadius: BorderRadius.circular(12),
       ),
-      child: const Text(
+      child: Text(
         '本 App 只是远程客户端。书单和线上书库的数据来自你的后端服务，'
         '真正的 Z-Library 登录与下载由后端那台电脑上的 Python + Playwright 完成，'
         '文件保存在后端的下载目录里，不会存到手机。',
@@ -301,7 +301,7 @@ class _ConnectHeader extends StatelessWidget {
           child: const Icon(Icons.auto_stories, color: Colors.white, size: 30),
         ),
         const SizedBox(height: 14),
-        const Text(
+        Text(
           '每日书单',
           style: TextStyle(
             fontSize: 26,
@@ -310,7 +310,7 @@ class _ConnectHeader extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 4),
-        const Text(
+        Text(
           '连接你自己的后端，浏览书单并远程下载',
           style: TextStyle(fontSize: 13, color: kMuted),
         ),

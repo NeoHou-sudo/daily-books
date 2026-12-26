@@ -1,0 +1,430 @@
+import 'package:flutter/material.dart';
+
+import '../rust/native_bridge.dart';
+import '../theme/app_theme.dart';
+import 'cover_image.dart';
+
+/// 推荐页瀑布流卡片。
+///
+/// 封面按 [aspect] 错落（2:3 / 3:4 / 4:5），底部三个操作就地改状态，
+/// 卡片高度不重新计算，滚动位置不动。
+class FeedCard extends StatefulWidget {
+  const FeedCard({
+    super.key,
+    required this.title,
+    this.author = '',
+    this.category = '',
+    this.rating,
+    this.why = '',
+    this.cover = '',
+    required this.aspect,
+    this.verdict = '',
+    this.shelved = false,
+    this.bridge,
+    this.onTap,
+  });
+
+  final String title;
+  final String author;
+  final String category;
+  final double? rating;
+  final String why;
+  final String cover;
+
+  /// 宽 / 高（瀑布流错落比例）。
+  final double aspect;
+
+  final String verdict;
+  final bool shelved;
+  final NativeBridge? bridge;
+
+  /// 点封面（进阅读器）；操作按钮各自的点击不被吞掉。
+  final VoidCallback? onTap;
+
+  @override
+  State<FeedCard> createState() => _FeedCardState();
+}
+
+class _FeedCardState extends State<FeedCard> {
+  String _verdict = '';
+  bool _shelved = false;
+  bool _busyLike = false;
+  bool _busyShelf = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _verdict = widget.verdict;
+    _shelved = widget.shelved;
+  }
+
+  @override
+  void didUpdateWidget(FeedCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.title != widget.title) {
+      _verdict = widget.verdict;
+      _shelved = widget.shelved;
+    }
+  }
+
+  // ------------------------------------------------------------ 操作
+
+  Future<void> _onLike() => _setVerdict(_verdict == 'like' ? '' : 'like');
+
+  Future<void> _onDislike() =>
+      _setVerdict(_verdict == 'dislike' ? '' : 'dislike');
+
+  Future<void> _setVerdict(String next) async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null || !bridge.available || _busyLike) return;
+    setState(() => _busyLike = true);
+
+    if (next.isEmpty) {
+      // 取消反馈：`feedback.remove` 需要 title_key，先 set 一次拿到 key 再删。
+      final String flipped = _verdict == 'like' ? 'dislike' : 'like';
+      final Map<String, dynamic> probe = await bridge.call(
+        'feedback.set',
+        <String, dynamic>{'title': widget.title, 'verdict': flipped},
+      );
+      final Object? key = probe['ok'] == true ? probe['title_key'] : null;
+      if (!mounted) return;
+      if (key is String && key.isNotEmpty) {
+        final Map<String, dynamic> res = await bridge.call(
+          'feedback.remove',
+          <String, dynamic>{'title_key': key},
+        );
+        if (!mounted) return;
+        setState(() {
+          _busyLike = false;
+          if (res['ok'] == true) {
+            _verdict = '';
+            _showSnack('已取消反馈');
+          } else {
+            _showSnack('取消反馈失败：${res['error'] ?? '未知错误'}');
+          }
+        });
+      }
+      return;
+    }
+
+    final Map<String, dynamic> res = await bridge.call(
+      'feedback.set',
+      <String, dynamic>{'title': widget.title, 'verdict': next},
+    );
+    if (!mounted) return;
+    setState(() {
+      _busyLike = false;
+      if (res['ok'] == true) {
+        _verdict = next;
+        _showSnack(next == 'like' ? '已记录：喜欢' : '已记录：不感兴趣');
+      } else {
+        _showSnack('操作失败：${res['error'] ?? '未知错误'}');
+      }
+    });
+  }
+
+  Future<void> _onShelf() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null || !bridge.available || _busyShelf || _shelved) return;
+    setState(() => _busyShelf = true);
+    final Map<String, dynamic> res = await bridge.call(
+      'bookshelf.add',
+      <String, dynamic>{
+        'title': widget.title,
+        'author': widget.author,
+        'cover': widget.cover,
+        'category': widget.category,
+        'status': 'want',
+      },
+    );
+    if (!mounted) return;
+    setState(() {
+      _busyShelf = false;
+      if (res['ok'] == true) {
+        _shelved = true;
+        _showSnack('已加入书架：${widget.title}');
+      } else {
+        _showSnack('加入书架失败：${res['error'] ?? '未知错误'}');
+      }
+    });
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  // ------------------------------------------------------------ 界面
+
+  /// 瀑布流里的卡片宽度（两列均分，减 padding 与列间距）。
+  static const double _cardWidth = 170;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget card = _cardBody(context);
+    if (widget.onTap == null) return card;
+    return Stack(
+      children: <Widget>[
+        card,
+        // 透明点击层只盖封面，按钮区在其下方。
+        PositionedDirectional(
+          top: 0,
+          start: 0,
+          child: InkWell(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+            onTap: widget.onTap,
+            child:
+                SizedBox(width: _cardWidth, height: _cardWidth / widget.aspect),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _cardBody(BuildContext context) {
+    final TextTheme textTheme = Theme.of(context).textTheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: kLine),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            AspectRatio(
+              aspectRatio: widget.aspect,
+              child: Hero(
+                tag: 'feed-cover-${widget.title}',
+                child: CoverImage(
+                  src: widget.cover,
+                  title: widget.title,
+                  author: widget.author,
+                  category: widget.category,
+                  radius: 10,
+                  shadows: false,
+                  bridge: widget.bridge,
+                  overlay: _ratingBadge(),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    widget.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: kInk,
+                      height: 1.3,
+                    ),
+                  ),
+                  if (widget.author.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 3),
+                    Text(
+                      widget.author,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall?.copyWith(color: kMuted),
+                    ),
+                  ],
+                  if (widget.why.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 6),
+                    Text(
+                      widget.why,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: kMuted,
+                        height: 1.45,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
+              child: Row(
+                children: <Widget>[
+                  _action(
+                    label: '喜欢',
+                    icon: Icons.favorite_rounded,
+                    active: _verdict == 'like',
+                    enabled: !_busyLike,
+                    onTap: _onLike,
+                  ),
+                  _action(
+                    label: '不感兴趣',
+                    icon: Icons.block_rounded,
+                    active: _verdict == 'dislike',
+                    enabled: !_busyLike,
+                    onTap: _onDislike,
+                  ),
+                  const Spacer(),
+                  _action(
+                    label: _shelved ? '已加入书架' : '加入书架',
+                    icon: _shelved
+                        ? Icons.check_rounded
+                        : Icons.add_shopping_cart_outlined,
+                    active: _shelved,
+                    enabled: !_busyShelf && !_shelved,
+                    onTap: _shelved ? null : _onShelf,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _action({
+    required String label,
+    required IconData icon,
+    required bool active,
+    required bool enabled,
+    required VoidCallback? onTap,
+  }) {
+    return Tooltip(
+      message: label,
+      child: IconButton(
+        onPressed: enabled ? onTap : null,
+        tooltip: label,
+        visualDensity: VisualDensity.compact,
+        iconSize: 20,
+        color: active ? kPrimary : kMuted,
+        icon: Icon(active ? Icons.check_circle_rounded : icon),
+      ),
+    );
+  }
+
+  Widget _ratingBadge() {
+    final double? rating = widget.rating;
+    if (rating == null || rating <= 0) return const SizedBox.shrink();
+    return Positioned(
+      right: 6,
+      top: 6,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: const Color(0xCC000000),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const Icon(
+              Icons.star_rounded,
+              size: 11,
+              color: Color(0xFFFFD54F),
+            ),
+            const SizedBox(width: 2),
+            Text(
+              rating.toStringAsFixed(1),
+              style: const TextStyle(fontSize: 10, color: Colors.white),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  卡片数据与公共取值助手（Feed / 书架共用）
+// ---------------------------------------------------------------------------
+
+String feedTextOf(Object? raw, {String fallback = ''}) {
+  final String text = raw == null ? '' : '$raw'.trim();
+  return text.isEmpty ? fallback : text;
+}
+
+int feedIntOf(Object? raw) {
+  if (raw is num) return raw.toInt();
+  if (raw is String) return int.tryParse(raw) ?? 0;
+  return 0;
+}
+
+/// 瀑布流的一张卡数据。
+class FeedItem {
+  const FeedItem({
+    required this.title,
+    this.author = '',
+    this.category = '',
+    this.rating,
+    this.why = '',
+    this.cover = '',
+    this.aspect = 2 / 3,
+    this.verdict = '',
+    this.shelved = false,
+  });
+
+  final String title;
+  final String author;
+  final String category;
+  final double? rating;
+  final String why;
+  final String cover;
+  final double aspect;
+  final String verdict;
+  final bool shelved;
+}
+
+/// 从一条书单 JSON 构造 [FeedItem]。
+///
+/// `card_aspect` 由标题 hash 决定（与桌面端 `hash(core_key) % 3` 一致）：
+/// 2:3 / 3:4 / 4:5。
+FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
+  final String title = feedTextOf(json['title'], fallback: '未命名');
+  final double? rating = json['rating'] is num
+      ? (json['rating'] as num).toDouble()
+      : (json['composite'] is num
+          ? (json['composite'] as num).toDouble()
+          : null);
+  int hash = 11;
+  for (final int code in title.codeUnits) {
+    hash = (hash * 31 + code) & 0x7fffffff;
+  }
+  const List<double> ratios = <double>[2 / 3, 3 / 4, 4 / 5];
+  return FeedItem(
+    title: title,
+    author: feedTextOf(json['author']),
+    category: feedTextOf(json['category']),
+    rating: rating,
+    why: feedTextOf(json['why'], fallback: feedTextOf(json['meta'])),
+    cover: feedTextOf(json['cover']),
+    aspect: ratios[hash % ratios.length],
+  );
+}
+
+/// 封面为空时向引擎要一张设计封面 data URI；失败返回空串，
+/// 由 [CoverImage] 本地自绘兜底（绝不空白）。
+Future<String> feedEnsureCover(
+  FeedItem item, {
+  required NativeBridge? bridge,
+}) async {
+  if (item.cover.trim().isNotEmpty) return item.cover;
+  if (bridge == null || !bridge.available) return '';
+  final Map<String, dynamic> res = await bridge.call(
+    'covers.design',
+    <String, dynamic>{
+      'title': item.title,
+      'author': item.author,
+      'category': item.category,
+    },
+  );
+  if (res['ok'] == true && res['data_uri'] is String) {
+    return '${res['data_uri']}';
+  }
+  return '';
+}

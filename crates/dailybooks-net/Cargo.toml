@@ -1,0 +1,28 @@
+[package]
+name = "dailybooks-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daily Books v3 网络服务：Z-Library、LLM、邮件/豆瓣、多源评分、WebDAV、本地备份"
+
+[dependencies]
+dailybooks-core = { path = "../dailybooks-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+urlencoding.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+chardetng.workspace = true
+zip.workspace = true
+base64.workspace = true
+sha2.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+tiny_http = "0.12"

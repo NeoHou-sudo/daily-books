@@ -1,0 +1,24 @@
+[package]
+name = "dailybooks-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daily Books v3 桌面端（Tauri 2）"
+
+[lib]
+name = "dailybooks_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "dailybooks-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde.workspace = true
+serde_json.workspace = true
+dailybooks-service = { path = "../crates/dailybooks-service" }
+dailybooks-core = { path = "../crates/dailybooks-core" }

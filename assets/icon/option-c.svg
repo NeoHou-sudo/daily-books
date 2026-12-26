@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="bgC" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFF3DE"/><stop offset="1" stop-color="#FFD39B"/></linearGradient>
+</defs>
+<rect width="1024" height="1024" rx="232" fill="url(#bgC)"/>
+<rect x="26" y="26" width="972" height="972" rx="208" fill="none" stroke="#FFFFFF" stroke-opacity=".5" stroke-width="10"/>
+<g transform="rotate(-12 512 512)"><rect x="286" y="206" width="500" height="650" rx="52" fill="#2563EB"/></g>
+<g transform="rotate(-5 512 512)"><rect x="282" y="222" width="500" height="650" rx="52" fill="#0F9D8F"/></g>
+<g transform="rotate(5 512 512)">
+<rect x="262" y="232" width="540" height="650" rx="52" fill="#FFFBF0" stroke="#0F766E" stroke-width="14"/>
+<rect x="262" y="232" width="76" height="650" rx="38" fill="#14B8A6"/>
+<path d="M398 396 H 668 L 398 636 H 676" fill="none" stroke="#FFFFFF" stroke-width="124" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M398 396 H 668 L 398 636 H 676" fill="none" stroke="#1D4ED8" stroke-width="94" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M700 250 L 700 356 L 736 326 L 772 356 L 772 250 Z" fill="#F97316"/>
+</g>
+</svg>

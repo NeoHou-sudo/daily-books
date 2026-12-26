@@ -1,7 +1,7 @@
 name: daily_books
-description: 每日书单 Android 本地离线版（纯 Dart 推荐引擎 + 本机数据，无需服务器）。
+description: 每日书单 Android 本地离线版（Rust 核心 + 本机数据，无需服务器）。
 publish_to: "none"
-version: 2.0.1+9
+version: 3.0.0+10
 
 environment:
   # 只写下限，避免未来 Dart 大版本升级时被卡死；CI 用 stable 通道。
@@ -17,6 +17,12 @@ dependencies:
   path_provider: ^2.1.4
   file_selector: ^1.0.3
   url_launcher: ^6.3.0
+  # v3 新增：Rust FFI 桥、原生 TTS、WebView（EPUB/PDF/在线章节）
+  ffi: ^2.1.0
+  flutter_tts: ^4.2.0
+  webview_flutter: ^4.10.0
+  # v3：推荐页瀑布流
+  flutter_staggered_grid_view: ^0.7.0
 
 dev_dependencies:
   flutter_test:
@@ -26,3 +32,12 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  # 阅读器离线 JS 库（EPUB.js / JSZip / PDF.js），由 M2 阅读器代码加载
+  assets:
+    - assets/reader/
+
+# 固定到不依赖 jni 插件的版本：新版 Android 插件在 AGP 9 下会拉入 jni 原生构建，
+# 当前工具链不兼容；这两个版本功能相同且更稳定。
+dependency_overrides:
+  shared_preferences_android: 2.4.0
+  path_provider_android: 2.2.18
