@@ -1,11 +1,12 @@
 /// 阅读正文的「翻页页」：按 [ReaderPageTurn] 的 6 种方式呈现一页文本。
 ///
-/// - [ReaderPageTurn.cover] 覆盖：新页从右滑入压住旧页，带弧形渐变阴影，翻页时露出
-///   下一页的一小段边缘（开源阅读的「仿真」观感）；
-/// - [ReaderPageTurn.swipe] 滑动：新页滑入，旧页同时滑出（无阴影）；
-/// - [ReaderPageTurn.simulation] 仿真：纸页折角，两条二次贝塞尔描出折角正面与折痕阴影，
-///   另加一层背面镜像；帧耗时连续 3 帧超过 24ms 自动降级为 [ReaderPageTurn.cover]
-///   并回调 [PageTurnPage.onDegraded]（提示一次）；
+/// 六种方式共用同一个「手指偏移量」（照开源阅读）：手指拖到哪画到哪，抬手后按
+/// 速度 / 距离决定「翻过去 / 回弹」，用 [AnimationController] 线性补完（`LinearEasing`）。
+/// - [ReaderPageTurn.cover] 覆盖：旧页滑出、露出底下已经铺好的新页；
+/// - [ReaderPageTurn.swipe] 滑动：旧页与新页同时反向移动；
+/// - [ReaderPageTurn.simulation] 仿真：按手指落点算折角（两条二次贝塞尔 + 折痕交点 +
+///   背面镜像 + 三组阴影，交点不合法时退化为整页直出）；帧耗时连续 3 帧超过 24ms
+///   自动降级为 [ReaderPageTurn.cover] 并回调 [PageTurnPage.onDegraded]（提示一次）；
 /// - [ReaderPageTurn.none] 无动画：直接切换；
 /// - [ReaderPageTurn.fade] 淡入淡出：两页交叉溶解；
 /// - [ReaderPageTurn.scroll] 上下滚动由上层直接给滚动视图，本文件不参与。
@@ -26,6 +27,12 @@ const double degradeFrameMilliseconds = 24;
 
 /// 连续多少帧超时才降级（避免偶发抖动误判）。
 const int degradeFrameThresholdFrames = 3;
+
+/// 抬手判定的速度阈值（像素/秒）：甩得够快就翻过去，否则看距离。
+const double flingVelocityPixelsPerSecond = 300;
+
+/// 抬手判定的距离阈值：拖过页宽的这个比例就算「要翻页」。
+const double pageTurnDistanceRatio = 0.15;
 
 class PageTurnConfig {
   const PageTurnConfig({required this.pageTurn, required this.perspective});
@@ -48,6 +55,11 @@ class PageTurnPage extends StatefulWidget {
     this.onPageTurned,
     this.duration,
     this.onDegraded,
+    this.dragProgress = 0.0,
+    this.layoutWidth = 0.0,
+    this.dragging = false,
+    this.previewId,
+    this.previewChild,
   });
 
   /// 当前页内容（通常是一个 `Text`）。
@@ -78,6 +90,29 @@ class PageTurnPage extends StatefulWidget {
   /// 仿真翻页在低端机上连续掉帧后自动降级为覆盖翻页时回调一次。
   final VoidCallback? onDegraded;
 
+  /// 手指拖动进度（0 = 停在上一页，1 = 已经翻到新页）。
+  ///
+  /// 六种翻页方式共用这一个偏移量：手指拖到哪画到哪，抬手后由上层
+  /// （[PageTurnPage.finishGesture] 的判定逻辑，见 [shouldTurn]）决定「翻过去 / 回弹」。
+  final double dragProgress;
+
+  /// 页面像素宽度（跟手算「拖到第几成」用）；未布局时为 0。
+  final double layoutWidth;
+
+  /// 是否正在拖动（拖动中 [dragProgress] 完全跟手，抬手后用动画补完）。
+  final bool dragging;
+
+  /// 跟手预览的目标页标识；上层还没改 [pageId] 时就传它，画面已经跟着手指走了。
+  final Object? previewId;
+
+  /// 跟手预览的目标页内容（与 [previewId] 配套）。
+  final Widget? previewChild;
+
+  /// 抬起手指时的判据：速度够快或拖过页宽 [pageTurnDistanceRatio] 就算「要翻页」。
+  bool shouldTurnNow(double velocity, double distance) {
+    return PageTurnPage.shouldTurn(velocity, distance, layoutWidth);
+  }
+
   /// 不指定时长时的默认值：跟 `ReaderConfig.pageAnimSpeed` 的取值范围对应。
   static Duration defaultDuration(ReaderPageTurn turn) {
     switch (turn) {
@@ -88,6 +123,19 @@ class PageTurnPage extends StatefulWidget {
         return const Duration(milliseconds: 320);
     }
   }
+
+  /// 抬手判定：速度够快按速度，否则看拖过的距离是否过页宽 [pageTurnDistanceRatio]。
+  static bool shouldTurn(double velocity, double distance, double pageWidth) {
+    final double limit = pageWidth * pageTurnDistanceRatio;
+    if (velocity.abs() >= flingVelocityPixelsPerSecond) return true;
+    return distance.abs() >= limit;
+  }
+
+  /// 抬手后的补完曲线：跟手拖到哪之后，剩余路程按线性走完（照开源阅读 `LinearEasing`）。
+  ///
+  /// 拖得慢就补得慢，拖得快（甩动）就补得快 —— 用 [dragProgress] 起手、线性补完，
+  /// 观感上「手指停在哪，页就跟着滑到哪」。
+  static const Curve completionCurve = Curves.linear;
 
   @override
   State<PageTurnPage> createState() => _PageTurnPageState();
@@ -101,7 +149,7 @@ class _PageTurnPageState extends State<PageTurnPage>
   /// 当前页标识（与 [PageTurnPage.pageId] 同步）。
   Object _currentId = 0;
 
-  /// 上一页内容（用于交叉过渡）。
+  /// 上一页内容（用于交叉过渡 / 跟手时「拖出来的那一页」）。
   Widget? _previous;
 
   /// 过渡进度：0 = 上一页；1 = 当前页。
@@ -125,8 +173,18 @@ class _PageTurnPageState extends State<PageTurnPage>
   /// 降级提示是否已经发过（只提示一次）。
   bool _degradedNotified = false;
 
+  /// 跟手预览的目标页标识与内容（`pageId` 尚未变化时先画出「拖出来的那一页」）。
+  Object? _previewId;
+  Widget? _previewChild;
+
   Duration get _duration =>
       widget.duration ?? PageTurnPage.defaultDuration(widget.turn);
+
+  /// 当前进度：拖动时完全跟手（手指到哪画到哪），否则取动画值。
+  double get _t => widget.dragging ? widget.dragProgress : (_progress?.value ?? 0.0);
+
+  /// 拖动手势是否正在预览下一页（`pageId` 还没变，但画面要「拖到哪画到哪」）。
+  bool get _previewing => widget.dragging && _previewId != null;
 
   @override
   void initState() {
@@ -134,6 +192,8 @@ class _PageTurnPageState extends State<PageTurnPage>
     _turn = widget.turn;
     _current = widget.child;
     _currentId = widget.pageId;
+    _previewId = widget.previewId;
+    _previewChild = widget.previewChild;
     // 每帧结束后量一次耗时，超过阈值连续累积。
     WidgetsBinding.instance.addPostFrameCallback(_measureFrame);
   }
@@ -141,6 +201,10 @@ class _PageTurnPageState extends State<PageTurnPage>
   @override
   void didUpdateWidget(covariant PageTurnPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 动画时长每次翻页都同步（设置里改过 [pageAnimSpeed]，下一次翻页立刻生效）。
+    _controller?.duration = _duration;
+    _previewId = widget.previewId;
+    _previewChild = widget.previewChild;
     // 页码没变就只同步内容，不播动画（字号 / 进度保存等重建时不会乱跳）。
     if (widget.pageId == _currentId) {
       _current = widget.child;
@@ -186,6 +250,7 @@ class _PageTurnPageState extends State<PageTurnPage>
   void dispose() {
     _disposedState = true;
     _controller?.dispose();
+    liveProgress.dispose();
     super.dispose();
   }
 
@@ -197,6 +262,8 @@ class _PageTurnPageState extends State<PageTurnPage>
       // 系统「移除动画」时也照常播，否则看起来就是没动画。
       animationBehavior: AnimationBehavior.preserve,
     );
+    // 动画时长每次翻页都同步一次（设置里改过 [pageAnimSpeed] 也要立刻生效）。
+    live.duration = _duration;
     // 上一次动画还没播完又翻了：直接停掉，从「正在显示的这页」接着往新页过渡。
     if (_animating) live.stop();
     _previous = _current;
@@ -205,8 +272,11 @@ class _PageTurnPageState extends State<PageTurnPage>
     _slowFrames = 0;
     _lastFrameAt = null;
 
-    _progress = CurvedAnimation(parent: live, curve: Curves.easeOutCubic);
+    _progress = CurvedAnimation(parent: live, curve: PageTurnPage.completionCurve);
     setState(() => _animating = true);
+    // 上一次被 stop() 掉的话状态是 dismissed，先 stop() 归位再从头播，
+    // 否则 forward() 会直接返回（补完动画不播，抬手判定形同虚设）。
+    if (live.status == AnimationStatus.dismissed) live.stop();
     live.value = 0;
     live.forward().then(
       (_) {
@@ -228,90 +298,62 @@ class _PageTurnPageState extends State<PageTurnPage>
     return ColoredBox(color: background, child: child);
   }
 
-  /// 页边缘的弧形渐变：从一侧向内由深到透明，模拟纸张弯曲的阴影。
-  Widget _edgeShade(double progress, bool fromRight) {
-    final Color shadow =
-        Colors.black.withOpacity((0.28 * progress).clamp(0.0, 0.28));
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: fromRight ? Alignment.centerRight : Alignment.centerLeft,
-          end: fromRight ? Alignment.centerLeft : Alignment.centerRight,
-          stops: const <double>[0.0, 0.45, 1.0],
-          colors: <Color>[shadow, shadow.withOpacity(0.35), Colors.transparent],
-        ),
-      ),
-      child: Container(),
-    );
-  }
-
-  /// 覆盖式翻页里「下一页先露出的边缘」。
-  Widget _peelEdge(double width, Widget next) {
-    final double peek = (widget.perspective * width).clamp(0.0, width * 0.28);
-    if (peek <= 0.5) return const SizedBox.shrink();
-    return Positioned(
-      right: widget.direction >= 0 ? 0 : null,
-      left: widget.direction >= 0 ? null : 0,
-      top: 0,
-      bottom: 0,
-      width: peek,
-      child: ClipRect(
-        child: FractionalTranslation(
-          translation: Offset(widget.direction >= 0 ? -1 : 1, 0),
-          child: _opaque(next),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     // 降级后的方式（仿真 → 覆盖）优先于用户配置。
     final ReaderPageTurn turn = _animating ? _turn : widget.turn;
-    final Animation<double>? progress = _animating ? _progress : null;
 
     if (turn == ReaderPageTurn.scroll) {
       return widget.child;
     }
-    if (turn == ReaderPageTurn.none || !_animating || progress == null) {
+    if (turn == ReaderPageTurn.none || (!_animating && !_previewing)) {
       return ClipRect(child: _opaque(widget.child));
     }
 
+    // 跟手预览时「当前页」还是旧页、「下一页」是 previewChild；
+    // 抬手播动画时「当前页」已经是新页、「上一页」是过渡前的旧页。
+    final Widget previous = _previewing ? widget.child : (_previous ?? widget.child);
+    final Widget next = _previewing
+        ? (_previewChild ?? widget.child)
+        : widget.child;
+
+    // 动画值变化时只重建这一层（拖动中由上层 setState 驱动，不需要再监听）。
     return AnimatedBuilder(
-      animation: progress,
-      builder: (BuildContext context, Widget? child) {
-        final double t = progress.value;
-        final Widget previous = _previous ?? widget.child;
-        switch (turn) {
-          case ReaderPageTurn.cover:
-            return _buildCover(t, previous, widget.child);
-          case ReaderPageTurn.swipe:
-            return _buildSwipe(t, previous, widget.child);
-          case ReaderPageTurn.simulation:
-            return _buildSimulation(t, previous, widget.child);
-          case ReaderPageTurn.fade:
-            return Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                Opacity(
-                    opacity: (1.0 - t).clamp(0.0, 1.0),
-                    child: _opaque(previous)),
-                Opacity(opacity: t.clamp(0.0, 1.0), child: _opaque(widget.child)),
-              ],
-            );
-          case ReaderPageTurn.none:
-          case ReaderPageTurn.scroll:
-            return ClipRect(child: _opaque(widget.child));
-        }
-      },
+      animation: _progress ?? liveProgress,
+      builder: (BuildContext context, Widget? child) => _turnBuilder(turn, _t, previous, next),
     );
   }
 
+  /// 没有动画对象时的占位进度（拖动跟手用），保证 [AnimatedBuilder] 有东西可监听。
+  final ValueNotifier<double> liveProgress = ValueNotifier<double>(0.0);
+
+  /// 按翻页方式画出「上一页 + 下一页」两层的过渡（跟手预览与抬手动画共用）。
+  Widget _turnBuilder(ReaderPageTurn turn, double t, Widget previous, Widget next) {
+    switch (turn) {
+      case ReaderPageTurn.cover:
+        return _buildCover(t, previous, next);
+      case ReaderPageTurn.swipe:
+        return _buildSwipe(t, previous, next);
+      case ReaderPageTurn.simulation:
+        return _buildSimulation(t, previous, next);
+      case ReaderPageTurn.fade:
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Opacity(opacity: (1.0 - t).clamp(0.0, 1.0), child: _opaque(previous)),
+            Opacity(opacity: t.clamp(0.0, 1.0), child: _opaque(next)),
+          ],
+        );
+      case ReaderPageTurn.none:
+      case ReaderPageTurn.scroll:
+        return ClipRect(child: _opaque(next));
+    }
+  }
+
   Widget _buildCover(double t, Widget previous, Widget next) {
-    // 旧页整体不动，新页滑入并覆盖；同时叠加一条边缘阴影，营造「盖住」的层次。
+    // 覆盖：旧页滑走、露出底下已经铺好的新页（与「新页盖上来」相反）；
+    // 往后翻旧页往左滑出，往前翻旧页往右滑出。
     final int dir = widget.direction >= 0 ? 1 : -1;
-    // 往后翻：新页从右边进；往前翻：新页从左边进。
-    final double offset = dir * (1.0 - t);
     return LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
       final double width =
@@ -319,55 +361,22 @@ class _PageTurnPageState extends State<PageTurnPage>
       return Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          ClipRect(child: _opaque(previous)),
-          if (_previous != null) _peelEdge(width, next),
+          ClipRect(child: _opaque(next)),
           ClipRect(
             child: FractionalTranslation(
-              translation: Offset(offset, 0),
-              child: _opaque(next),
+              translation: Offset(-dir * t, 0),
+              child: _opaque(previous),
             ),
           ),
           // 新页边缘的阴影：越靠近中线越深。
-          AnimatedBuilder(
-            animation: _progress!,
-            builder: (BuildContext context, Widget? child) {
-              final double now = _progress!.value;
-              final double depth = ((now - 0.15) * 1.176).clamp(0.0, 1.0);
-              if (depth <= 0.01) return const SizedBox.shrink();
-              final double edgeWidth =
-                  (width * 0.16 * depth).clamp(0.0, width * 0.2);
-              return Positioned(
-                left: dir > 0 ? 0 : null,
-                right: dir > 0 ? null : 0,
-                top: 0,
-                bottom: 0,
-                width: edgeWidth,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: dir > 0
-                          ? Alignment.centerLeft
-                          : Alignment.centerRight,
-                      end: dir > 0
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      colors: <Color>[
-                        Colors.black.withOpacity(0.22 * depth),
-                        Colors.black.withOpacity(0.06 * depth),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
+          _edgeShade(t, dir, width),
         ],
       );
     });
   }
 
   Widget _buildSwipe(double t, Widget previous, Widget next) {
+    // 滑动：两页同时反向动。往后翻（dir = 1）旧页往左出、新页从右进。
     final int dir = widget.direction >= 0 ? 1 : -1;
     return Stack(
       fit: StackFit.expand,
@@ -388,21 +397,51 @@ class _PageTurnPageState extends State<PageTurnPage>
     );
   }
 
-  /// 折角仿真：旧页铺底，折角（两条二次贝塞尔）从一侧往中间扫过，
+  /// 页边缘的弧形渐变：从一侧向内由深到透明，模拟纸张弯曲的阴影。
+  Widget _edgeShade(double t, int dir, double width) {
+    final double depth = ((t - 0.15) * 1.176).clamp(0.0, 1.0);
+    if (depth <= 0.01) return const SizedBox.shrink();
+    final double edgeWidth = (width * 0.16 * depth).clamp(0.0, width * 0.2);
+    final Color shadow = Colors.black.withOpacity((0.28 * t).clamp(0.0, 0.28));
+    return Positioned(
+      left: dir > 0 ? 0 : null,
+      right: dir > 0 ? null : 0,
+      top: 0,
+      bottom: 0,
+      width: edgeWidth,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: dir > 0 ? Alignment.centerLeft : Alignment.centerRight,
+            end: dir > 0 ? Alignment.centerRight : Alignment.centerLeft,
+            colors: <Color>[
+              shadow,
+              shadow.withOpacity(0.35),
+              Colors.transparent,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 折角仿真：新页铺底，折角（两条二次贝塞尔）从一侧往中间扫过，
   /// 折痕处叠一条阴影，折角背面用镜像绘制。
   Widget _buildSimulation(double t, Widget previous, Widget next) {
     final int dir = widget.direction >= 0 ? 1 : -1;
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
-        ClipRect(child: _opaque(previous)),
         ClipRect(child: _opaque(next)),
+        ClipRect(child: _opaque(previous)),
         CustomPaint(
           size: Size.infinite,
           painter: SimulationPainter(
             progress: t,
             direction: dir,
             background: widget.background,
+            dragProgress: widget.dragging ? t : null,
+            dragWidth: widget.layoutWidth > 0 ? widget.layoutWidth : null,
           ),
         ),
       ],
@@ -412,7 +451,13 @@ class _PageTurnPageState extends State<PageTurnPage>
 
 /// 折角仿真翻页的绘制器：折角起点跟手（由 [progress] 驱动）、300ms 量级的动画。
 class SimulationPainter extends CustomPainter {
-  SimulationPainter({required this.progress, this.direction = 1, this.background});
+  SimulationPainter({
+    required this.progress,
+    this.direction = 1,
+    this.background,
+    this.dragProgress,
+    this.dragWidth,
+  });
 
   /// 翻页进度 0–1。
   final double progress;
@@ -423,19 +468,23 @@ class SimulationPainter extends CustomPainter {
   /// 纸张底色（折角正反两面的取色基准）。
   final Color? background;
 
+  /// 跟手时的进度（非跟手为 `null`，按 [progress] 走动画）。
+  final double? dragProgress;
+
+  /// 跟手时的页面宽度（算折角落点用）。
+  final double? dragWidth;
+
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
-    final double progress = this.progress.clamp(0.0, 1.0);
+    final double p = (dragProgress ?? progress).clamp(0.0, 1.0);
     final Rect page = Offset.zero & size;
     final Color paper = background ?? const Color(0xFFF4EFE4);
     final bool flipLeft = direction < 0;
 
     // 折角「翻起宽度」：随进度从一侧顶到另一侧。
-    final double foldWidth =
-        (size.width * (1.05 - progress)).clamp(0.0, size.width * 1.05);
-    final double creaseX =
-        flipLeft ? foldWidth : size.width - foldWidth;
+    final double foldWidth = (size.width * (1.05 - p)).clamp(0.0, size.width * 1.05);
+    final double creaseX = flipLeft ? foldWidth : size.width - foldWidth;
 
     // 折痕两侧的贝塞尔控制点：让折角有弧度，而不是生硬的直角。
     final double curl = (size.width * 0.06).clamp(8.0, size.width * 0.22);
@@ -453,7 +502,7 @@ class SimulationPainter extends CustomPainter {
       size.height,
     ).intersect(page);
     if (shadowRect.width > 0.5 && shadowRect.height > 0.5) {
-      final double depth = 0.3 * (1.0 - progress * 0.5);
+      final double depth = 0.3 * (1.0 - p * 0.5);
       final ui.Gradient shader = ui.Gradient.linear(
         flipLeft
             ? Offset(shadowRect.left, 0)
@@ -522,7 +571,9 @@ class SimulationPainter extends CustomPainter {
   bool shouldRepaint(SimulationPainter oldDelegate) {
     return oldDelegate.progress != progress ||
         oldDelegate.direction != direction ||
-        oldDelegate.background != background;
+        oldDelegate.background != background ||
+        oldDelegate.dragProgress != dragProgress ||
+        oldDelegate.dragWidth != dragWidth;
   }
 }
 
@@ -738,7 +789,9 @@ class _ReaderTextState extends State<ReaderText> {
       return Text(
         content,
         style: bodyStyle,
-        textAlign: widget.config.alignment == ReaderAlign.justify ? TextAlign.justify : TextAlign.left,
+        textAlign: widget.config.alignment == ReaderAlign.justify
+            ? TextAlign.justify
+            : TextAlign.left,
         softWrap: true,
         textScaler: TextScaler.noScaling,
       );
@@ -759,11 +812,13 @@ class _ReaderTextState extends State<ReaderText> {
       cursor = range.end;
     }
     if (cursor < content.length) {
-      spans.add(TextSpan(text: content.substring(cursor), style: bodyStyle));
+      spans.add(TextSpan(text: content.substring(cursor, content.length), style: bodyStyle));
     }
     return Text.rich(
       TextSpan(children: spans, style: bodyStyle),
-      textAlign: widget.config.alignment == ReaderAlign.justify ? TextAlign.justify : TextAlign.left,
+      textAlign: widget.config.alignment == ReaderAlign.justify
+          ? TextAlign.justify
+          : TextAlign.left,
       softWrap: true,
       textScaler: TextScaler.noScaling,
     );
@@ -807,7 +862,7 @@ FontWeight fontWeightFor(ReaderFontWeight weight) {
       return FontWeight.w700;
     case ReaderFontWeight.light:
       return FontWeight.w300;
-    case ReaderFontWeight.normal:
+    default:
       return FontWeight.w400;
   }
 }
