@@ -5,6 +5,11 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
+**v3.6.0（2026-12-27，含 v3.5 推荐页改造）**：推荐按你的书库口味出书，首屏是男频网文；推荐页分成六个栏目
+（为你推荐 / Z-Library 推荐 / 豆瓣榜单 / 全本 / 书库 / 下载记录），每栏可单独刷新；「我的 → 线上书库」实时显示 Z-Library
+个人书库并按标签、格式分类；点「加入书架」即后台下载，额度立刻减一，下载的书带真封皮；搜索框摆正；
+翻页动效真的区分开（覆盖 / 滑动 / 仿真 / 无动画 / 淡入淡出）；阅读页支持文字替换（全部书籍生效 / 仅本书生效）。
+
 **v3.4.0（2026-12-27）**：推荐按你的书库口味出书（书库和下载都自动算「喜欢」）；页面最顶部下拉、右上角按钮都能换一批，
 滑到离底部约一屏半自动预载下一批；书库与下载记录的书有真封皮；卡片评分豆瓣优先（标来源），后台限速补齐豆瓣评分；
 阅读页新增「仿真」翻页与翻页速度、页眉页脚、九宫格点击区域，在线书翻章有过渡，EPUB / PDF 排版设置即时生效；
@@ -35,6 +40,40 @@
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.6.0 新增（2026-12-27）：推荐像你 + 书库实时 + 下载后台化 + 翻页与文字替换
+
+- **推荐按口味**：书库与下载历史里的书都算你的口味，书单按口味排序、中文优先；首屏是男频网文，不再是英文畅销书。
+- **六个栏目**：「为你推荐」「Z-Library 推荐」「豆瓣榜单」「全本」「书库」「下载记录」，每栏有标题和只刷本栏的刷新图标。
+- **换一批**：点本栏刷新从完整候选池重抽，每批顺序都不同（书单池 30 本，换一批后会混入豆瓣热榜的书）。
+- **大模型推荐理由**：书单生成后后台悄悄改写推荐语（30 分钟一次，失败自动退回模板文案），卡片上的「AI 补充」只在大模型真的写了时出现。
+- **线上书库**：直接读 Z-Library 个人书库（155 本），标签与格式可筛选，进页面自动刷新一次。
+- **加入书架 = 后台下载**：下载在后台跑，完成自动进书架；额度立刻减一、重启后仍正确；下载的书带 Z-Library 真封皮。
+- **搜索框**：提示词与输入文字同一字号、垂直居中，按钮在边框内。
+- **翻页动效**：覆盖 / 滑动 / 仿真 / 无动画 / 上下滚动 / 淡入淡出六种真的不一样，手指拖到哪画到哪；EPUB / PDF 开放无动画、滑动、淡入淡出。
+- **文字替换**：阅读页菜单「替换」可加规则（查找 / 替换为 / 正则 / 是否作用于标题 / 开关），作用范围可设「全部书籍」或「仅本书」，
+  规则可编辑、删除、导入导出；改完回到阅读页自动按新规则重新排版。
+
+验收记录：[`docs/ship/2026-12-27-v35-evidence/`](docs/ship/2026-12-27-v35-evidence/)
+（大模型推荐理由、EPUB 文字替换、通知栏进度等没有在模拟器上肉眼验证，明细见该目录 README）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/37-feed-v2.jpg" width="230"><br>为你推荐：男频网文排前面</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/18-catalog.jpg" width="230"><br>线上书库：155 本 + 标签 / 格式筛选</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/46-download-done.jpg" width="230"><br>下载完成：额度 6 → 5</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/47-shelf-1984-cover.jpg" width="230"><br>书架里的《1984》带真封皮</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/51-page-turn-simulation-drag.jpg" width="230"><br>仿真翻页：纸页折起</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/55-replace-applied-chapter3.jpg" width="230"><br>文字替换：章节名变「T章节3」</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/48-feed-before-shuffle.jpg" width="230"><br>换一批前</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/49-feed-after-shuffle-1.jpg" width="230"><br>换一批后（第 1 次）</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v35-evidence/shots/50-feed-after-shuffle-2.jpg" width="230"><br>换一批后（第 2 次）</td>
+  </tr>
+</table>
 
 ## v3.4.0 新增（2026-12-27）：推荐按口味 + 换一批 + 真翻页 + 听书高亮
 

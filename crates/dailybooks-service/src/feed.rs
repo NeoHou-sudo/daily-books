@@ -17,6 +17,7 @@ use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// 每次默认取几本。
 pub(crate) const DEFAULT_COUNT: i64 = 12;
@@ -33,7 +34,41 @@ const POOL_CAP: usize = 240;
 /// 「换一批」时保留在环里的最近展示书名数量。
 const RECENT_RING_CAP: usize = 300;
 
+/// 换一批的「最近展示环」：**进程内共享**（跨会话、跨 feed.start），重启后允许重复。
+/// 换一批时新会话也要知道上一批展示了什么，否则每次都是同一批。
+static RECENT_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// 把本批书名记进「最近展示环」。
+fn remember_recent(books: &[Value]) {
+    let Ok(mut ring) = RECENT_RING.lock() else {
+        return;
+    };
+    for item in books {
+        let title = item_title(item);
+        if title.is_empty() || ring.contains(&title) {
+            continue;
+        }
+        ring.push_back(title);
+        if ring.len() > RECENT_RING_CAP {
+            ring.pop_front();
+        }
+    }
+}
+
+/// 取「最近展示环」的快照（换一批时跳过这些书名）。
+fn recent_snapshot() -> VecDeque<String> {
+    RECENT_RING.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 「换一批」的排序随机数：每换一次加一，保证同一批书也能排出新顺序
+/// （书单池只有 30 本，全部进过「最近展示环」后光靠环分不出先后）。
+static SHUFFLE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_shuffle_nonce() -> u64 {
+    SHUFFLE_NONCE.fetch_add(1, Ordering::SeqCst)
+}
 
 /// 推荐页的六个栏目（顺序即页面顺序）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,8 +217,6 @@ pub(crate) struct FeedSession {
     column_cursors: BTreeMap<&'static str, ColumnCursor>,
     /// 跨栏目去重：按栏目顺序记录已出现过的书名（`core_key`）。
     shown_keys: Vec<String>,
-    /// 换一批的「最近展示环」（进程内，重启后允许重复）。
-    recent: VecDeque<String>,
     /// 豆瓣栏是否在预热（池文件缺失时后台抓）。
     douban_warming: bool,
 }
@@ -209,7 +242,6 @@ impl FeedSession {
             column_index: 0,
             column_cursors: BTreeMap::new(),
             shown_keys: Vec::new(),
-            recent: VecDeque::new(),
             douban_warming: false,
         }
     }
@@ -232,22 +264,6 @@ impl FeedSession {
         }
     }
 
-    /// 换一批：把本批书名记进「最近展示环」（进程内，重启允许重复）。
-    fn remember(&mut self, books: &[Value]) {
-        for item in books {
-            let title = item_title(item);
-            if title.is_empty() {
-                continue;
-            }
-            if self.recent.contains(&title) {
-                continue;
-            }
-            self.recent.push_back(title);
-            if self.recent.len() > RECENT_RING_CAP {
-                self.recent.pop_front();
-            }
-        }
-    }
 }
 
 pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<Value> {
@@ -813,16 +829,22 @@ fn take_column(
     let base = zlib_base(conn)?;
     let owned = store::owned_title_keys(conn).map_err(|e| e.to_string())?;
     let warming = false;
+    // 换一批（shuffle）= 从本栏完整池子里重抽：不做跨栏去重、不按本会话已展示过滤，
+    // 否则池子小的时候（书单池 30 本，多数也出现在别的栏目）只能抽出 1 本。
+    // 「最近展示环」仍会把刚看过的书排到后面，另用递增随机数保证每次顺序不同。
+    let use_filters = !shuffle;
     if reset || session.column_cursors[&column.id()].pending.is_empty() {
         let mut pool = column_pool(conn, column, &base, &owned, douban_pool);
-        // 跨栏目去重：同一本书只出现在最靠前的栏目。
-        let shown: Vec<String> = session.shown_keys.clone();
-        pool.retain(|item| {
-            let key = taxonomy::core_key(&item_title(item));
-            key.is_empty() || !shown.contains(&key)
-        });
+        if use_filters {
+            // 跨栏目去重：同一本书只出现在最靠前的栏目。
+            let shown: Vec<String> = session.shown_keys.clone();
+            pool.retain(|item| {
+                let key = taxonomy::core_key(&item_title(item));
+                key.is_empty() || !shown.contains(&key)
+            });
+        }
         if shuffle {
-            shuffle_column(&mut pool, &session.recent);
+            shuffle_column(&mut pool, &recent_snapshot(), next_shuffle_nonce());
         }
         if column == Column::Douban && pool.is_empty() {
             // 豆瓣池缺失：先返回「正在准备」，后台冷启动线程会补。
@@ -851,7 +873,7 @@ fn take_column(
     while !cursor.pending.is_empty() && out.len() < count {
         let item = cursor.pending.pop_front().unwrap();
         let title = item_title(&item);
-        if title.is_empty() || session.used.contains(&title) {
+        if title.is_empty() || (use_filters && session.used.contains(&title)) {
             continue;
         }
         if hide_cbz {
@@ -900,7 +922,7 @@ impl FeedSession {
 
 /// 换一批：同口味池内重排 —— A 档（前 60%）为主，B 档（后 40%）取约 10% 作探索，
 /// 并跳过「最近展示环」里的书名（连续 5 批互不重复）。
-fn shuffle_column(items: &mut Vec<Value>, recent: &VecDeque<String>) {
+fn shuffle_column(items: &mut Vec<Value>, recent: &VecDeque<String>, nonce: u64) {
     if items.len() < 2 {
         return;
     }
@@ -929,9 +951,10 @@ fn shuffle_column(items: &mut Vec<Value>, recent: &VecDeque<String>) {
     };
     push_recent_back(&mut a);
     push_recent_back(&mut b);
-    // A 档内确定性打乱（按书名哈希，可复现）。
-    a.sort_by(|x, y| stable_hash(&item_title(x)).cmp(&stable_hash(&item_title(y))));
-    b.sort_by(|x, y| stable_hash(&item_title(x)).cmp(&stable_hash(&item_title(y))));
+    // A 档内按「书名哈希 + 本次换一批的随机数」排序：同一批书每次换一批顺序都不同。
+    let key = |item: &Value| stable_hash(&format!("{nonce}:{}", item_title(item)));
+    a.sort_by(|x, y| key(x).cmp(&key(y)));
+    b.sort_by(|x, y| key(x).cmp(&key(y)));
     let mut out: Vec<Value> = Vec::with_capacity(items.len());
     let mut bi = 0usize;
     let mut ai = 0usize;
@@ -1028,7 +1051,7 @@ fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     let (books, has_more, _cursor, warming, _reset) =
         take_column(&conn, &mut session, start_column, count, shuffle, true, None)?;
     if !books.is_empty() {
-        session.remember(&books);
+        remember_recent(&books);
     }
     // v3.4 AC6：距上次豆瓣补齐超过 30 分钟，就在后台补一轮（不阻塞本次返回）。
     crate::douban_enrich::maybe_spawn(&conn, svc.db_path());
@@ -1131,7 +1154,7 @@ fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
         warming = w;
     }
     if !books.is_empty() {
-        session.remember(&books);
+        remember_recent(&books);
     }
     let empty_reason = if books.is_empty() && !warming && !has_more {
         "已经没有更多推荐了：下拉刷新可以重新开始".to_string()
@@ -1186,12 +1209,13 @@ fn feed_column(svc: &AppService, params: &Value) -> Result<Value, String> {
         .column_cursors
         .entry(column.id())
         .or_insert_with(ColumnCursor::default);
-    // 同一栏目带 cursor 再来 = 继续取；不带 cursor / reset=true = 刷新（重置该栏）。
-    let is_refresh = reset || cursor_in.is_empty();
+    // 同一栏目带 cursor 再来 = 继续取；不带 cursor / reset=true / shuffle=true = 刷新（重置该栏）。
+    // 换一批（shuffle）即使带着 cursor 也必须重取第一页，否则等于继续翻页、界面看起来没变化。
+    let is_refresh = reset || cursor_in.is_empty() || shuffle;
     let (books, has_more, cursor, warming, _reset) =
         take_column(&conn, session, column, count, shuffle, is_refresh, None)?;
     if !books.is_empty() {
-        session.remember(&books);
+        remember_recent(&books);
     }
     if let Err(message) = crate::llm_why::maybe_spawn(&conn, svc.db_path()) {
         let _ = message;
@@ -1204,7 +1228,7 @@ fn feed_column(svc: &AppService, params: &Value) -> Result<Value, String> {
         "cursor": cursor,
         "has_more": has_more,
         "warming": warming,
-        "reset": false,
+        "reset": is_refresh,
         "error": "",
     }))
 }
@@ -1471,7 +1495,7 @@ mod tests {
         let mut recent = std::collections::VecDeque::new();
         recent.push_back("书01".to_string());
         recent.push_back("书02".to_string());
-        shuffle_column(&mut items, &recent);
+        shuffle_column(&mut items, &recent, 0);
         // 集合不变。
         let titles: std::collections::BTreeSet<String> =
             items.iter().map(item_title).collect();
@@ -1479,6 +1503,15 @@ mod tests {
         // 环里的书不在最前面。
         assert_ne!(items[0]["title"], "书01");
         assert_ne!(items[1]["title"], "书02");
+        // 换一批的随机数不同 → 同一批书的顺序不同（池子小也能看出变化）。
+        let mut first: Vec<Value> = (1..=20)
+            .map(|i| json!({"title": format!("书{i:02}"), "author": ""}))
+            .collect();
+        let mut second = first.clone();
+        shuffle_column(&mut first, &std::collections::VecDeque::new(), 1);
+        shuffle_column(&mut second, &std::collections::VecDeque::new(), 2);
+        let order = |list: &Vec<Value>| list.iter().map(item_title).collect::<Vec<String>>();
+        assert_ne!(order(&first), order(&second), "两次换一批的顺序不应相同");
     }
 
     #[test]
@@ -1593,6 +1626,65 @@ mod tests {
         assert_eq!(fourth["books"].as_array().unwrap().len(), 0, "到底了：{fourth}");
         assert_eq!(fourth["has_more"], false);
         assert!(!fourth["empty_reason"].as_str().unwrap().is_empty());
+
+        match previous {
+            Some(value) => std::env::set_var("DAILY_BOOKS_NO_NET", value),
+            None => std::env::remove_var("DAILY_BOOKS_NO_NET"),
+        }
+    }
+
+    #[test]
+    fn feed_column_shuffle_with_cursor_restarts_the_column() {
+        // 换一批（shuffle）即使带着 cursor 也必须重置本栏并返回 reset=true，
+        // 否则前端会把它当成「继续翻页」，界面看起来没变化。
+        let _guard = SVC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("DAILY_BOOKS_NO_NET").ok();
+        std::env::set_var("DAILY_BOOKS_NO_NET", "1");
+        let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+        let svc = crate::AppService::new(Some(dir.path().to_path_buf())).expect("初始化服务");
+        let conn = svc.conn().unwrap();
+        insert_booklist(
+            &conn,
+            "2099-01-01",
+            &["今日甲", "今日乙", "今日丙", "今日丁", "今日戊", "今日己", "今日庚", "今日辛"],
+        );
+        drop(conn);
+
+        let first = svc.dispatch("feed.start", &json!({"count": 2}));
+        assert_eq!(first["ok"], true, "{first}");
+        let session_id = first["session_id"].as_str().unwrap().to_string();
+        // feed.start 不返回 cursor；这里按 take_column 的格式手写一个本栏 cursor。
+        let cursor = "today:true:0".to_string();
+
+        let more = svc.dispatch(
+            "feed.column",
+            &json!({"session_id": session_id, "column": "today", "count": 2, "cursor": cursor}),
+        );
+        assert_eq!(more["ok"], true, "{more}");
+        assert_eq!(more["reset"], false, "普通翻页不应重置本栏：{more}");
+
+        let shuffled = svc.dispatch(
+            "feed.column",
+            &json!({"session_id": session_id, "column": "today", "count": 2, "cursor": cursor, "shuffle": true}),
+        );
+        assert_eq!(shuffled["ok"], true, "{shuffled}");
+        assert_eq!(shuffled["reset"], true, "带 shuffle 应重置本栏：{shuffled}");
+        // 换一批从本栏完整池子里重抽：不做跨栏去重、不按本会话已展示过滤，
+        // 否则书单池小的时候只能抽出 1 本（线上实测）。
+        let titles: Vec<&str> = shuffled["books"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles.len(), 2, "换一批应拿满一页：{titles:?}");
+        let again = svc.dispatch(
+            "feed.column",
+            &json!({"session_id": session_id, "column": "today", "count": 2, "cursor": cursor, "shuffle": true}),
+        );
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["reset"], true, "{again}");
+        assert_eq!(again["books"].as_array().unwrap().len(), 2, "再换一批也要有货：{again}");
 
         match previous {
             Some(value) => std::env::set_var("DAILY_BOOKS_NO_NET", value),
