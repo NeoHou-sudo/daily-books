@@ -24,6 +24,8 @@ pub(crate) struct JobState {
     pub ok_count: usize,
     pub results: Vec<Value>,
     pub error: String,
+    /// 下载完成后剩余的今日额度；`None` 表示没扣（额度未知或账号已换）。
+    pub quota_remaining: Option<i64>,
 }
 
 pub(crate) type JobHandle = Arc<Mutex<JobState>>;
@@ -81,14 +83,42 @@ pub(crate) fn snapshot(map: &JobMap, job_id: &str) -> Option<Value> {
         guard.get(job_id).cloned()?
     };
     let state = handle.lock().ok()?.clone();
+    // 三态：全部失败时是 `failed`，而不是含糊的 `done`。
+    let finished = !state.running;
+    let state_name = if !finished {
+        "running".to_string()
+    } else if state.ok_count == 0 && state.total > 0 {
+        "failed".to_string()
+    } else {
+        "done".to_string()
+    };
+    let progress = if state.total == 0 {
+        1.0
+    } else {
+        (state.done as f64 / state.total as f64).min(1.0)
+    };
+    // 正在下载时给「正在下的那本」（通知栏标题用）；结束后留空。
+    let current = if state.running {
+        state
+            .results
+            .last()
+            .and_then(|item| item.get("title").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
     Some(json!({
         "ok": true,
         "job_id": job_id,
-        "state": if state.running { "running" } else { "done" },
+        "state": state_name,
+        "progress": progress,
+        "current": current,
         "done": state.done,
         "total": state.total,
         "results": state.results,
         "ok_count": state.ok_count,
+        "quota_remaining": state.quota_remaining,
         "error": state.error,
     }))
 }
@@ -97,6 +127,12 @@ pub(crate) fn snapshot(map: &JobMap, job_id: &str) -> Option<Value> {
 pub(crate) struct DownloadJob {
     pub job_id: String,
     pub titles: Vec<String>,
+    /// 每本书的附加信息（作者 / 封皮 / 指定格式）；下标与 `titles` 对齐，缺项为空。
+    pub requests: Vec<DownloadRequest>,
+    /// 下载成功后是否自动写进书架（`auto_shelve`，默认开）。
+    pub auto_shelve: bool,
+    /// 自动入架时用的状态（默认 `want`）。
+    pub shelve_status: String,
     pub client: Arc<ZlibClient>,
     pub dest_dir: PathBuf,
     pub prefer: Option<String>,
@@ -111,6 +147,15 @@ pub(crate) struct DownloadJob {
     pub fallback_bases: Vec<String>,
     pub format_order: Vec<String>,
     pub disabled_formats: Vec<String>,
+}
+
+/// 一本书的下载请求（`download.run` 的 `items[]` 一项）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DownloadRequest {
+    pub title: String,
+    pub author: String,
+    pub cover: String,
+    pub format: String,
 }
 
 /// 起后台线程执行下载；结束后写下载记录、扣减额度缓存。
@@ -144,7 +189,19 @@ fn run(job: DownloadJob) {
             }));
             continue;
         }
-        let mut outcome = client.download_title(title, &job.dest_dir, job.prefer.as_deref());
+        // 每本书可以单独指定格式（搜索结果卡片上的格式）；没给时沿用全局偏好。
+        let prefer = job
+            .requests
+            .get(index)
+            .and_then(|request| {
+                if request.format.trim().is_empty() {
+                    None
+                } else {
+                    Some(request.format.clone())
+                }
+            })
+            .or_else(|| job.prefer.clone());
+        let mut outcome = client.download_title(title, &job.dest_dir, prefer.as_deref());
         // 入口类失败（被跳到诱饵域名 / 403 / 503）：换一个已知入口再试一次。
         let entry_error = match &outcome {
             Ok(result) => !result.ok && is_entry_error(&result.error),
@@ -163,7 +220,7 @@ fn run(job: DownloadJob) {
                     job.password.clone(),
                 ));
                 next.set_format_priority(&job.format_order, &job.disabled_formats);
-                match next.download_title(title, &job.dest_dir, job.prefer.as_deref()) {
+                match next.download_title(title, &job.dest_dir, prefer.as_deref()) {
                     Ok(result) if result.ok => {
                         record_last_good(conn.as_ref(), &base);
                         client = next;
@@ -177,26 +234,53 @@ fn run(job: DownloadJob) {
         }
         results.push(outcome);
     }
-    let mut ok_count = 0usize;
-    let mut out: Vec<Value> = Vec::with_capacity(results.len());
     // 把硬错误也转成一条「失败结果」，界面上能看到具体原因。
-    let mut normalized: Vec<dailybooks_net::zlib::DownloadResult> = Vec::with_capacity(results.len());
-    for (index, outcome) in results.into_iter().enumerate() {
-        match outcome {
-            Ok(item) => normalized.push(item),
-            Err(err) => normalized.push(dailybooks_net::zlib::DownloadResult {
+    let normalized: Vec<dailybooks_net::zlib::DownloadResult> = results
+        .into_iter()
+        .enumerate()
+        .map(|(index, outcome)| match outcome {
+            Ok(item) => item,
+            Err(err) => dailybooks_net::zlib::DownloadResult {
                 ok: false,
                 title: job.titles.get(index).cloned().unwrap_or_default(),
                 error: err.to_string(),
                 ..Default::default()
-            }),
+            },
+        })
+        .collect();
+    let (out, ok_count, quota_remaining) = finish_job(&job, conn.as_ref(), &normalized);
+    if let Ok(mut state) = job.handle.lock() {
+        state.running = false;
+        state.done = out.len();
+        state.ok_count = ok_count;
+        state.results = out;
+        state.quota_remaining = quota_remaining;
+        if ok_count == 0 {
+            state.error = "下载失败，请检查网络或稍后重试".to_string();
         }
     }
-    for item in &normalized {
-        if item.ok {
-            ok_count += 1;
+    // 任务快照留在 door_state，方便「有地方看进度」；不做进程被杀后的续传。
+    if let Some(conn) = conn.as_ref() {
+        let state = job.handle.lock().ok().map(|s| s.clone());
+        if let Some(state) = state {
+            write_progress(conn, &job.job_id, &state);
         }
-        if let Some(conn) = conn.as_ref() {
+    }
+}
+
+/// 下载线程收尾：写下载记录（含作者 / 封皮）、成功项写书架与书库、记「喜欢」、扣额度。
+///
+/// 抽成独立函数是为了离线测试：传入已经拿到的「下载结果」，不发起任何网络请求。
+fn finish_job(
+    job: &DownloadJob,
+    conn: Option<&Connection>,
+    normalized: &[dailybooks_net::zlib::DownloadResult],
+) -> (Vec<Value>, usize, Option<i64>) {
+    let mut ok_count = 0usize;
+    let mut out: Vec<Value> = Vec::with_capacity(normalized.len());
+    for (index, item) in normalized.iter().enumerate() {
+        let request = job.requests.get(index).cloned().unwrap_or_default();
+        if let Some(conn) = conn {
             let _ = store::insert_download(
                 conn,
                 &store::NewDownload {
@@ -207,14 +291,21 @@ fn run(job: DownloadJob) {
                     ext: item.ext.clone(),
                     rating: item.rating,
                     size: item.size as i64,
+                    author: request.author.clone(),
+                    cover: request.cover.clone(),
                     error: item.error.clone(),
                     created_at: 0.0,
                 },
             );
-            // 下载成功 = 用户主动挑过这本书（AC2）：同一次任务里同一本只写一次。
-            // 幂等：feedback 按 core_key UPSERT，已点「不喜欢」的不覆盖。
             if item.ok {
+                ok_count += 1;
+                // 下载成功 = 用户主动挑过这本书（AC2）：同一次任务里同一本只写一次。
+                // 幂等：feedback 按 core_key UPSERT，已点「不喜欢」的不覆盖。
                 let _ = dailybooks_core::taste::record_like_titles(conn, &[item.title.clone()]);
+                if job.auto_shelve {
+                    shelve_downloaded(conn, item, &request, &job.shelve_status);
+                }
+                record_in_catalog(conn, item, &request);
             }
         }
         out.push(json!({
@@ -224,22 +315,98 @@ fn run(job: DownloadJob) {
             "ext": item.ext,
             "rating": item.rating,
             "size": item.size,
+            "author": request.author,
+            "cover": request.cover,
             "error": item.error,
             "seconds": item.seconds,
         }));
     }
-    if ok_count > 0 {
-        decrement_quota(&job.quota, conn.as_ref(), ok_count as i64, &job.quota_stamp);
+    let quota_remaining = if ok_count > 0 {
+        decrement_quota(&job.quota, conn, ok_count as i64, &job.quota_stamp)
+    } else {
+        None
+    };
+    (out, ok_count, quota_remaining)
+}
+
+/// 下载成功后写进书架：带封皮、`status` 用任务指定值，按书名判重（幂等）。
+fn shelve_downloaded(
+    conn: &Connection,
+    item: &dailybooks_net::zlib::DownloadResult,
+    request: &DownloadRequest,
+    status: &str,
+) {
+    if !item.ok {
+        return;
     }
-    if let Ok(mut state) = job.handle.lock() {
-        state.running = false;
-        state.done = normalized.len();
-        state.ok_count = ok_count;
-        state.results = out;
-        if ok_count == 0 {
-            state.error = "下载失败，请检查网络或稍后重试".to_string();
-        }
+    let _ = store::add_book(
+        conn,
+        &store::NewBookshelfBook {
+            title: item.title.clone(),
+            author: request.author.clone(),
+            cover: request.cover.clone(),
+            format: item.ext.clone(),
+            file_path: item.file.clone(),
+            status: status.to_string(),
+            ..Default::default()
+        },
+    );
+}
+
+/// 下载成功后把这本书写进 `catalog_books`（`origin='downloads'`）。
+///
+/// 推荐流的封皮按 `catalog_books` 查（`feed::catalog_cover`），不写这条就查不到封面。
+/// 已有条目时只补缺的字段，不覆盖；txt 没有封皮就留空，不编造。
+fn record_in_catalog(
+    conn: &Connection,
+    item: &dailybooks_net::zlib::DownloadResult,
+    request: &DownloadRequest,
+) {
+    if !item.ok {
+        return;
     }
+    let entry = json!({
+        "title": item.title,
+        "author": request.author,
+        "extension": item.ext,
+        "cover": request.cover,
+        "rating": item.rating,
+        "filesize": bytes_text(item.size),
+    });
+    let _ = dailybooks_core::catalog::import_snapshot(conn, &[], &[entry], None);
+}
+
+/// 文件大小的人类可读写法（书库展示用）；0 字节留空。
+fn bytes_text(size: u64) -> String {
+    if size == 0 {
+        return String::new();
+    }
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = size as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", value.round() as u64, UNITS[unit])
+    } else {
+        format!("{:.1} {}", value, UNITS[unit])
+    }
+}
+
+/// 把任务进度留一份快照在 `door_state`（`download_progress`）。
+fn write_progress(conn: &Connection, job_id: &str, state: &JobState) {
+    let value = json!({
+        "job_id": job_id,
+        "state": if state.running { "running" } else { "done" },
+        "done": state.done,
+        "total": state.total,
+        "ok_count": state.ok_count,
+        "error": state.error,
+        "updated_at": store::now_secs(),
+    });
+    let _ = store::set_state(conn, "download_progress", &value);
 }
 
 /// 这个失败是否属于「入口/反爬」问题（值得换入口重试）。
@@ -266,38 +433,54 @@ fn record_last_good(conn: Option<&Connection>, base: &str) {
 }
 
 /// 下载成功后本地扣减额度（缓存值，下一次 `zlib.quota` 会刷新成真实值）。
+///
+/// 以持久化值为准：内存里没有额度时（冷启动、只写过库）从 `door_state` 读；
+/// 返回扣减后的剩余量，没扣（账号换了 / 退出登录）时返回 `None`。
 fn decrement_quota(
     quota: &Arc<Mutex<Option<Quota>>>,
     conn: Option<&Connection>,
     used: i64,
     stamp: &str,
-) {
-    if let Ok(mut guard) = quota.lock() {
-        // 缓存被清空（退出登录）或换成另一个账号的额度了：这次下载不再往缓存里写。
-        let still_same = guard
-            .as_ref()
-            .map(|current| current.checked_at == stamp)
-            .unwrap_or(false);
-        if !still_same {
-            return;
-        }
-        if let Some(current) = guard.as_mut() {
-            current.used = (current.used + used).min(current.limit.max(current.used));
-            current.remaining = (current.limit - current.used).max(0);
-            let snapshot = current.clone();
-            drop(guard);
-            if let Some(conn) = conn {
-                let value = json!({
-                    "used": snapshot.used,
-                    "limit": snapshot.limit,
-                    "remaining": snapshot.remaining,
-                    "reset_text": snapshot.reset_text,
-                    "checked_at": snapshot.checked_at,
-                });
-                let _ = store::set_state(conn, "zlib_quota", &value);
-            }
-        }
+) -> Option<i64> {
+    if used <= 0 {
+        return None;
     }
+    // 先拿到当前额度：内存有就用内存，内存为空时回退读持久化。
+    let current = {
+        let guard = quota.lock().ok()?;
+        match guard.as_ref() {
+            Some(q) => q.clone(),
+            None => store::get_state(conn?, "zlib_quota")
+                .ok()
+                .flatten()
+                .and_then(|value| serde_json::from_value::<Quota>(value).ok())?,
+        }
+    };
+    // 账号对不上（提交任务后换号 / 退出登录）：这次下载不扣、不写回，只留一行日志。
+    if current.checked_at != stamp {
+        eprintln!(
+            "[下载] 跳过扣额度：额度归属已变化（当前 {}，任务提交时 {}）",
+            current.checked_at, stamp
+        );
+        return None;
+    }
+    let mut next = current.clone();
+    next.used = (next.used + used).min(next.limit.max(next.used));
+    next.remaining = (next.limit - next.used).max(0);
+    if let Ok(mut guard) = quota.lock() {
+        *guard = Some(next.clone());
+    }
+    if let Some(conn) = conn {
+        let value = json!({
+            "used": next.used,
+            "limit": next.limit,
+            "remaining": next.remaining,
+            "reset_text": next.reset_text,
+            "checked_at": next.checked_at,
+        });
+        let _ = store::set_state(conn, "zlib_quota", &value);
+    }
+    Some(next.remaining)
 }
 
 #[cfg(test)]
@@ -336,11 +519,51 @@ mod tests {
             checked_at: "2026-12-26 10:00".to_string(),
             ..Default::default()
         })));
-        decrement_quota(&quota, None, 2, "2026-12-26 09:00");
+        assert_eq!(
+            decrement_quota(&quota, None, 2, "2026-12-26 09:00"),
+            None,
+            "检查时间对不上（换了账号）就不该扣"
+        );
         let q = quota.lock().unwrap().clone().unwrap();
         assert_eq!(q.used, 1, "检查时间对不上（换了账号）就不该扣");
-        decrement_quota(&quota, None, 2, "2026-12-26 10:00");
+        assert_eq!(
+            decrement_quota(&quota, None, 2, "2026-12-26 10:00"),
+            Some(7),
+            "扣减后应返回剩余量"
+        );
         assert_eq!(quota.lock().unwrap().clone().unwrap().used, 3);
+    }
+
+    #[test]
+    fn decrement_quota_falls_back_to_persisted_value() {
+        // 内存为空（冷启动）：从 door_state 持久化值扣，并写回。
+        let _home = TestHome::new();
+        let conn = dailybooks_store::in_memory().unwrap();
+        let _ = dailybooks_store::set_state(
+            &conn,
+            "zlib_quota",
+            &json!({
+                "used": 1,
+                "limit": 10,
+                "remaining": 9,
+                "reset_text": "明日",
+                "checked_at": "2026-12-27 09:00",
+            }),
+        );
+        let quota = Arc::new(Mutex::new(None));
+        assert_eq!(
+            decrement_quota(&quota, Some(&conn), 2, "2026-12-27 09:00"),
+            Some(7),
+            "冷启动（内存为空）也要能扣"
+        );
+        let in_memory = quota.lock().unwrap().clone().unwrap();
+        assert_eq!(in_memory.used, 3, "内存里要补上扣减后的额度");
+        let persisted: Quota = dailybooks_store::get_state(&conn, "zlib_quota")
+            .unwrap()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .expect("持久化额度应写回");
+        assert_eq!(persisted.used, 3, "持久化额度应写回");
+        assert_eq!(persisted.remaining, 7);
     }
 
     #[test]
@@ -349,11 +572,270 @@ mod tests {
             used: 8,
             limit: 10,
             remaining: 2,
+            checked_at: "2026-12-27 08:00".to_string(),
             ..Default::default()
         })));
-        decrement_quota(&quota, None, 5, "");
+        assert_eq!(
+            decrement_quota(&quota, None, 5, "2026-12-27 08:00"),
+            Some(0)
+        );
         let q = quota.lock().unwrap().clone().unwrap();
         assert_eq!(q.used, 10);
         assert_eq!(q.remaining, 0);
+    }
+
+    // ---------------------------------------------------------- 收尾逻辑（离线，注入下载结果）
+
+    /// 测试用临时数据目录：独占 `DAILY_BOOKS_HOME`，Drop 时还原。
+    struct TestHome(tempfile::TempDir, Option<String>, std::sync::MutexGuard<'static, ()>);
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    impl TestHome {
+        fn new() -> Self {
+            let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+            let prev = std::env::var("DAILY_BOOKS_HOME").ok();
+            std::env::set_var("DAILY_BOOKS_HOME", dir.path());
+            Self(dir, prev, guard)
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(value) => std::env::set_var("DAILY_BOOKS_HOME", value),
+                None => std::env::remove_var("DAILY_BOOKS_HOME"),
+            }
+        }
+    }
+
+    /// 离线构造一个下载任务：不联网，只用来测「下载完要干的事」。
+    fn offline_job(
+        results: Vec<dailybooks_net::zlib::DownloadResult>,
+        quota: Quota,
+    ) -> (DownloadJob, Vec<DownloadRequest>) {
+        let requests: Vec<DownloadRequest> = results
+            .iter()
+            .map(|item| DownloadRequest {
+                title: item.title.clone(),
+                author: "作者".to_string(),
+                cover: if item.title == "斗破苍穹" {
+                    "https://img.example/a.jpg".to_string()
+                } else {
+                    String::new()
+                },
+                format: item.ext.clone(),
+            })
+            .collect();
+        let titles: Vec<String> = results.iter().map(|item| item.title.clone()).collect();
+        let job = DownloadJob {
+            job_id: "job-offline".to_string(),
+            titles,
+            requests: requests.clone(),
+            auto_shelve: true,
+            shelve_status: "want".to_string(),
+            client: Arc::new(ZlibClient::new("https://z-lib.by", "t@example.com", "p")),
+            dest_dir: std::path::PathBuf::from("/tmp/dailybooks-test"),
+            prefer: None,
+            db_path: std::path::PathBuf::from("/tmp/dailybooks-offline.db"),
+            password: "p".to_string(),
+            quota: Arc::new(Mutex::new(Some(quota))),
+            handle: insert_job(&new_job_map(), "job-offline", 1),
+            quota_stamp: "2026-12-27 09:00".to_string(),
+            fallback_bases: Vec::new(),
+            format_order: Vec::new(),
+            disabled_formats: Vec::new(),
+        };
+        (job, requests)
+    }
+
+    fn ok_result(title: &str, ext: &str) -> dailybooks_net::zlib::DownloadResult {
+        dailybooks_net::zlib::DownloadResult {
+            ok: true,
+            title: title.to_string(),
+            file: format!("/tmp/{title}.{ext}"),
+            ext: ext.to_string(),
+            size: 1024 * 1024,
+            ..Default::default()
+        }
+    }
+
+    /// 查 `catalog_books` 里这条书的 origin / 封皮（收尾写入的校验用）。
+    fn catalog_row(conn: &Connection, title: &str) -> (String, String) {
+        conn.query_row(
+            "SELECT origin, cover FROM catalog_books WHERE title = ?1",
+            [title],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .unwrap_or_else(|_| panic!("下载成功的书应写进 catalog_books（{title}）"))
+    }
+
+    #[test]
+    fn finish_job_success_shelves_with_cover_and_charges_quota() {
+        let _home = TestHome::new();
+        let conn = dailybooks_store::in_memory().unwrap();
+        let results = vec![ok_result("斗破苍穹", "epub")];
+        let (job, _requests) = offline_job(results.clone(), Quota {
+            used: 1,
+            limit: 10,
+            remaining: 9,
+            checked_at: "2026-12-27 09:00".to_string(),
+            ..Default::default()
+        });
+        // 没有结果时不该写任何东西。
+        assert!(finish_job(&job, Some(&conn), &[]).0.is_empty());
+
+        let (out, ok_count, remaining) = finish_job(&job, Some(&conn), &results);
+        assert_eq!(ok_count, 1, "一本成功应计 1");
+        assert_eq!(remaining, Some(8), "成功 1 本应扣 1 额度");
+        assert_eq!(out[0]["cover"], "https://img.example/a.jpg", "结果要带封皮");
+        assert_eq!(out[0]["author"], "作者");
+
+        // 额度：一次成功扣 1，内存与持久化都更新。
+        assert_eq!(job.quota.lock().unwrap().clone().unwrap().remaining, 8);
+        let persisted: Quota = dailybooks_store::get_state(&conn, "zlib_quota")
+            .unwrap()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap();
+        assert_eq!(persisted.remaining, 8, "下载结束要把额度写回");
+
+        // 书架：有书、带封皮、状态 want、按书名幂等。
+        let entries = dailybooks_store::list_bookshelf(
+            &conn,
+            &dailybooks_store::BookshelfFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1, "成功的书应进书架");
+        assert_eq!(entries[0].title, "斗破苍穹");
+        assert_eq!(entries[0].cover, "https://img.example/a.jpg", "书架应带真封皮");
+        assert_eq!(entries[0].status, "want", "自动入架状态应为 want");
+        // 书库：origin=downloads，封皮可查（推荐流靠它找封面）。
+        let (origin, cover) = catalog_row(&conn, "斗破苍穹");
+        assert_eq!(origin, "downloads");
+        assert_eq!(cover, "https://img.example/a.jpg");
+        // 记「喜欢」。
+        let like = dailybooks_core::feedback::list_feedback(&conn).unwrap();
+        assert!(
+            like.iter().any(|row| row.verdict == "like"),
+            "下载成功应记「喜欢」"
+        );
+
+        // 再跑一次同样的收尾：书架按书名判重，不会多出一条。
+        let _ = finish_job(&job, Some(&conn), &results);
+        assert_eq!(
+            dailybooks_store::list_bookshelf(&conn, &dailybooks_store::BookshelfFilter::default())
+                .unwrap()
+                .len(),
+            1,
+            "按书名判重，重复下载不该多一条"
+        );
+
+        // 下载记录：作者与封皮都落库。
+        let rows = dailybooks_store::list_downloads(&conn, 10).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.title == "斗破苍穹")
+            .expect("应有一条下载记录");
+        assert_eq!(row.author, "作者");
+        assert_eq!(row.cover, "https://img.example/a.jpg");
+    }
+
+    #[test]
+    fn finish_job_failure_skips_shelf_and_quota() {
+        let _home = TestHome::new();
+        let conn = dailybooks_store::in_memory().unwrap();
+        let results = vec![dailybooks_net::zlib::DownloadResult {
+            ok: false,
+            title: "无源书".to_string(),
+            error: "没有可下载的版本".to_string(),
+            ..Default::default()
+        }];
+        let (job, _) = offline_job(results.clone(), Quota {
+            used: 0,
+            limit: 10,
+            remaining: 10,
+            checked_at: "2026-12-27 09:00".to_string(),
+            ..Default::default()
+        });
+        let (out, ok_count, remaining) = finish_job(&job, Some(&conn), &results);
+        assert_eq!(ok_count, 0, "失败项不计成功");
+        assert_eq!(remaining, None, "失败不扣额度");
+        assert_eq!(out[0]["ok"], false);
+        assert_eq!(out[0]["error"], "没有可下载的版本", "失败原因要透出");
+        assert_eq!(
+            dailybooks_store::list_bookshelf(&conn, &dailybooks_store::BookshelfFilter::default())
+                .unwrap()
+                .len(),
+            0,
+            "失败项不该进书架"
+        );
+        assert_eq!(
+            job.quota.lock().unwrap().clone().unwrap().remaining,
+            10,
+            "额度不变"
+        );
+        // 失败项也不该写进书库。
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM catalog_books", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "失败项不该写 catalog_books");
+    }
+
+    #[test]
+    fn finish_job_partial_success_charges_only_ok() {
+        let _home = TestHome::new();
+        let conn = dailybooks_store::in_memory().unwrap();
+        let results = vec![
+            ok_result("剑来", "epub"),
+            dailybooks_net::zlib::DownloadResult {
+                ok: false,
+                title: "找不到".to_string(),
+                error: "搜索不到这本书".to_string(),
+                ..Default::default()
+            },
+        ];
+        let (job, _) = offline_job(results.clone(), Quota {
+            used: 0,
+            limit: 10,
+            remaining: 10,
+            checked_at: "2026-12-27 09:00".to_string(),
+            ..Default::default()
+        });
+        let (_out, ok_count, remaining) = finish_job(&job, Some(&conn), &results);
+        assert_eq!(ok_count, 1, "部分成功只算成功的本数");
+        assert_eq!(remaining, Some(9), "按成功本数扣额度");
+        let entries = dailybooks_store::list_bookshelf(
+            &conn,
+            &dailybooks_store::BookshelfFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1, "只成功的那本进书架");
+        assert_eq!(entries[0].title, "剑来");
+    }
+
+    #[test]
+    fn finish_job_no_cover_stays_blank() {
+        // txt 搜索卡片没有封面：留空，不编造。
+        let _home = TestHome::new();
+        let conn = dailybooks_store::in_memory().unwrap();
+        let results = vec![ok_result("纯文本", "txt")];
+        let (job, _) = offline_job(results.clone(), Quota {
+            used: 0,
+            limit: 10,
+            remaining: 10,
+            checked_at: "2026-12-27 09:00".to_string(),
+            ..Default::default()
+        });
+        let (out, _ok, _rest) = finish_job(&job, Some(&conn), &results);
+        assert_eq!(out[0]["cover"], "", "没有封皮就留空");
+        let entries = dailybooks_store::list_bookshelf(
+            &conn,
+            &dailybooks_store::BookshelfFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(entries[0].cover, "", "书架封皮留空，不编造");
+        let (_origin, cover) = catalog_row(&conn, "纯文本");
+        assert_eq!(cover, "", "书库封皮同样留空");
     }
 }

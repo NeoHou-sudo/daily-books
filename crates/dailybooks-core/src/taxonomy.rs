@@ -189,6 +189,14 @@ pub const MAX_WEIGHT: f64 = 0.46;
 /// 线上书库热门搜索词；白名单把每个词限制在它真正对应的分类里。
 pub const HOT_QUERIES: &[&str] = &["玄幻", "无限流", "悬疑", "官场", "历史", "商业"];
 
+/// 「全本 / 全集」栏目用的搜索词（v3.5 AC2）。
+///
+/// Z-Library 没有「完本」概念，这四个中文词 + 年份筛选是最接近的替代。
+pub const COMPLETE_QUERIES: &[&str] = &["全本", "全集", "套装", "完结"];
+
+/// 「全本」栏目预热时用的起始年份（实测 `yearFrom=2010` 能把 102 条压到 34 条）。
+pub const COMPLETE_YEAR_FROM: &str = "2010";
+
 /// 热门搜索词 -> 允许的分类（严格白名单）。
 pub const HOT_ALLOWED: &[(&str, &[&str])] = &[
     ("玄幻", &["男频网文"]),

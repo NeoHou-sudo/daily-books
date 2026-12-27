@@ -502,6 +502,12 @@ pub struct NewDownload {
     pub rating: f64,
     #[serde(default)]
     pub size: i64,
+    /// 作者（下载卡片带上，书架与推荐流复用）。
+    #[serde(default)]
+    pub author: String,
+    /// 封皮地址（搜索 / 书库卡片带过来；没有封皮时留空，不编造）。
+    #[serde(default)]
+    pub cover: String,
     #[serde(default)]
     pub error: String,
     /// Unix 秒；为 0 时自动填当前时间。
@@ -520,6 +526,8 @@ pub struct DownloadRecord {
     pub ext: String,
     pub rating: f64,
     pub size: i64,
+    pub author: String,
+    pub cover: String,
     pub error: String,
     pub created_at: f64,
 }
@@ -532,8 +540,9 @@ pub fn insert_download(conn: &Connection, item: &NewDownload) -> StoreResult<i64
         now_secs()
     };
     conn.execute(
-        "INSERT INTO downloads(job_id, title, ok, file, ext, rating, size, error, created_at) \
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO downloads(job_id, title, ok, file, ext, rating, size, author, cover, \
+         error, created_at) \
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             item.job_id,
             item.title,
@@ -542,6 +551,8 @@ pub fn insert_download(conn: &Connection, item: &NewDownload) -> StoreResult<i64
             item.ext,
             item.rating,
             item.size,
+            item.author,
+            item.cover,
             item.error,
             created_at
         ],
@@ -553,8 +564,8 @@ pub fn insert_download(conn: &Connection, item: &NewDownload) -> StoreResult<i64
 pub fn list_downloads(conn: &Connection, limit: i64) -> StoreResult<Vec<DownloadRecord>> {
     let limit = if limit <= 0 { 50 } else { limit.min(200) };
     let mut stmt = conn.prepare(
-        "SELECT id, job_id, title, ok, file, ext, rating, size, error, created_at \
-         FROM downloads ORDER BY id DESC LIMIT ?1",
+        "SELECT id, job_id, title, ok, file, ext, rating, size, author, cover, error, \
+         created_at FROM downloads ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit], |row| {
         Ok(DownloadRecord {
@@ -566,8 +577,10 @@ pub fn list_downloads(conn: &Connection, limit: i64) -> StoreResult<Vec<Download
             ext: row.get(5)?,
             rating: row.get(6)?,
             size: row.get(7)?,
-            error: row.get(8)?,
-            created_at: row.get(9)?,
+            author: row.get(8)?,
+            cover: row.get(9)?,
+            error: row.get(10)?,
+            created_at: row.get(11)?,
         })
     })?;
     let mut out = Vec::new();
@@ -871,5 +884,73 @@ mod tests {
         assert!(rows[1].ok);
         assert!(rows[1].created_at > 0.0);
         assert_eq!(list_downloads(&conn, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn downloads_carry_author_and_cover() {
+        let _home = temp_home();
+        let conn = crate::in_memory().unwrap();
+        let id = insert_download(
+            &conn,
+            &NewDownload {
+                job_id: "job-cover".into(),
+                title: "斗破苍穹".into(),
+                ok: true,
+                author: "天蚕土豆".into(),
+                cover: "https://img.example/a.jpg".into(),
+                file: "/tmp/斗破苍穹.epub".into(),
+                ext: "epub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = list_downloads(&conn, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].author, "天蚕土豆", "作者应写入并读回");
+        assert_eq!(
+            rows[0].cover,
+            "https://img.example/a.jpg",
+            "封皮应写入并读回"
+        );
+        // 没传作者 / 封皮时按空串读回，不报错。
+        insert_download(
+            &conn,
+            &NewDownload {
+                job_id: "job-plain".into(),
+                title: "无名书".into(),
+                ok: false,
+                error: "额度用完".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = list_downloads(&conn, 10).unwrap();
+        let plain = rows
+            .iter()
+            .find(|row| row.title == "无名书")
+            .expect("应能查到");
+        assert_eq!(plain.author, "", "未传作者应为空串");
+        assert_eq!(plain.cover, "", "未传封皮应为空串");
+    }
+
+    #[test]
+    fn downloads_author_cover_columns_are_backfilled_on_old_db() {
+        // 用「旧库」建表：只跑 v3 原始 SCHEMA（不含 author / cover 列），再走一遍迁移。
+        let _home = temp_home();
+        let conn = crate::in_memory().unwrap();
+        conn.execute_batch(dailybooks_core::schema::SCHEMA).unwrap();
+        dailybooks_core::schema::migrate(&conn).unwrap();
+        dailybooks_core::schema::init(&conn).unwrap();
+        for column in ["author", "cover"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = ?1",
+                    [column],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "downloads 应补上新列 {column}");
+        }
     }
 }

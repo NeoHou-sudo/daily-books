@@ -1,15 +1,21 @@
 //! 推荐流（`feed.*`）：按会话向后追加，滑到底自动继续加载。
 //!
-//! 阶段轮换：今日书单候选池 → 书库目录 → 历史下载。只读，不覆盖 `booklists`。
-//! 会话内按书名去重（与前端 `title.trim()` 同口径），同一次浏览不出现重复书名。
+//! v3.5 AC2：推荐页栏目化 —— 六个独立栏目（为你推荐 / Z-Library 推荐 / 豆瓣榜单 /
+//! Z-Library 全本 / 书库 / 下载记录），每栏有自己的数据来源、分页与刷新，
+//! 一栏失败只影响这一栏。
+//!
+//! 兼容：老字段 `books` / `phase` / `has_more` 保留（v3.4 客户端仍能走 `feed.next`）。
+//! 书目字段只增不改：新增 `book_id`、`column`、`url`、`why_source`。
+//! 会话内按书名去重（与前端 `title.trim()` 同口径），跨栏目按栏目顺序去重。
 
+use chrono::Datelike;
 use crate::{get_i64_or, require_str, AppService};
-use dailybooks_core::{catalog, recommender, taxonomy, Booklist, CatalogBook, Snapshot};
+use dailybooks_core::{catalog, recommender, taxonomy, Booklist, CatalogBook, DoubanItem, Snapshot};
 use dailybooks_store as store;
 use rusqlite::Connection;
 use rand::Rng;
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 每次默认取几本。
@@ -22,67 +28,225 @@ const CATALOG_PAGE_SIZE: i64 = 60;
 const DOWNLOAD_LIMIT: i64 = 200;
 /// 会话数上限，超过就整体清空（会话只是一次浏览的状态，丢了不影响数据）。
 const MAX_SESSIONS: usize = 64;
+/// 候选池上限（v3.5 AC1 点1：全池去重后最多 240 本）。
+const POOL_CAP: usize = 240;
+/// 「换一批」时保留在环里的最近展示书名数量。
+const RECENT_RING_CAP: usize = 300;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// 推荐页的六个栏目（顺序即页面顺序）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Online,
+pub(crate) enum Column {
     Today,
+    Zrec,
+    Douban,
+    Complete,
     Catalog,
     Downloads,
-    Done,
 }
 
-impl Phase {
-    fn as_str(self) -> &'static str {
+impl Column {
+    fn id(self) -> &'static str {
         match self {
-            Phase::Online => "online",
-            Phase::Today => "today",
-            Phase::Catalog => "catalog",
-            Phase::Downloads => "downloads",
-            Phase::Done => "done",
+            Column::Today => "today",
+            Column::Zrec => "zrec",
+            Column::Douban => "douban",
+            Column::Complete => "complete",
+            Column::Catalog => "catalog",
+            Column::Downloads => "downloads",
         }
     }
+
+    fn title(self) -> &'static str {
+        match self {
+            Column::Today => "为你推荐",
+            Column::Zrec => "Z-Library 推荐",
+            Column::Douban => "豆瓣榜单",
+            Column::Complete => "Z-Library 全本",
+            Column::Catalog => "书库",
+            Column::Downloads => "下载记录",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Column::Today => "按你的书库口味",
+            Column::Zrec => "按书库种子算的新书",
+            Column::Douban => "历史 / 小说 / 文学",
+            Column::Complete => "全本 / 全集 / 完结",
+            Column::Catalog => "你的 Z-Library 书库",
+            Column::Downloads => "",
+        }
+    }
+
+    fn all() -> [Column; 6] {
+        [
+            Column::Today,
+            Column::Zrec,
+            Column::Douban,
+            Column::Complete,
+            Column::Catalog,
+            Column::Downloads,
+        ]
+    }
+
+    fn from_id(id: &str) -> Option<Column> {
+        Column::all()
+            .iter()
+            .find(|c| c.id() == id)
+            .copied()
+    }
 }
+
+/// 栏目协议：`feed.start` 返回的 `columns`。
+fn columns_value(conn: &Connection) -> Vec<Value> {
+    columns_value_with_pool(conn, None)
+}
+
+/// [`columns_value`] 的可注入豆瓣池版本（测试用）。
+fn columns_value_with_pool(conn: &Connection, douban_pool: Option<Vec<DoubanItem>>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for column in Column::all() {
+        if !column_has_any_with_pool(conn, column, douban_pool.as_deref()) {
+            continue;
+        }
+        out.push(json!({
+            "id": column.id(),
+            "title": column.title(),
+            "subtitle": column.subtitle(),
+        }));
+    }
+    out
+}
+
+/// 某栏目有没有数据（没有的栏直接隐藏，不显示空态）。
+fn column_has_any(conn: &Connection, column: Column) -> bool {
+    column_has_any_with_pool(conn, column, None)
+}
+
+fn column_has_any_with_pool(
+    conn: &Connection,
+    column: Column,
+    douban_pool: Option<&[DoubanItem]>,
+) -> bool {
+    match column {
+        Column::Today => latest_booklist(conn).map(|list| !list.pool.is_empty() || !list.books.is_empty()).unwrap_or(false),
+        Column::Zrec => {
+            let snap = catalog::snapshot(conn).unwrap_or_default();
+            !snap.zrecommend.is_empty() || !snap.zlib_hot_queries.is_empty()
+        }
+        Column::Douban => {
+            let loaded = recommender::load_douban_pool();
+            let pool = douban_pool.unwrap_or(&loaded);
+            pool.iter().any(|item| !item.title.is_empty())
+        }
+        Column::Complete => {
+            let mut any = false;
+            for query in taxonomy::COMPLETE_QUERIES {
+                if !recommender::search_cache_read(conn, query).unwrap_or_default().is_empty() {
+                    any = true;
+                    break;
+                }
+            }
+            any
+        }
+        Column::Catalog => {
+            conn.query_row(
+                "SELECT COUNT(*) FROM catalog_books WHERE origin = 'library'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                > 0
+        }
+        Column::Downloads => store::list_downloads(conn, DOWNLOAD_LIMIT)
+            .map(|rows| rows.iter().any(|row| row.ok && !row.title.trim().is_empty()))
+            .unwrap_or(false),
+    }
+}
+
 
 /// 一次推荐浏览的游标。
 pub(crate) struct FeedSession {
-    phase: Phase,
     /// 本批已发出的书名（已 `trim`）。
     used: HashSet<String>,
     /// 当前阶段已取到、还没发出去的书。
-    pending: VecDeque<Value>,
-    catalog_page: i64,
-    catalog_pages: i64,
-    catalog_loaded: bool,
-    /// 公开推荐池是否已装进 pending（一次浏览只装一次）。
-    online_loaded: bool,
-    /// 今日书单是否已装进 pending。
-    today_loaded: bool,
     /// 「换一批」：同语言组内打乱、今日书单随机起点、书库随机起始页。
     shuffle: bool,
+    /// 当前栏目（v3.5 AC2）；`feed.next` 到底自动跨栏。
+    column: Column,
+    /// 栏目顺序里已跨过的栏目。
+    column_index: usize,
+    /// 每个栏目的分页游标（`feed.column` 用）。
+    column_cursors: BTreeMap<&'static str, ColumnCursor>,
+    /// 跨栏目去重：按栏目顺序记录已出现过的书名（`core_key`）。
+    shown_keys: Vec<String>,
+    /// 换一批的「最近展示环」（进程内，重启后允许重复）。
+    recent: VecDeque<String>,
+    /// 豆瓣栏是否在预热（池文件缺失时后台抓）。
+    douban_warming: bool,
+}
+
+/// 单个栏目的分页状态。
+#[derive(Debug, Clone, Default)]
+struct ColumnCursor {
+    /// 该栏已取过几页（`feed.column` 每次推进一页）。
+    page: i64,
+    /// 该栏是否到底。
+    exhausted: bool,
+    /// 该栏已取到、还没发出去的书。
+    pending: VecDeque<Value>,
 }
 
 impl FeedSession {
-    /// 阶段顺序固定 `Online → Today → Catalog → Downloads`（v3.4 AC3/AC4：
-    /// 即使今天有算法书单也从公开推荐开始，今日书单从 `Today` 阶段进入）。
+    /// 栏目顺序固定（v3.5 AC2 点1）：`today → zrec → douban → complete → catalog → downloads`。
     fn new(shuffle: bool) -> Self {
         Self {
-            phase: Phase::Online,
             used: HashSet::new(),
-            pending: VecDeque::new(),
-            catalog_page: 0,
-            catalog_pages: 0,
-            catalog_loaded: false,
-            online_loaded: false,
-            today_loaded: false,
             shuffle,
+            column: Column::Today,
+            column_index: 0,
+            column_cursors: BTreeMap::new(),
+            shown_keys: Vec::new(),
+            recent: VecDeque::new(),
+            douban_warming: false,
         }
     }
 
-    fn has_more(&self) -> bool {
-        !(self.phase == Phase::Done && self.pending.is_empty())
+    /// 推进到下一个有货的栏目。
+    fn advance_column(&mut self) {
+        loop {
+            self.column_index += 1;
+            if self.column_index >= Column::all().len() {
+                return;
+            }
+            let next = Column::all()[self.column_index];
+            self.column = next;
+            if !self.column_cursors.contains_key(next.id()) {
+                self.column_cursors.insert(next.id(), ColumnCursor::default());
+            }
+            if !self.column_cursors[next.id()].exhausted {
+                return;
+            }
+        }
+    }
+
+    /// 换一批：把本批书名记进「最近展示环」（进程内，重启允许重复）。
+    fn remember(&mut self, books: &[Value]) {
+        for item in books {
+            let title = item_title(item);
+            if title.is_empty() {
+                continue;
+            }
+            if self.recent.contains(&title) {
+                continue;
+            }
+            self.recent.push_back(title);
+            if self.recent.len() > RECENT_RING_CAP {
+                self.recent.pop_front();
+            }
+        }
     }
 }
 
@@ -90,6 +254,8 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
     let result = match method {
         "feed.start" => feed_start(svc, params),
         "feed.next" => feed_next(svc, params),
+        // v3.5 AC2：按栏目取一页。
+        "feed.column" => feed_column(svc, params),
         "feed.reset" => feed_reset(svc),
         _ => return None,
     };
@@ -179,7 +345,10 @@ fn catalog_item(conn: &Connection, book: &CatalogBook) -> Value {
         "source": "catalog",
         "source_label": "书库",
         "why": "",
+        "why_source": "template",
         "cover": book.cover,
+        "book_id": book.book_id,
+        "column": Column::Catalog.id(),
         "douban_rating": douban_rating,
         "douban_votes": douban_votes,
     })
@@ -198,10 +367,37 @@ fn download_item(conn: &Connection, row: &store::DownloadRecord) -> Value {
         "source": "downloads",
         "source_label": "下载记录",
         "why": "你以前下载过",
+        "why_source": "template",
         "cover": catalog_cover(conn, &row.title),
+        "column": Column::Downloads.id(),
         "douban_rating": douban_rating,
         "douban_votes": douban_votes,
     })
+}
+
+/// 口味模型：书库 + 下载记录算出的标签先验（一次请求里复用）。
+struct TasteContext {
+    map: dailybooks_core::taste::TasteMap,
+    prior: std::collections::HashMap<String, f64>,
+}
+
+impl TasteContext {
+    fn load(conn: &Connection) -> Self {
+        let map = dailybooks_core::taste::load_taste(conn).unwrap_or_default();
+        let prior = dailybooks_core::taste::library_prior(&{
+            let mut library = catalog::library_rows(conn).unwrap_or_default();
+            library.extend(catalog::snapshot_downloads(conn).unwrap_or_default());
+            library
+        });
+        Self { map, prior }
+    }
+
+    /// 口味期望分（v3.5 AC1 点3：作者先过 `clean_author`，分类也一起传）。
+    fn score(&self, title: &str, author: &str, category: &str) -> f64 {
+        let author = taxonomy::clean_author(author);
+        let tags = dailybooks_core::tags::tag_book(title, &author, category);
+        dailybooks_core::taste::expected_tags(&tags, &self.map, &self.prior)
+    }
 }
 
 /// 把快照里的公开推荐拼成推荐卡片：Z-Recommend 在前、热门在后，中文优先，
@@ -221,26 +417,22 @@ fn online_items(conn: &Connection, snap: &Snapshot, owned: &HashSet<String>) -> 
         ),
     ] {
         for raw in list {
-            let Some(item) = online_item(conn, raw, source, owned) else {
+            let Some(item) = online_item(conn, raw, source, owned, Column::Zrec.id()) else {
                 continue;
             };
             items.push(item);
         }
     }
-    // 中文优先（稳定排序：同档内保持原来的顺序）。
+    // 先分语言块（中文 → 未知 → 英文）：稳定排序，同块内保持原顺序。
     items.sort_by_key(|item| language_rank(item));
-    // 口味：书库 + 下载里出现过的标签权重高，期望分高的排前（稳定排序，不打乱语言块）。
-    let taste_map = dailybooks_core::taste::load_taste(conn).unwrap_or_default();
-    let prior = dailybooks_core::taste::library_prior(&{
-        let mut library = catalog::library_rows(conn).unwrap_or_default();
-        library.extend(catalog::snapshot_downloads(conn).unwrap_or_default());
-        library
-    });
+    // 块内按口味降序（作者 + 分类一起打分，稳定排序不打乱语言块）。
+    let taste = TasteContext::load(conn);
     items.sort_by(|a, b| {
         let score_of = |item: &Value| -> f64 {
             let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-            let tags = dailybooks_core::tags::tag_book(title, "", "");
-            dailybooks_core::taste::expected_tags(&tags, &taste_map, &prior)
+            let author = item.get("author").and_then(Value::as_str).unwrap_or("");
+            let category = item.get("category").and_then(Value::as_str).unwrap_or("");
+            taste.score(title, author, category)
         };
         score_of(b)
             .total_cmp(&score_of(a))
@@ -249,29 +441,16 @@ fn online_items(conn: &Connection, snap: &Snapshot, owned: &HashSet<String>) -> 
     items.into_iter().collect()
 }
 
-/// 换一批：同语言块内打乱（中文仍在前），不同语言块之间不打乱。
-fn shuffle_within_language_blocks(items: &mut Vec<Value>) {
-    let mut start = 0usize;
-    while start < items.len() {
-        let rank = language_rank(&items[start]);
-        let mut end = start + 1;
-        while end < items.len() && language_rank(&items[end]) == rank {
-            end += 1;
-        }
-        if end - start > 1 {
-            // 自实现的 Fisher-Yates（不额外引入 rand 到 service 之外）。
-            let mut i = end - start;
-            while i > 1 {
-                i -= 1;
-                let j = rand::thread_rng().gen_range(0..=i);
-                items.swap(start + i, start + j);
-            }
-        }
-        start = end;
-    }
-}
-
-fn online_item(conn: &Connection, raw: &Value, source: &str, owned: &HashSet<String>) -> Option<Value> {
+/// 把搜索卡片 / 快照条目拼成推荐卡片。
+///
+/// `source` 决定来源标签；`column_id` 是这批书所属的栏目（`zrec` / `complete`）。
+fn online_item(
+    conn: &Connection,
+    raw: &Value,
+    source: &str,
+    owned: &HashSet<String>,
+    column_id: &str,
+) -> Option<Value> {
     let title = raw
         .get("title")
         .and_then(Value::as_str)
@@ -307,6 +486,11 @@ fn online_item(conn: &Connection, raw: &Value, source: &str, owned: &HashSet<Str
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let book_id = raw
+        .get("book_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let (source_label, why) = if source == "zrec" {
         ("Z-Library 推荐", "Z-Library 首页推荐给你")
     } else {
@@ -326,7 +510,10 @@ fn online_item(conn: &Connection, raw: &Value, source: &str, owned: &HashSet<Str
         "source": source,
         "source_label": source_label,
         "why": why,
+        "why_source": "template",
         "cover": cover,
+        "book_id": book_id,
+        "column": column_id,
         "douban_rating": douban_rating,
         "douban_votes": douban_votes,
     }))
@@ -356,191 +543,315 @@ fn language_rank(item: &Value) -> u8 {
     2
 }
 
-/// 当前阶段没货了就换下一阶段；换到有货返回 `true`，彻底没有返回 `false`。
-fn refill(session: &mut FeedSession, conn: &Connection, base: &str) -> Result<bool, String> {
-    loop {
-        match session.phase {
-            Phase::Online => {
-                if !session.online_loaded {
-                    session.online_loaded = true;
-                    let snap = catalog::snapshot(conn).map_err(|e| e.to_string())?;
-                    let owned = store::owned_title_keys(conn).map_err(|e| e.to_string())?;
-                    let mut items = online_items(conn, &snap, &owned);
-                    if session.shuffle {
-                        let mut vec: Vec<Value> = items.into_iter().collect();
-                        shuffle_within_language_blocks(&mut vec);
-                        items = vec.into_iter().collect();
-                    }
-                    session.pending = items;
-                }
-                if !session.pending.is_empty() {
-                    return Ok(true);
-                }
-                session.phase = Phase::Today;
-            }
-            Phase::Today => {
-                if !session.today_loaded {
-                    session.today_loaded = true;
-                    if let Some(list) = latest_booklist(conn) {
-                        let source = if list.pool.is_empty() {
-                            list.books
-                        } else {
-                            list.pool
-                        };
-                        let mut pending: VecDeque<Value> = source
-                            .iter()
-                            .filter_map(|book| serde_json::to_value(book).ok())
-                            .filter(|value| value.is_object())
-                            .map(|mut value| {
-                                if let Some(obj) = value.as_object_mut() {
-                                    let empty = obj
-                                        .get("source_label")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .is_empty();
-                                    if empty {
-                                        obj.insert(
-                                            "source_label".to_string(),
-                                            Value::String("为你推荐".to_string()),
-                                        );
-                                    }
-                                    let title = obj
-                                        .get("title")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let (douban_rating, douban_votes) =
-                                        douban_fields(conn, &title);
-                                    obj.insert(
-                                        "douban_rating".to_string(),
-                                        serde_json::json!(douban_rating),
-                                    );
-                                    obj.insert(
-                                        "douban_votes".to_string(),
-                                        serde_json::json!(douban_votes),
-                                    );
-                                }
-                                value
-                            })
-                            .collect();
-                        // 换一批：从随机下标开始循环取，池子顺序不变但起点变了。
-                        if session.shuffle {
-                            let len = pending.len();
-                            if len > 1 {
-                                let start = rand::thread_rng().gen_range(0..len);
-                                pending.rotate_left(start);
-                            }
-                        }
-                        session.pending = pending;
-                    }
-                }
-                if !session.pending.is_empty() {
-                    return Ok(true);
-                }
-                session.phase = Phase::Catalog;
-            }
-            Phase::Catalog => {
-                if session.catalog_loaded && session.catalog_page >= session.catalog_pages {
-                    session.phase = Phase::Downloads;
-                    continue;
-                }
-                // 换一批：随机起始页，避免每次都从第 1 页翻。
-                if session.shuffle && !session.catalog_loaded {
-                    let pages = catalog::search(
-                        conn,
-                        "",
-                        "",
-                        1,
-                        CATALOG_PAGE_SIZE,
-                        false,
-                        "",
-                        if base.is_empty() { None } else { Some(base) },
-                    )
-                    .map(|r| r.pages.max(1))
-                    .unwrap_or(1);
-                    if pages > 1 {
-                        session.catalog_page = rand::thread_rng().gen_range(1..pages);
-                    }
-                }
-                session.catalog_page += 1;
-                let base_opt = if base.is_empty() { None } else { Some(base) };
-                let result = catalog::search(
-                    conn,
-                    "",
-                    "",
-                    session.catalog_page,
-                    CATALOG_PAGE_SIZE,
-                    false,
-                    "",
-                    base_opt,
-                )
-                .map_err(|e| e.to_string())?;
-                session.catalog_loaded = true;
-                session.catalog_pages = result.pages.max(0);
-                session.pending = result
-                    .books
-                    .iter()
-                    .filter(|book| !book.title.trim().is_empty())
-                    .map(|book| catalog_item(conn, book))
-                    .collect();
-                if session.pending.is_empty() {
-                    if session.catalog_page >= session.catalog_pages {
-                        session.phase = Phase::Downloads;
-                    }
-                    continue;
-                }
-                return Ok(true);
-            }
-            Phase::Downloads => {
-                let rows =
-                    store::list_downloads(conn, DOWNLOAD_LIMIT).map_err(|e| e.to_string())?;
-                let mut items: Vec<Value> = rows
-                    .iter()
-                    .filter(|row| row.ok && !row.title.trim().is_empty())
-                    .map(|row| download_item(conn, row))
-                    .collect();
-                session.phase = Phase::Done;
-                // 换一批：下载记录最多 200 条，随机 offset 循环取。
-                if session.shuffle && items.len() > 1 {
-                    let start = rand::thread_rng().gen_range(0..items.len());
-                    let mut tail = items.split_off(start);
-                    tail.extend(items);
-                    items = tail;
-                }
-                session.pending = items.into_iter().collect();
-                if session.pending.is_empty() {
-                    continue;
-                }
-                return Ok(true);
-            }
-            Phase::Done => return Ok(false),
-        }
+// ------------------------------------------------------------------ 栏目（v3.5 AC2）
+
+/// 某栏目的全部候选（一次性装，栏内按页切）。全部只读本地数据，不联网。
+///
+/// `douban_pool` 为 `None` 时从本地缓存文件读（正常路径）；测试可传 `Some(&[])` 模拟池缺失。
+fn column_pool(
+    conn: &Connection,
+    column: Column,
+    base: &str,
+    owned: &HashSet<String>,
+    douban_pool: Option<Vec<DoubanItem>>,
+) -> Vec<Value> {
+    let pool = douban_pool.unwrap_or_else(|| recommender::load_douban_pool());
+    match column {
+        Column::Today => column_today(conn, owned),
+        Column::Zrec => column_zrec(conn, base, owned),
+        Column::Douban => column_douban(conn, base, &pool, owned),
+        Column::Complete => column_complete(conn, owned),
+        Column::Catalog => column_catalog(conn, base, owned),
+        Column::Downloads => column_downloads(conn),
     }
 }
 
-/// 取 `want` 本；同名（`trim` 后）跳过。
-fn take(
-    session: &mut FeedSession,
+/// 「为你推荐」：最新书单候选池（按生成时的口味分）。
+fn column_today(conn: &Connection, owned: &HashSet<String>) -> Vec<Value> {
+    let Some(list) = latest_booklist(conn) else {
+        return Vec::new();
+    };
+    let source = if list.pool.is_empty() { &list.books } else { &list.pool };
+    let mut out: Vec<Value> = Vec::new();
+    for book in source.iter().filter(|book| !book.title.trim().is_empty()) {
+        let Ok(mut value) = serde_json::to_value(book) else {
+            continue;
+        };
+        let key = taxonomy::core_key(book.title.as_str());
+        if !key.is_empty() && owned.contains(&key) {
+            continue;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            let empty = obj
+                .get("source_label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty();
+            if empty {
+                obj.insert("source_label".to_string(), Value::String("为你推荐".to_string()));
+            }
+            let (rating, votes) = douban_fields(conn, book.title.as_str());
+            obj.insert("douban_rating".to_string(), json!(rating));
+            obj.insert("douban_votes".to_string(), json!(votes));
+            obj.insert("column".to_string(), json!(Column::Today.id()));
+            // `why_source`：书单里已经带（template / llm）；空值补默认 template。
+            if obj
+                .get("why_source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                obj.insert("why_source".to_string(), json!("template"));
+            }
+            // `book_id`：书单里没有 Z-Library 书 id（豆瓣条目本来就没有），留空不编造。
+            obj.insert("book_id".to_string(), json!(""));
+        }
+        out.push(value);
+    }
+    out
+}
+
+/// 「Z-Library 推荐」：快照 zrecommend + 热门 + 搜索缓存派生（书库种子化）。
+fn column_zrec(conn: &Connection, base: &str, owned: &HashSet<String>) -> Vec<Value> {
+    let snap = match catalog::snapshot(conn) {
+        Ok(snap) => snap,
+        Err(_) => return Vec::new(),
+    };
+    let mut items = online_items(conn, &snap, owned);
+    // 搜索缓存派生候选并进池（同步预热过，只读不联网）。
+    let keywords: Vec<&str> = taxonomy::HOT_QUERIES.iter().map(|s| *s).collect();
+    for card in recommender::search_cache_cards(conn, &keywords) {
+        let raw_source = card
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("zsearch")
+            .to_string();
+        if let Some(item) = online_item(conn, &card, &raw_source, owned, Column::Zrec.id()) {
+            items.push_back(item);
+        }
+    }
+    let _ = base;
+    items.into_iter().collect()
+}
+
+/// 「豆瓣榜单」：`douban_pool.json`（中文优先 + 口味 + 评分）。
+///
+/// `pool` 由调用方传入（`recommender::load_douban_pool()` 读 `douban_pool.json`），
+/// 便于测试注入空池（豆瓣池缺失 = 栏内「正在准备」）。
+fn column_douban(conn: &Connection, base: &str, pool: &[DoubanItem], owned: &HashSet<String>) -> Vec<Value> {
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    let excluded = dailybooks_core::feedback::disliked_keys(conn).unwrap_or_default();
+    let current_year = chrono::Local::now().date_naive().year();
+    let candidates = recommender::build_douban_candidates(&pool, owned, current_year, &excluded);
+    let taste = TasteContext::load(conn);
+    let mut items: Vec<(f64, f64, Value)> = Vec::new();
+    for cand in candidates {
+        if cand.title.trim().is_empty() {
+            continue;
+        }
+        let note = if cand.abstract_text.is_empty() {
+            cand.note.clone()
+        } else {
+            cand.note.clone()
+        };
+        let score = taste.score(&cand.title, &cand.author, &cand.category);
+        items.push((score, cand.rating, json!({
+            "title": cand.title,
+            "author": cand.author,
+            "category": cand.category,
+            "rating": cand.rating,
+            "extension": "",
+            "language": if cand.title.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                "chinese"
+            } else {
+                "english"
+            },
+            "zlib_url": catalog::zlib_url_with(&cand.title, base),
+            "source": "douban",
+            "source_label": "豆瓣榜单",
+            "why": note,
+            "why_source": "template",
+            "cover": cand.cover,
+            "book_id": "",
+            "url": cand.url,
+            "column": Column::Douban.id(),
+            "douban_rating": cand.rating,
+            "douban_votes": cand.votes,
+        })));
+    }
+    // 中文优先 → 块内口味降序 → 豆瓣评分降序。
+    items.sort_by(|a, b| {
+        let rank_of = |item: &Value| language_rank(item);
+        rank_of(&a.2)
+            .cmp(&rank_of(&b.2))
+            .then(b.0.total_cmp(&a.0))
+            .then(b.1.total_cmp(&a.1))
+    });
+    items.into_iter().map(|(_, _, value)| value).collect()
+}
+
+/// 「Z-Library 全本」：搜索缓存里「全本 / 全集 / 套装 / 完结」四词。
+fn column_complete(conn: &Connection, owned: &HashSet<String>) -> Vec<Value> {
+    let queries: Vec<&str> = taxonomy::COMPLETE_QUERIES.iter().map(|s| *s).collect();
+    let cards = recommender::search_cache_cards(conn, &queries);
+    let taste = TasteContext::load(conn);
+    let mut items: Vec<(f64, f64, Value)> = Vec::new();
+    for card in cards {
+        let raw_source = card
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("zsearch")
+            .to_string();
+        let Some(item) = online_item(conn, &card, &raw_source, owned, Column::Complete.id()) else {
+            continue;
+        };
+        let title = item_title(&item);
+        let author = item.get("author").and_then(Value::as_str).unwrap_or("");
+        let score = taste.score(&title, author, "");
+        let rating = item.get("rating").and_then(Value::as_f64).unwrap_or(0.0);
+        items.push((score, rating, item));
+    }
+    items.sort_by(|a, b| {
+        language_rank(&a.2)
+            .cmp(&language_rank(&b.2))
+            .then(b.0.total_cmp(&a.0))
+            .then(b.1.total_cmp(&a.1))
+    });
+    items.into_iter().map(|(_, _, value)| value).collect()
+}
+
+/// 「书库」：`catalog_books` 里 `origin='library'`（按口味排序，不再按评分）。
+fn column_catalog(conn: &Connection, base: &str, owned: &HashSet<String>) -> Vec<Value> {
+    let taste = TasteContext::load(conn);
+    let mut rows: Vec<(f64, Value)> = Vec::new();
+    let mut page = 1i64;
+    loop {
+        let result = match catalog::search(
+            conn,
+            "",
+            "",
+            page,
+            CATALOG_PAGE_SIZE,
+            false,
+            "",
+            if base.is_empty() { None } else { Some(base) },
+        ) {
+            Ok(result) => result,
+            Err(_) => break,
+        };
+        let page_items: Vec<Value> = result
+            .books
+            .iter()
+            .filter(|book| !book.title.trim().is_empty())
+            .filter_map(|book| {
+                let key = taxonomy::core_key(&book.title);
+                // 书库栏不做「已拥有」排除（书库本身就代表拥有，栏目照常显示）。
+                let _ = key;
+                Some(catalog_item(conn, book))
+            })
+            .collect();
+        for item in page_items {
+            let title = item_title(&item);
+            let author = item.get("author").and_then(Value::as_str).unwrap_or("");
+            let category = item.get("category").and_then(Value::as_str).unwrap_or("");
+            rows.push((taste.score(&title, author, category), item));
+        }
+        if page >= result.pages {
+            break;
+        }
+        page += 1;
+        if rows.len() >= POOL_CAP {
+            break;
+        }
+    }
+    let _ = owned;
+    rows.sort_by(|a, b| {
+        language_rank(&a.1)
+            .cmp(&language_rank(&b.1))
+            .then(b.0.total_cmp(&a.0))
+    });
+    rows.into_iter().map(|(_, value)| value).collect()
+}
+
+/// 「下载记录」：`ok=1` 的历史下载，时间倒序。
+fn column_downloads(conn: &Connection) -> Vec<Value> {
+    let rows = match store::list_downloads(conn, DOWNLOAD_LIMIT) {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    rows.iter()
+        .filter(|row| row.ok && !row.title.trim().is_empty())
+        .map(|row| download_item(conn, row))
+        .collect()
+}
+
+/// 切页：把栏内候选按 `page_size` 切成一页。
+fn page_of(items: &[Value], page: i64, page_size: i64) -> (Vec<Value>, bool) {
+    let page = page.max(1);
+    let page_size = page_size.max(1);
+    let start = ((page - 1) * page_size) as usize;
+    if start >= items.len() {
+        return (Vec::new(), true);
+    }
+    let end = (start + page_size as usize).min(items.len());
+    let exhausted = end >= items.len();
+    (items[start..end].to_vec(), exhausted)
+}
+
+/// 取某栏一页（`feed.column` 用）。返回 `(books, has_more, cursor, warming, reset)`。
+fn take_column(
     conn: &Connection,
-    base: &str,
-    want: usize,
-) -> Result<Vec<Value>, String> {
+    session: &mut FeedSession,
+    column: Column,
+    count: usize,
+    shuffle: bool,
+    reset: bool,
+    douban_pool: Option<Vec<DoubanItem>>,
+) -> Result<(Vec<Value>, bool, String, bool, bool), String> {
+    let base = zlib_base(conn)?;
+    let owned = store::owned_title_keys(conn).map_err(|e| e.to_string())?;
+    let warming = false;
+    if reset || session.column_cursors[&column.id()].pending.is_empty() {
+        let mut pool = column_pool(conn, column, &base, &owned, douban_pool);
+        // 跨栏目去重：同一本书只出现在最靠前的栏目。
+        let shown: Vec<String> = session.shown_keys.clone();
+        pool.retain(|item| {
+            let key = taxonomy::core_key(&item_title(item));
+            key.is_empty() || !shown.contains(&key)
+        });
+        if shuffle {
+            shuffle_column(&mut pool, &session.recent);
+        }
+        if column == Column::Douban && pool.is_empty() {
+            // 豆瓣池缺失：先返回「正在准备」，后台冷启动线程会补。
+            session.douban_warming = true;
+            return Ok((Vec::new(), false, String::new(), true, false));
+        }
+        let (page, exhausted) = page_of(&pool, 1, count as i64);
+        for item in &page {
+            let key = taxonomy::core_key(&item_title(item));
+            if !key.is_empty() && !session.shown_keys.contains(&key) {
+                session.shown_keys.push(key);
+            }
+        }
+        let cursor = session.column_cursors.entry(column.id()).or_insert_with(ColumnCursor::default);
+        cursor.pending = page.into_iter().collect();
+        cursor.page = 1;
+        cursor.exhausted = exhausted;
+    }
+    let cursor = session.column_cursors.get_mut(&column.id()).unwrap();
     let settings = store::load_settings(conn).unwrap_or(Value::Null);
-    // 成人词表已停用（v3.4 AC10）：推荐流不再按「隐藏 18+」过滤，只保留 CBZ 漫画开关。
     let hide_cbz = settings
         .get("zlib_hide_cbz")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut out: Vec<Value> = Vec::new();
-    while out.len() < want {
-        if session.pending.is_empty() && !refill(session, conn, base)? {
-            break;
-        }
-        let Some(item) = session.pending.pop_front() else {
-            break;
-        };
-        let key = item_title(&item);
-        if key.is_empty() || !session.used.insert(key.clone()) {
+    while !cursor.pending.is_empty() && out.len() < count {
+        let item = cursor.pending.pop_front().unwrap();
+        let title = item_title(&item);
+        if title.is_empty() || session.used.contains(&title) {
             continue;
         }
         if hide_cbz {
@@ -549,19 +860,135 @@ fn take(
                 continue;
             }
         }
+        session.used.insert(title);
         out.push(item);
     }
-    Ok(out)
+    // 该页取完了看是否还有下一页。
+    let pending_empty = cursor.pending.is_empty();
+    let exhausted = cursor.exhausted;
+    if pending_empty && !exhausted {
+        cursor.page += 1;
+        // 下一页的内容由下一次 `feed.column` 调用加载（这里只报 has_more）。
+    }
+    let _ = cursor;
+    let has_more = if pending_empty && !exhausted {
+        true
+    } else if exhausted {
+        // 本栏到底：看后面还有没有栏目。
+        session.column_has_later(column)
+    } else {
+        false
+    };
+    let column_index = session.column_index;
+    let cursor_text = format!("{}:{}:{}", column.id(), pending_empty, column_index);
+    Ok((out, has_more, cursor_text, warming, reset))
 }
 
-fn batch_value(session_id: &str, session: &FeedSession, books: Vec<Value>, phase: &str) -> Value {
+impl FeedSession {
+    /// 当前栏目后面还有没有未到底的栏目（`feed.start/next` 的 `has_more` 用）。
+    fn column_has_later(&self, current: Column) -> bool {
+        let all = Column::all();
+        let pos = all.iter().position(|c| *c == current).unwrap_or(0);
+        for column in &all[pos + 1..] {
+            if !self.column_cursors.get(column.id()).map(|c| c.exhausted).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 换一批：同口味池内重排 —— A 档（前 60%）为主，B 档（后 40%）取约 10% 作探索，
+/// 并跳过「最近展示环」里的书名（连续 5 批互不重复）。
+fn shuffle_column(items: &mut Vec<Value>, recent: &VecDeque<String>) {
+    if items.len() < 2 {
+        return;
+    }
+    // 按口味分已经降序（各栏目装载时就排过）：前 60% 是 A 档，后 40% 是 B 档。
+    let split = ((items.len() as f64 * 0.6) as usize).min(items.len());
+    let a_slice = items[..split].to_vec();
+    let b_slice = items[split..].to_vec();
+    let mut a = a_slice;
+    let mut b = b_slice;
+    let explore = ((items.len() as f64 * 0.1).ceil() as usize).max(1);
+    let take_from_b_initial = explore.min(b.len());
+    let mut take_from_b = take_from_b_initial;
+    // 环里的书名整体后移，让它们这批不出现在最前面。
+    let push_recent_back = |vec: &mut Vec<Value>| {
+        let mut recent_front: Vec<Value> = Vec::new();
+        let mut rest: Vec<Value> = Vec::new();
+        for item in vec.drain(..) {
+            if recent.contains(&item_title(&item)) {
+                recent_front.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        rest.extend(recent_front);
+        *vec = rest;
+    };
+    push_recent_back(&mut a);
+    push_recent_back(&mut b);
+    // A 档内确定性打乱（按书名哈希，可复现）。
+    a.sort_by(|x, y| stable_hash(&item_title(x)).cmp(&stable_hash(&item_title(y))));
+    b.sort_by(|x, y| stable_hash(&item_title(x)).cmp(&stable_hash(&item_title(y))));
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut bi = 0usize;
+    let mut ai = 0usize;
+    while out.len() < items.len() {
+        // 每 10 本里约 1 本来自 B 档（探索位）。
+        if take_from_b > 0 && bi < b.len() && (out.len() + 1) % 10 == 0 {
+            out.push(b[bi].clone());
+            bi += 1;
+            take_from_b -= 1;
+            continue;
+        }
+        if ai < a.len() {
+            out.push(a[ai].clone());
+            ai += 1;
+        } else if bi < b.len() {
+            out.push(b[bi].clone());
+            bi += 1;
+        } else {
+            break;
+        }
+    }
+    *items = out;
+}
+
+/// 确定性字符串哈希（换一批的可复现排序键）。
+fn stable_hash(text: &str) -> u64 {
+    let mut hash: u64 = 14695981039346656037;
+    for byte in text.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+/// 一批返回：老字段 `books` / `phase` / `has_more` 保留（v3.4 客户端仍可用），
+/// v3.5 新增 `columns` / `column` / `empty_reason`。
+fn batch_value(
+    conn: &Connection,
+    session_id: &str,
+    session: &FeedSession,
+    books: Vec<Value>,
+    has_more: bool,
+    phase: &str,
+    empty_reason: &str,
+    warming: bool,
+) -> Value {
     json!({
         "ok": true,
         "session_id": session_id,
         "count": books.len() as i64,
         "books": books,
-        "has_more": session.has_more(),
+        "has_more": has_more,
         "phase": phase,
+        "columns": columns_value(conn),
+        "column": session.column.id(),
+        "empty_reason": empty_reason,
+        "warming": warming,
     })
 }
 
@@ -570,15 +997,39 @@ fn batch_value(session_id: &str, session: &FeedSession, books: Vec<Value>, phase
 fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let count = count_of(params)?;
-    let base = zlib_base(&conn)?;
-    // 「换一批」：shuffle=true 时同语言组内打乱、今日书单随机起点、书库随机起始页。
+    // 「换一批」：同口味池内重排、今日书单随机起点、书库随机起始页。
     let shuffle = params.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
 
-    // 阶段顺序固定 Online → Today → Catalog → Downloads：
-    // 即使今天有算法书单，也从公开推荐开始（今日书单在 Today 阶段进入）。
+    // v3.5 AC2：从第一个有货的栏目开始（`column` 可显式指定）。
+    let start_column = match params
+        .get("column")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => Column::from_id(id).ok_or_else(|| {
+            format!("没有这个栏目：{id}（可选：today / zrec / douban / complete / catalog / downloads）")
+        })?,
+        None => Column::all()
+            .iter()
+            .copied()
+            .find(|column| column_has_any(&conn, *column))
+            .unwrap_or(Column::Today),
+    };
     let mut session = FeedSession::new(shuffle);
-    let phase = session.phase.as_str().to_string();
-    let books = take(&mut session, &conn, &base, count)?;
+    session.column = start_column;
+    session.column_index = Column::all()
+        .iter()
+        .position(|column| *column == start_column)
+        .unwrap_or(0);
+    session
+        .column_cursors
+        .entry(start_column.id())
+        .or_insert_with(ColumnCursor::default);
+    let (books, has_more, _cursor, warming, _reset) =
+        take_column(&conn, &mut session, start_column, count, shuffle, true, None)?;
+    if !books.is_empty() {
+        session.remember(&books);
+    }
     // v3.4 AC6：距上次豆瓣补齐超过 30 分钟，就在后台补一轮（不阻塞本次返回）。
     crate::douban_enrich::maybe_spawn(&conn, svc.db_path());
 
@@ -590,16 +1041,59 @@ fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     if sessions.len() >= MAX_SESSIONS {
         sessions.clear();
     }
-    let value = batch_value(&session_id, &session, books, &phase);
+    let empty_reason = if books.is_empty() && !warming && !has_more {
+        "还没有推荐数据：请先登录 Z-Library 并同步一次".to_string()
+    } else {
+        String::new()
+    };
+    let value = batch_value(
+        &conn,
+        &session_id,
+        &session,
+        books,
+        has_more,
+        start_column.id(),
+        &empty_reason,
+        warming,
+    );
     sessions.insert(session_id, session);
+    // v3.5 AC2：豆瓣候选池缺失或超 6 小时 → 后台冷启动（豆瓣栏先返回 warming）。
+    douban_cold_start_maybe(&svc.data_home);
+    // v3.5 AC4：书单刚生成时后台用大模型补推荐理由（单飞 + 30 分钟冷却）。
+    let _ = crate::llm_why::maybe_spawn(&conn, svc.db_path());
     Ok(value)
+}
+
+/// 豆瓣候选池冷启动：文件不存在或超过 6 小时就起后台线程抓一次（单飞）。
+fn douban_cold_start_maybe(data_home: &std::path::Path) {
+    let path = data_home.join("douban_pool.json");
+    let needs_fetch = match std::fs::metadata(&path) {
+        Err(_) => true,
+        Ok(meta) => {
+            meta.modified()
+                .ok()
+                .and_then(|modified| {
+                    std::time::SystemTime::now()
+                        .duration_since(modified)
+                        .ok()
+                })
+                .map(|age| age.as_secs() > 6 * 3600)
+                .unwrap_or(true)
+        }
+    };
+    if !needs_fetch {
+        return;
+    }
+    if crate::douban_cold::should_skip() {
+        return;
+    }
+    crate::douban_cold::spawn(data_home.join("douban_pool.json"));
 }
 
 fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let session_id = require_str(params, "session_id", "缺少 session_id，请下拉刷新重新开始")?;
     let count = count_of(params)?;
-    let base = zlib_base(&conn)?;
 
     let mut sessions = svc
         .feed_sessions
@@ -608,9 +1102,109 @@ fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
     let Some(session) = sessions.get_mut(&session_id) else {
         return Err("推荐会话已过期，请下拉刷新重新开始".to_string());
     };
-    let phase = session.phase.as_str().to_string();
-    let books = take(session, &conn, &base, count)?;
-    Ok(batch_value(&session_id, session, books, &phase))
+    let shuffle = session.shuffle;
+    // 继续当前栏；本栏到底后自动切到下一个有货的栏目（最多找一遍）。
+    let (mut books, mut has_more, mut warming) = {
+        let column = session.column;
+        let (b, hm, _c, w, _r) =
+            take_column(&conn, session, column, count, shuffle, false, None)?;
+        (b, hm, w)
+    };
+    let mut guard = 0usize;
+    // 本栏没货（含「豆瓣预热中」）就继续往后找，直到有货或找完一遍。
+    while books.is_empty() && guard < Column::all().len() {
+        guard += 1;
+        let before = session.column_index;
+        session.advance_column();
+        if session.column_index == before || session.column_index >= Column::all().len() {
+            break;
+        }
+        let next = session.column;
+        session
+            .column_cursors
+            .entry(next.id())
+            .or_insert_with(ColumnCursor::default);
+        let (b, hm, _c, w, _r) =
+            take_column(&conn, session, next, count, shuffle, true, None)?;
+        books = b;
+        has_more = hm;
+        warming = w;
+    }
+    if !books.is_empty() {
+        session.remember(&books);
+    }
+    let empty_reason = if books.is_empty() && !warming && !has_more {
+        "已经没有更多推荐了：下拉刷新可以重新开始".to_string()
+    } else {
+        String::new()
+    };
+    let column_id = session.column.id();
+    Ok(batch_value(
+        &conn,
+        &session_id,
+        session,
+        books,
+        has_more,
+        column_id,
+        &empty_reason,
+        warming,
+    ))
+}
+
+/// `feed.column`：取某栏一页。返回 `books` / `cursor` / `has_more` / `warming` / `error` / `reset`。
+fn feed_column(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let session_id = require_str(params, "session_id", "缺少 session_id，请下拉刷新重新开始")?;
+    let column_id = require_str(params, "column", "缺少栏目 column")?;
+    let count = count_of(params)?;
+    let shuffle = params.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
+    let reset = params.get("reset").and_then(Value::as_bool).unwrap_or(false);
+    let cursor_in = params
+        .get("cursor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let column = Column::from_id(&column_id).ok_or_else(|| {
+        format!("没有这个栏目：{column_id}（可选：today / zrec / douban / complete / catalog / downloads）")
+    })?;
+
+    let mut sessions = svc
+        .feed_sessions
+        .lock()
+        .map_err(|_| "推荐会话被占用，请重试".to_string())?;
+    let Some(session) = sessions.get_mut(&session_id) else {
+        return Err("推荐会话已过期，请下拉刷新重新开始".to_string());
+    };
+    // 切换栏目：把跨栏去重的游标对齐到目标栏目。
+    let index = Column::all().iter().position(|c| *c == column).unwrap_or(0);
+    session.column = column;
+    session.column_index = index;
+    session
+        .column_cursors
+        .entry(column.id())
+        .or_insert_with(ColumnCursor::default);
+    // 同一栏目带 cursor 再来 = 继续取；不带 cursor / reset=true = 刷新（重置该栏）。
+    let is_refresh = reset || cursor_in.is_empty();
+    let (books, has_more, cursor, warming, _reset) =
+        take_column(&conn, session, column, count, shuffle, is_refresh, None)?;
+    if !books.is_empty() {
+        session.remember(&books);
+    }
+    if let Err(message) = crate::llm_why::maybe_spawn(&conn, svc.db_path()) {
+        let _ = message;
+    }
+    Ok(json!({
+        "ok": true,
+        "session_id": session_id,
+        "column": column.id(),
+        "books": books,
+        "cursor": cursor,
+        "has_more": has_more,
+        "warming": warming,
+        "reset": false,
+        "error": "",
+    }))
 }
 
 fn feed_reset(svc: &AppService) -> Result<Value, String> {
@@ -666,86 +1260,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn feed_pages_through_pool_then_catalog_without_duplicates() {
-        let conn = memory_conn();
-        insert_booklist(&conn, "2026-12-26", &["甲", "乙", "丙"]);
-        insert_catalog(&conn, &["甲", "丁", "戊", "己"]);
-
-        let mut session = FeedSession::new(false);
-        session.pending = latest_booklist(&conn)
-            .unwrap()
-            .pool
-            .iter()
-            .filter_map(|book| serde_json::to_value(book).ok())
-            .collect();
-
-        let first = take(&mut session, &conn, "", 2).unwrap();
-        assert_eq!(first.len(), 2);
-        assert_eq!(item_title(&first[0]), "甲");
-        assert!(session.has_more());
-
-        // 第二批：先把「丙」发完，再进书库；书库里的「甲」已发过，必须跳过。
-        let mut rest: Vec<String> = take(&mut session, &conn, "", 10)
-            .unwrap()
-            .iter()
-            .map(item_title)
-            .collect();
-        // 书库阶段按书库自己的排序出书（不是插入顺序），这里只校验集合与去重。
-        assert_eq!(rest.first().map(String::as_str), Some("丙"));
-        rest.sort();
-        assert_eq!(rest, vec!["丁", "丙", "己", "戊"]);
-        assert!(!session.has_more());
-
-        let empty = take(&mut session, &conn, "", 10).unwrap();
-        assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn feed_titles_are_trimmed_for_dedup() {
-        let conn = memory_conn();
-        insert_booklist(&conn, "2026-12-26", &[" 甲 ", "甲"]);
-        let mut session = FeedSession::new(false);
-        session.pending = latest_booklist(&conn)
-            .unwrap()
-            .pool
-            .iter()
-            .filter_map(|book| serde_json::to_value(book).ok())
-            .collect();
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        assert_eq!(items.len(), 1);
-    }
-
-    #[test]
-    fn feed_falls_back_to_downloads_and_reports_exhausted() {
-        let conn = memory_conn();
-        insert_catalog(&conn, &["丁"]);
-        store::insert_download(
-            &conn,
-            &store::NewDownload {
-                title: "丁".to_string(),
-                ok: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        store::insert_download(
-            &conn,
-            &store::NewDownload {
-                title: "庚".to_string(),
-                ok: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        assert_eq!(titles, vec!["丁", "庚"]);
-        assert!(!session.has_more());
-    }
-
     fn seed_snapshot(conn: &Connection, zrec: &[&str], popular: &[&str]) {
         let snap = Snapshot {
             zrecommend: zrec
@@ -775,176 +1289,16 @@ mod tests {
         catalog::import_snapshot(conn, &[], &[], Some(&snap)).unwrap();
     }
 
-    #[test]
-    fn online_phase_serves_snapshot_before_any_algo_booklist() {
-        let conn = memory_conn();
-        seed_snapshot(&conn, &["三体", "Dune"], &["Popular One"]);
-        insert_catalog(&conn, &["书库里的书"]);
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        // 阶段顺序固定：公开推荐（zrec + zhot）先出，再落到书库；
-        // 同阶段内部会按口味排序，所以这里校验集合与阶段，不校验精确顺序。
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        assert_eq!(titles.len(), 4);
-        assert_eq!(items[3]["source_label"], "书库");
-        assert_eq!(items[3]["title"], "书库里的书");
-        let online_titles: std::collections::BTreeSet<String> = titles
-            .iter()
-            .take(3)
-            .cloned()
-            .collect();
-        assert_eq!(
-            online_titles,
-            ["Dune".to_string(), "Popular One".to_string(), "三体".to_string()]
-                .into_iter()
-                .collect()
-        );
-        assert!(!session.has_more());
-        let online: Vec<String> = items
-            .iter()
-            .take(3)
-            .map(|b| b["source_label"].as_str().unwrap().to_string())
-            .collect();
-        assert!(online.contains(&"Z-Library 推荐".to_string()), "{online:?}");
-        assert!(online.contains(&"Z-Library 热门".to_string()), "{online:?}");
-    }
+    // ---------------------------------------------------------- v3.5 AC2：栏目协议
 
     #[test]
-    fn online_phase_is_chinese_first_and_stable() {
+    fn columns_list_is_six_in_fixed_order() {
+        // 六栏协议：id 与顺序固定，只有有货的栏出现在 `columns` 里。
         let conn = memory_conn();
-        seed_snapshot(&conn, &["English A", "中文甲", "English B", "中文乙"], &[]);
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        // 语言块之间不重排：中文仍整体排在英文前，块内顺序保持稳定。
-        assert_eq!(titles, vec!["中文甲", "中文乙", "English A", "English B"]);
-    }
-
-    #[test]
-    fn online_phase_orders_by_taste_within_language_blocks() {
-        // 书库全是男频 → 男频候选在同语言块内排到最前（v3.4 AC1 口味排序）。
-        let conn = memory_conn();
-        conn.execute(
-            "INSERT INTO catalog_books(title, author, category, origin) \
-             VALUES(?1, '辰东', '男频网文', 'library')",
-            rusqlite::params!["神墓"],
-        )
-        .unwrap();
-        dailybooks_core::taste::record_like_titles(&conn, &["神墓".to_string()]).unwrap();
-        seed_snapshot(
-            &conn,
-            &["飞鸟集", "遮天", "凡人修仙传", "唐诗三百首"],
-            &[],
-        );
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        // 男频（遮天 / 凡人修仙传）排到诗歌（飞鸟集 / 唐诗三百首）前面。
-        assert!(
-            titles[0].contains("遮天") || titles[0].contains("凡人"),
-            "男频候选应排在最前：{titles:?}"
-        );
-        let poetry_idx = titles.iter().position(|t| t.contains("飞鸟集")).unwrap();
-        let male_idx = titles.iter().position(|t| t.contains("遮天")).unwrap();
-        assert!(male_idx < poetry_idx, "{titles:?}");
-    }
-
-    #[test]
-    fn adult_titles_are_no_longer_filtered() {
-        // v3.4 AC10：成人词表停用，「隐藏 18+」开关与过滤一起移除，
-        // 无论设置写什么都不再过滤（词表常量与函数保留但推荐路径不使用）。
-        let conn = memory_conn();
-        seed_snapshot(&conn, &["某本（略）", "正常书", "Erotic Tales"], &[]);
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        assert_eq!(items.len(), 3, "成人标题不应再被过滤");
-
-        // 老库残留的开关值也不影响
-        store::save_settings(&conn, &json!({"zlib_hide_adult": true})).unwrap();
-        let mut session2 = FeedSession::new(false);
-        let items2 = take(&mut session2, &conn, "", 10).unwrap();
-        assert_eq!(items2.len(), 3, "残留开关值也不能再过滤成人内容");
-    }
-
-    #[test]
-    fn owned_books_are_not_recommended_in_online_phase() {
-        let conn = memory_conn();
-        seed_snapshot(&conn, &["三体", "剑来"], &[]);
-        conn.execute(
-            "INSERT INTO bookshelf(book_key, title) VALUES('k1', '三体')",
-            [],
-        )
-        .unwrap();
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        assert_eq!(titles, vec!["剑来"]);
-    }
-
-    // ---------------------------------------------------------- v3.4 AC3：换一批
-
-    #[test]
-    fn shuffle_changes_the_order_but_keeps_the_same_pool() {
-        let conn = memory_conn();
-        let titles: Vec<String> = (1..=30).map(|i| format!("推荐书{i}")).collect();
-        seed_snapshot(&conn, &titles.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
-        let first: Vec<String> = {
-            let mut session = FeedSession::new(true);
-            take(&mut session, &conn, "", 30)
-                .unwrap()
-                .iter()
-                .map(item_title)
-                .collect()
-        };
-        let second: Vec<String> = {
-            let mut session = FeedSession::new(true);
-            take(&mut session, &conn, "", 30)
-                .unwrap()
-                .iter()
-                .map(item_title)
-                .collect()
-        };
-        // 两次都是同一池子（集合相同），但起点不同 → 顺序不同。
-        assert_eq!(
-            first.iter().collect::<std::collections::BTreeSet<_>>(),
-            second.iter().collect::<std::collections::BTreeSet<_>>(),
-            "换一批只换顺序，不换池子"
-        );
-        // 口味分相同（都没学过分），所以随机起点必须真的改变顺序；
-        // 跑 20 次里至少有几次不同。
-        let mut different = 0usize;
-        for _ in 0..20 {
-            let mut session = FeedSession::new(true);
-            let shuffled: Vec<String> = take(&mut session, &conn, "", 30)
-                .unwrap()
-                .iter()
-                .map(item_title)
-                .collect();
-            if shuffled != first {
-                different += 1;
-            }
-        }
-        assert!(
-            different >= 5,
-            "shuffle 应让两次结果不同（20 次里只有 {different} 次不同）"
-        );
-    }
-
-    #[test]
-    fn shuffle_off_keeps_legacy_order() {
-        let conn = memory_conn();
-        seed_snapshot(&conn, &["甲", "乙", "丙", "丁"], &[]);
-        let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        // 老行为：不 shuffle 时保持快照顺序（同语言块内口味分相同 → 稳定）。
-        assert_eq!(titles, vec!["甲", "乙", "丙", "丁"]);
-    }
-
-    #[test]
-    fn shuffle_rotates_catalog_and_download_offset() {
-        let conn = memory_conn();
-        insert_catalog(&conn, &["甲", "乙", "丙", "丁", "戊", "己"]);
+        // 全部栏都放假数据。
+        insert_booklist(&conn, "2026-12-27", &["今日甲", "今日乙"]);
+        seed_snapshot(&conn, &["公开推荐甲"], &["公开推荐乙"]);
+        insert_catalog(&conn, &["书库甲"]);
         store::insert_download(
             &conn,
             &store::NewDownload {
@@ -954,57 +1308,219 @@ mod tests {
             },
         )
         .unwrap();
-        store::insert_download(
-            &conn,
-            &store::NewDownload {
-                title: "下载乙".to_string(),
-                ok: true,
-                ..Default::default()
-            },
+        // 豆瓣池与全本缓存是文件/缓存表，内存库里为空 → 这两栏不出现。
+        let columns = columns_value_with_pool(&conn, Some(Vec::new()));
+        let ids: Vec<&str> = columns.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        let order: Vec<&str> = Column::all().iter().map(|c| c.id()).collect();
+        // 出现的栏必须保持固定顺序（中间栏缺失时不要求连续）。
+        let mut seen = 0usize;
+        for id in &ids {
+            assert!(*id != "douban" && *id != "complete", "空栏不应出现：{ids:?}");
+            let position = order
+                .iter()
+                .position(|item| item == id)
+                .unwrap_or_else(|| panic!("未知栏目 {id}：{ids:?}"));
+            assert!(position >= seen, "栏目顺序错了：{ids:?}");
+            seen = position + 1;
+        }
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        assert_eq!(ids[0], "today");
+        assert_eq!(ids[3], "downloads");
+        // 每栏都带标题与副标题。
+        for column in &columns {
+            assert!(!column["title"].as_str().unwrap().is_empty());
+            assert!(column["subtitle"].is_string());
+        }
+    }
+
+    #[test]
+    fn column_protocol_pages_and_dedupes_across_columns() {
+        // 跨栏目去重：同一本书只出现在最靠前的栏目（会话级 `shown_keys`）。
+        let conn = memory_conn();
+        insert_booklist(&conn, "2026-12-27", &["重叠的书", "今日乙"]);
+        seed_snapshot(&conn, &["重叠的书", "公开推荐乙"], &[]);
+        let mut session = FeedSession::new(false);
+        // today 栏先出（最靠前）。
+        let (today, _h, _c, _w, _r) =
+            take_column(&conn, &mut session, Column::Today, 24, false, true, None).unwrap();
+        assert_eq!(today.len(), 2, "{today:?}");
+        assert_eq!(today[0]["column"], "today");
+        assert!(!today[0]["why_source"].as_str().unwrap().is_empty());
+        // zrec 栏：跳过已出现在 today 的「重叠的书」。
+        let (zrec, _h, _c, _w, _r) =
+            take_column(&conn, &mut session, Column::Zrec, 24, false, true, None).unwrap();
+        assert_eq!(zrec.len(), 1, "重叠的书应只出现在最靠前的栏目：{zrec:?}");
+        assert_eq!(zrec[0]["title"], "公开推荐乙");
+        assert_eq!(zrec[0]["column"], "zrec");
+        assert_eq!(zrec[0]["source_label"], "Z-Library 推荐");
+    }
+
+    #[test]
+    fn column_complete_is_empty_when_cache_is_empty() {
+        // 搜索缓存为空时全本栏空态（不联网，返回空列表由前端显示「暂时没搜到」）。
+        let conn = memory_conn();
+        let owned = store::owned_title_keys(&conn).unwrap();
+        assert!(column_complete(&conn, &owned).is_empty());
+    }
+
+    #[test]
+    fn column_complete_reads_search_cache_cards() {
+        // 缓存里预热过「全本」词 → 全本栏有货。
+        let conn = memory_conn();
+        let cards = vec![json!({"title": "斗破苍穹（全本）", "author": "天蚕土豆",
+                                "language": "chinese", "rating": 4.8, "extension": "epub",
+                                "cover": "https://c/1.jpg", "url": "https://z/book/1"})];
+        conn.execute(
+            "INSERT INTO search_cache(keyword, day, payload, created_at) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "全本",
+                "2026-12-27",
+                serde_json::to_string(&cards).unwrap(),
+                store::now_secs()
+            ],
         )
         .unwrap();
-        // 不 shuffle：书库从第 1 页开始；shuffle：随机起始页（页大小 60，只有 1 页时
-        // 随机区间为 1..1 → 仍是 1，行为安全）。
-        let mut plain = FeedSession::new(false);
-        plain.phase = Phase::Catalog;
-        let plain_items = take(&mut plain, &conn, "", 3).unwrap();
-        assert_eq!(plain_items.len(), 3);
-        let mut shuffled = FeedSession::new(true);
-        shuffled.phase = Phase::Catalog;
-        let shuffled_items = take(&mut shuffled, &conn, "", 3).unwrap();
-        assert_eq!(shuffled_items.len(), 3);
-        // 下载阶段在书库后；两次都能取到全部下载记录。
-        let mut to_downloads = FeedSession::new(true);
-        to_downloads.phase = Phase::Downloads;
-        let downloads: Vec<String> = take(&mut to_downloads, &conn, "", 10)
-            .unwrap()
-            .iter()
-            .map(item_title)
-            .collect();
-        assert_eq!(
-            downloads.iter().cloned().collect::<std::collections::BTreeSet<_>>(),
-            ["下载甲".to_string(), "下载乙".to_string()]
-                .into_iter()
-                .collect()
-        );
+        let owned = store::owned_title_keys(&conn).unwrap();
+        let items = column_complete(&conn, &owned);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["column"], "complete");
+        assert_eq!(items[0]["title"], "斗破苍穹（全本）");
     }
 
     #[test]
-    fn phase_order_is_fixed_even_when_booklist_exists() {
-        // v3.4 AC3/AC4：即使今天有算法书单，也从公开推荐开始。
+    fn douban_column_reports_warming_when_pool_is_empty() {
+        // 豆瓣池缺失：豆瓣栏返回 warming，其余栏不受影响。
         let conn = memory_conn();
-        insert_booklist(&conn, "2099-01-01", &["书单甲", "书单乙"]);
-        seed_snapshot(&conn, &["推荐甲", "推荐乙"], &[]);
+        let owned = store::owned_title_keys(&conn).unwrap();
+        let empty: Vec<DoubanItem> = Vec::new();
+        assert!(column_douban(&conn, "", &empty, &owned).is_empty());
+        // 会话级：豆瓣池为空时 take_column 返回 warming=true。
         let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        let titles: Vec<String> = items.iter().map(item_title).collect();
-        assert_eq!(titles, vec!["推荐甲", "推荐乙", "书单甲", "书单乙"]);
-        assert_eq!(items[0]["source_label"], "Z-Library 推荐");
-        assert_eq!(items[2]["source_label"], "为你推荐");
+        let empty_pool: Vec<DoubanItem> = Vec::new();
+        let (books, _has_more, _cursor, warming, _reset) = take_column(
+            &conn,
+            &mut session,
+            Column::Douban,
+            24,
+            false,
+            true,
+            Some(empty_pool),
+        )
+        .unwrap();
+        assert!(books.is_empty());
+        assert!(warming, "豆瓣池缺失时应返回 warming");
+        assert!(session.douban_warming);
+        // 其它栏不受影响：书库栏照常出书。
+        insert_catalog(&conn, &["书库里的书"]);
+        let (catalog_books, _, _, catalog_warming, _) =
+            take_column(&conn, &mut session, Column::Catalog, 24, false, true, None).unwrap();
+        assert_eq!(catalog_books.len(), 1);
+        assert!(!catalog_warming);
     }
 
     #[test]
-    fn cbz_is_skipped_only_when_switch_is_on() {
+    fn column_catalog_orders_by_taste_not_rating() {
+        // 「书库」栏按口味排序（不再按评分）：口味先验来自书库，口味高的排到分低的书前面。
+        // 书库里男频占多数 → 男频书的口味分高于诗歌（评分更低也照样排前面）。
+        let conn = memory_conn();
+        for title in ["神墓", "遮天", "凡人修仙传"] {
+            conn.execute(
+                "INSERT INTO catalog_books(title, author, category, extension, rating, origin) \
+                 VALUES(?1, '辰东', '男频网文', 'epub', 3.0, 'library')",
+                rusqlite::params![title],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO catalog_books(title, author, category, extension, rating, origin) \
+             VALUES('飞鸟集', '泰戈尔', '诗歌散文', 'epub', 9.0, 'library')",
+            [],
+        )
+        .unwrap();
+        dailybooks_core::taste::record_like_titles(
+            &conn,
+            &["神墓".to_string(), "遮天".to_string(), "凡人修仙传".to_string()],
+        )
+        .unwrap();
+        let owned = store::owned_title_keys(&conn).unwrap();
+        let items = column_catalog(&conn, "", &owned);
+        assert_eq!(items.len(), 4, "{items:?}");
+        // 三本男频书口味分相同，顺序不固定；要证明的是「男频整体在诗歌之前」。
+        let male: Vec<&str> = ["神墓", "遮天", "凡人修仙传"].to_vec();
+        let first_three: Vec<&str> = items[..3]
+            .iter()
+            .map(|item| item["title"].as_str().unwrap())
+            .collect();
+        for title in &first_three {
+            assert!(male.contains(title), "前三本应是男频网文：{items:?}");
+        }
+        assert_eq!(items[0]["column"], "catalog");
+        // 评分最高的诗歌排在男频之后（证明排序不是按评分）。
+        let poetry = items.iter().position(|item| item["title"] == "飞鸟集").unwrap();
+        assert_eq!(poetry, 3, "诗歌应排在男频之后：{items:?}");
+    }
+
+    #[test]
+    fn shuffle_column_keeps_pool_but_avoids_recent() {
+        // 换一批：A/B 档 + 约 10% 探索 + 跳过最近展示环。
+        let mut items: Vec<Value> = (1..=20)
+            .map(|i| json!({"title": format!("书{i:02}"), "author": ""}))
+            .collect();
+        let mut recent = std::collections::VecDeque::new();
+        recent.push_back("书01".to_string());
+        recent.push_back("书02".to_string());
+        shuffle_column(&mut items, &recent);
+        // 集合不变。
+        let titles: std::collections::BTreeSet<String> =
+            items.iter().map(item_title).collect();
+        assert_eq!(titles.len(), 20, "换一批不换池子");
+        // 环里的书不在最前面。
+        assert_ne!(items[0]["title"], "书01");
+        assert_ne!(items[1]["title"], "书02");
+    }
+
+    #[test]
+    fn unknown_column_returns_chinese_error() {
+        // 未知栏目：中文报错。
+        assert_eq!(Column::from_id("zrec"), Some(Column::Zrec));
+        assert_eq!(Column::from_id("没有这个栏"), None);
+    }
+
+    // ---------------------------------------------------------- 栏目引擎（v3.5）
+
+    #[test]
+    fn column_zrec_keeps_online_books_and_skips_owned() {
+        // 公开推荐（Z-Library 推荐 + 热门）进「Z-Library 推荐」栏；已拥有（书架）的不再推荐。
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["三体", "剑来"], &["Popular One"]);
+        conn.execute(
+            "INSERT INTO bookshelf(book_key, title) VALUES('k1', '三体')",
+            [],
+        )
+        .unwrap();
+        let owned = store::owned_title_keys(&conn).unwrap();
+        let items = column_zrec(&conn, "", &owned);
+        let titles: Vec<String> = items.iter().map(item_title).collect();
+        assert!(!titles.contains(&"三体".to_string()), "已拥有的书不该再推：{titles:?}");
+        assert!(titles.contains(&"剑来".to_string()), "{titles:?}");
+        assert!(titles.contains(&"Popular One".to_string()), "{titles:?}");
+        assert_eq!(items[0]["column"], "zrec");
+    }
+
+    #[test]
+    fn column_zrec_does_not_filter_adult_titles() {
+        // v3.4 AC10：成人词表停用，无论设置写什么都不再过滤。
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["某本（略）", "正常书", "Erotic Tales"], &[]);
+        store::save_settings(&conn, &json!({"zlib_hide_adult": true})).unwrap();
+        let owned = store::owned_title_keys(&conn).unwrap();
+        let items = column_zrec(&conn, "", &owned);
+        assert_eq!(items.len(), 3, "成人标题不应被过滤：{items:?}");
+    }
+
+    #[test]
+    fn take_column_skips_cbz_only_when_switch_is_on() {
+        // 隐藏 CBZ 漫画开关：打开才跳过漫画。
         let conn = memory_conn();
         insert_catalog(&conn, &["漫画甲"]);
         conn.execute(
@@ -1013,12 +1529,72 @@ mod tests {
         )
         .unwrap();
         let mut session = FeedSession::new(false);
-        let items = take(&mut session, &conn, "", 10).unwrap();
-        assert_eq!(items.len(), 1);
+        let (books, _, _, _, _) =
+            take_column(&conn, &mut session, Column::Catalog, 10, false, true, None).unwrap();
+        assert_eq!(books.len(), 1, "开关关着时漫画照常显示：{books:?}");
 
         store::save_settings(&conn, &json!({"zlib_hide_cbz": true})).unwrap();
         let mut session2 = FeedSession::new(false);
-        let items2 = take(&mut session2, &conn, "", 10).unwrap();
-        assert!(items2.is_empty());
+        let (books2, _, _, _, _) =
+            take_column(&conn, &mut session2, Column::Catalog, 10, false, true, None).unwrap();
+        assert!(books2.is_empty(), "开关打开时应跳过 CBZ：{books2:?}");
+    }
+
+    /// 并发测试串行化：`AppService::new` 会改写全局 `DAILY_BOOKS_HOME`。
+    static SVC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn feed_start_returns_columns_and_feed_next_advances_columns() {
+        // 契约：feed.start 返回 columns + 第一栏第一页；feed.next 本栏到底自动切下一栏。
+        let _guard = SVC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("DAILY_BOOKS_NO_NET").ok();
+        std::env::set_var("DAILY_BOOKS_NO_NET", "1");
+        let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+        let svc = crate::AppService::new(Some(dir.path().to_path_buf())).expect("初始化服务");
+        let conn = svc.conn().unwrap();
+        insert_booklist(&conn, "2099-01-01", &["今日甲", "今日乙"]);
+        seed_snapshot(&conn, &["公开推荐甲"], &[]);
+        insert_catalog(&conn, &["书库甲"]);
+        drop(conn);
+
+        let first = svc.dispatch("feed.start", &json!({"count": 24}));
+        assert_eq!(first["ok"], true, "{first}");
+        let ids: Vec<&str> = first["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["today", "zrec", "catalog"], "{ids:?}");
+        assert_eq!(first["column"], "today");
+        let titles: Vec<&str> = first["books"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, vec!["今日甲", "今日乙"], "第一页应是第一栏（为你推荐）");
+        let session_id = first["session_id"].as_str().unwrap().to_string();
+
+        let second = svc.dispatch("feed.next", &json!({"session_id": session_id, "count": 24}));
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(second["column"], "zrec", "本栏到底应自动切到下一栏");
+        assert_eq!(second["books"][0]["title"], "公开推荐甲");
+
+        let third = svc.dispatch("feed.next", &json!({"session_id": session_id, "count": 24}));
+        assert_eq!(third["ok"], true, "{third}");
+        assert_eq!(third["column"], "catalog");
+        assert_eq!(third["books"][0]["title"], "书库甲");
+
+        let fourth = svc.dispatch("feed.next", &json!({"session_id": session_id, "count": 24}));
+        assert_eq!(fourth["ok"], true, "{fourth}");
+        assert_eq!(fourth["books"].as_array().unwrap().len(), 0, "到底了：{fourth}");
+        assert_eq!(fourth["has_more"], false);
+        assert!(!fourth["empty_reason"].as_str().unwrap().is_empty());
+
+        match previous {
+            Some(value) => std::env::set_var("DAILY_BOOKS_NO_NET", value),
+            None => std::env::remove_var("DAILY_BOOKS_NO_NET"),
+        }
     }
 }

@@ -134,6 +134,12 @@ fn bookshelf_add(svc: &AppService, params: &Value) -> Result<Value, String> {
     let conn = svc.conn()?;
     let input: store::NewBookshelfBook = serde_json::from_value(params.clone())
         .map_err(|e| format!("书架参数格式不正确：{e}"))?;
+    // `download: true`：写完书架后立即排队后台下载（推荐卡片 / 详情页 / 搜索结果统一走这一条）。
+    // 只读这一个可选字段，其余入参原样透传。
+    let want_download = params
+        .get("download")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     // 没显式传 word_count 且带本地文件时，按扩展名算全书字数（PDF 记 0）。
     let input = if input.word_count > 0 || input.file_path.trim().is_empty() {
         input
@@ -143,7 +149,43 @@ fn bookshelf_add(svc: &AppService, params: &Value) -> Result<Value, String> {
         input
     };
     let item = store::add_book(&conn, &input).map_err(|e| e.to_string())?;
-    Ok(json!({"ok": true, "item": item}))
+    // 先关掉这个连接再入队：下载线程自己会再开一个。
+    drop(conn);
+    let job_id = if want_download {
+        // 幂等：入架按书名判重，下载线程里的自动入架也会再判一次重，重复点只下载一份。
+        let request = crate::download_jobs::DownloadRequest {
+            title: item.title.clone(),
+            author: item.author.clone(),
+            cover: item.cover.clone(),
+            format: item.format.clone(),
+        };
+        let status = if item.status.trim().is_empty() {
+            "want".to_string()
+        } else {
+            item.status.clone()
+        };
+        match crate::handlers_net::queue_download(
+            svc,
+            vec![request.title.clone()],
+            vec![request],
+            true,
+            &status,
+        ) {
+            Ok(result) => Some(result["job_id"].as_str().unwrap_or("").to_string()),
+            // 入架已经成功：下载排队失败要能看到中文原因，但整体仍算成功。
+            Err(message) => {
+                eprintln!("[书架] 排队下载失败：{message}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut out = json!({"ok": true, "item": item});
+    if let Some(id) = job_id {
+        out["job_id"] = json!(id);
+    }
+    Ok(out)
 }
 
 fn bookshelf_get(svc: &AppService, params: &Value) -> Result<Value, String> {
@@ -569,5 +611,104 @@ mod tests {
         // limit 传成字符串数字也能读。
         let v2 = svc.dispatch("bookshelf.fill_price", &json!({"limit": "5"}));
         assert!(v2["ok"].as_bool() == Some(true), "limit 字符串应兼容：{v2}");
+    }
+
+    /// 离线写入「已登录过的 Z-Library 账号与额度」：不联网。
+    fn seed_zlib(svc: &AppService) {
+        let conn = svc.conn().expect("连接数据库失败");
+        let key = svc.secret_key_path();
+        store::set_secret_with_key(
+            &conn,
+            &key,
+            dailybooks_core::config::SECRET_ZLIB_EMAIL,
+            "t@example.com",
+        )
+        .expect("写邮箱失败");
+        store::set_secret_with_key(
+            &conn,
+            &key,
+            dailybooks_core::config::SECRET_ZLIB_PASSWORD,
+            "secret",
+        )
+        .expect("写密码失败");
+        store::set_state(
+            &conn,
+            "zlib_quota",
+            &json!({
+                "used": 0,
+                "limit": 10,
+                "remaining": 10,
+                "reset_text": "明日 0 点",
+                "checked_at": "2026-12-27 09:00",
+            }),
+        )
+        .expect("写额度失败");
+    }
+
+    #[test]
+    fn bookshelf_add_with_download_queues_one_job_only() {
+        let (svc, _guard) = service();
+        seed_zlib(&svc);
+        // 带 download:true：入架 + 排队下载，返回里多一个 job_id。
+        let added = svc.dispatch(
+            "bookshelf.add",
+            &json!({
+                "title": "斗破苍穹",
+                "author": "天蚕土豆",
+                "cover": "https://img.example/a.jpg",
+                "format": "epub",
+                "download": true
+            }),
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["item"]["title"], "斗破苍穹");
+        assert!(
+            added["job_id"].as_str().is_some(),
+            "入架下载要返回任务号：{added}"
+        );
+        assert_eq!(svc.download_jobs.lock().unwrap().len(), 1, "只应触发一次下载");
+
+        // 再来一本：任务数 +1，而不是复用旧任务。
+        let second = svc.dispatch(
+            "bookshelf.add",
+            &json!({"title": "剑来", "download": true}),
+        );
+        assert_eq!(second["ok"], true, "{second}");
+        assert_ne!(second["job_id"], added["job_id"]);
+        assert_eq!(svc.download_jobs.lock().unwrap().len(), 2);
+
+        // 不带 download：只入架，不起下载线程。
+        let plain = svc.dispatch("bookshelf.add", &json!({"title": "遮天"}));
+        assert_eq!(plain["ok"], true, "{plain}");
+        assert!(plain.get("job_id").is_none(), "不下载时不应返回任务号");
+        assert_eq!(svc.download_jobs.lock().unwrap().len(), 2, "不下载不该起线程");
+
+        // 额度用完时：入架成功，但下载排队失败，任务号留空。
+        let conn = svc.conn().expect("连接数据库失败");
+        store::set_state(
+            &conn,
+            "zlib_quota",
+            &json!({"used": 10, "limit": 10, "remaining": 0, "reset_text": "", "checked_at": "2026-12-27 09:00"}),
+        )
+        .expect("写额度失败");
+        drop(conn);
+        {
+            let mut guard = svc.zlib_quota.lock().unwrap();
+            *guard = Some(dailybooks_net::zlib::Quota {
+                used: 10,
+                limit: 10,
+                remaining: 0,
+                checked_at: "2026-12-27 09:00".to_string(),
+                ..Default::default()
+            });
+        }
+        let blocked = svc.dispatch("bookshelf.add", &json!({"title": "额度用尽", "download": true}));
+        assert_eq!(blocked["ok"], true, "入架本身应成功：{blocked}");
+        assert!(blocked.get("job_id").is_none(), "额度用尽不该排队下载：{blocked}");
+        assert_eq!(
+            svc.download_jobs.lock().unwrap().len(),
+            2,
+            "额度用尽不该起线程"
+        );
     }
 }

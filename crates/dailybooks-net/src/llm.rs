@@ -298,11 +298,38 @@ pub fn parse_anthropic_response(body: &str) -> Result<String, String> {
 
 // ------------------------------------------------------------------ 对外调用
 
+/// 失败重试次数（v3.5 AC4：单次对话失败后重试一次，总耗时仍在后台线程里）。
+pub const RETRIES: usize = 1;
+
 /// 发一次对话，返回纯文本；失败返回中文错误（HTTP 响应正文截断到 200 字符）。
 ///
 /// `messages` 的每个元素是 `(role, content)`，例如
 /// `("system", "...")`、`("user", "...")`。`timeout_secs` 非正数时用 120 秒。
+///
+/// 失败会重试 [`RETRIES`] 次（与 v2 口径一致），全部失败才返回错误。
 pub fn chat(
+    provider: &LlmProvider,
+    messages: &[(String, String)],
+    temperature: f64,
+    timeout_secs: f64,
+) -> Result<String, String> {
+    let mut last_error = String::new();
+    for attempt in 0..=RETRIES {
+        match chat_once(provider, messages, temperature, timeout_secs) {
+            Ok(reply) => return Ok(reply),
+            Err(message) => {
+                last_error = message;
+            }
+        }
+        if attempt < RETRIES {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    Err(last_error)
+}
+
+/// 单次对话（不重试）。
+fn chat_once(
     provider: &LlmProvider,
     messages: &[(String, String)],
     temperature: f64,

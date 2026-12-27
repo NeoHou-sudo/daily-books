@@ -6,7 +6,7 @@
 //! `zlib.sync_status` 只读内存状态（`SyncState`），不碰数据库锁、不碰 `svc.zlib` 锁。
 
 use dailybooks_core::taxonomy::core_key;
-use dailybooks_core::{catalog, recommender, DoubanItem, Snapshot};
+use dailybooks_core::{catalog, recommender, taxonomy, DoubanItem, Snapshot};
 use dailybooks_net::door;
 use dailybooks_net::zlib::{NetError, ZlibClient};
 use dailybooks_store as store;
@@ -31,6 +31,8 @@ const PUBLIC_THROTTLE: Duration = Duration::from_millis(300);
 const ZREC_MAX_PAGES: usize = 3;
 const LIBRARY_MAX_PAGES: usize = 30;
 const DOWNLOADS_MAX_PAGES: usize = 30;
+/// 搜索缓存预热的最少剩余预算：低于这个值就跳过（预热不是必需项）。
+const SEARCH_PREHEAT_BUDGET: Duration = Duration::from_secs(30);
 
 /// 同步状态在 `door_state` 里的键（上次成功时间 / 上次尝试 / 条数 / 失败步骤）。
 pub(crate) const SYNC_STATE_KEY: &str = "zlib_sync";
@@ -180,43 +182,106 @@ pub(crate) fn run(job: &SyncJob) -> Result<(), String> {
     job.state.set_step("正在获取 Z-Library 网址，请稍后", 5);
     let client = resolve_client(job, &conn);
 
-    // 2) Z-Recommend（首页取种子 id → 最多 3 页）
-    job.state.set_step("正在获取 Z-Library 首页推荐…", 15);
+    // 2) v3.5 AC1：先登录再抓 —— 书库要先读到（书库书的 id 当 Z-Recommend 种子，
+    //    推荐才算「按你的口味」而不是匿名首页）。登录失败继续走匿名流程。
+    let allow_library = setting_bool(&job.settings, "zlib_allow_library", true);
+    let allow_downloads = setting_bool(&job.settings, "zlib_allow_downloads", true);
+    let mut library: Vec<Value> = Vec::new();
+    let mut downloads: Vec<Value> = Vec::new();
+    let ready = if job.logged_in {
+        job.state.set_step("正在登录 Z-Library…", 12);
+        match client.ensure_login() {
+            Ok(()) => true,
+            Err(e) => {
+                failed.push(format!("登录：{}", sync_error_text(&e)));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if ready && allow_library {
+        job.state.set_step("正在读取你的书库…", 18);
+        library = fetch_library_pages(&client, &job.state, &started, &mut counts);
+    }
+
+    // 3) Z-Recommend：种子优先用书库里的书 id，取不到再回退首页种子。
+    job.state.set_step("正在获取 Z-Library 首页推荐…", 25);
     let mut zrecommend: Vec<Value> = Vec::new();
-    match client.fetch_zrecommend_seed_ids() {
-        Ok(ids) => {
-            for page in 1..=ZREC_MAX_PAGES {
-                if started.elapsed() > TOTAL_BUDGET {
-                    truncated = true;
-                    break;
-                }
-                match client.fetch_zrecommend(&ids, page) {
-                    Ok(items) if items.is_empty() => break,
-                    Ok(items) => {
-                        let before = zrecommend.len();
-                        for item in items {
-                            if !zrecommend.iter().any(|existing| existing == &item) {
-                                zrecommend.push(item);
-                            }
-                        }
-                        counts.zrecommend = zrecommend.len();
-                        if zrecommend.len() == before {
-                            break;
+    let seed_ids: Vec<String> = if !library.is_empty() {
+        let rows: Vec<dailybooks_core::LibrarySeedRow> = library
+            .iter()
+            .map(|item| dailybooks_core::LibrarySeedRow {
+                title: item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                author: item
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                book_id: item
+                    .get("book_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                rating: 0.0,
+            })
+            .collect();
+        let seeds = recommender::library_seed_ids(&rows);
+        if seeds.is_empty() {
+            Vec::new()
+        } else {
+            seeds
+        }
+    } else {
+        Vec::new()
+    };
+    let seed_source = if seed_ids.is_empty() {
+        match client.fetch_zrecommend_seed_ids() {
+            Ok(ids) => ids,
+            Err(e) => {
+                failed.push(format!("首页推荐：{}", sync_error_text(&e)));
+                Vec::new()
+            }
+        }
+    } else {
+        seed_ids
+    };
+    if !seed_source.is_empty() {
+        for page in 1..=ZREC_MAX_PAGES {
+            if started.elapsed() > TOTAL_BUDGET {
+                truncated = true;
+                break;
+            }
+            match client.fetch_zrecommend(&seed_source, page) {
+                Ok(items) if items.is_empty() => break,
+                Ok(items) => {
+                    let before = zrecommend.len();
+                    for item in items {
+                        if !zrecommend.iter().any(|existing| existing == &item) {
+                            zrecommend.push(item);
                         }
                     }
-                    Err(e) => {
-                        failed.push(format!("首页推荐：{}", sync_error_text(&e)));
+                    counts.zrecommend = zrecommend.len();
+                    if zrecommend.len() == before {
                         break;
                     }
                 }
-                std::thread::sleep(PUBLIC_THROTTLE);
+                Err(e) => {
+                    failed.push(format!("首页推荐：{}", sync_error_text(&e)));
+                    break;
+                }
             }
+            std::thread::sleep(PUBLIC_THROTTLE);
         }
-        Err(e) => failed.push(format!("首页推荐：{}", sync_error_text(&e))),
     }
     job.state.set_counts(&counts);
 
-    // 3) 热门榜单
+    // 4) 热门榜单
     job.state.set_step("正在获取 Z-Library 热门榜单…", 30);
     let mut popular: Vec<Value> = Vec::new();
     match client.fetch_popular() {
@@ -228,95 +293,49 @@ pub(crate) fn run(job: &SyncJob) -> Result<(), String> {
     }
     job.state.set_counts(&counts);
 
-    // 4) 个人书库 / 下载历史（只在已登录且开关打开时）
-    let allow_library = setting_bool(&job.settings, "zlib_allow_library", true);
-    let allow_downloads = setting_bool(&job.settings, "zlib_allow_downloads", true);
-    let mut library: Vec<Value> = Vec::new();
-    let mut downloads: Vec<Value> = Vec::new();
-    if job.logged_in {
-        // 冷启动时缓存的客户端没有会话（Cookie 只在内存里）：先登录一次，书库/下载历史才读得到。
-        job.state.set_step("正在登录 Z-Library…", 35);
-        let ready = match client.ensure_login() {
-            Ok(()) => true,
-            Err(e) => {
-                failed.push(format!("登录：{}", sync_error_text(&e)));
-                false
+    // 5) 下载历史（登录后可用）
+    if ready && allow_downloads {
+        job.state.set_step("正在读取下载历史…", 60);
+        let mut seen: HashSet<String> = HashSet::new();
+        for page in 1..=DOWNLOADS_MAX_PAGES {
+            if started.elapsed() > TOTAL_BUDGET {
+                truncated = true;
+                break;
             }
-        };
-        if ready && allow_library {
-            job.state.set_step("正在读取你的书库…", 40);
-            let mut seen: HashSet<String> = HashSet::new();
-            for page in 1..=LIBRARY_MAX_PAGES {
-                if started.elapsed() > TOTAL_BUDGET {
-                    truncated = true;
-                    break;
-                }
-                match client.fetch_mylibrary(page) {
-                    Ok(items) if items.is_empty() => break,
-                    Ok(items) => {
-                        let mut fresh = 0usize;
-                        for item in items {
-                            let key =
-                                core_key(item.get("title").and_then(Value::as_str).unwrap_or(""));
-                            if key.is_empty() || !seen.insert(key) {
-                                continue;
-                            }
-                            library.push(item);
-                            fresh += 1;
+            match client.fetch_download_history(page) {
+                Ok(items) if items.is_empty() => break,
+                Ok(items) => {
+                    let mut fresh = 0usize;
+                    for item in items {
+                        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+                        let date = item.get("date").and_then(Value::as_str).unwrap_or("");
+                        let key = format!("{title}|{date}");
+                        if title.trim().is_empty() || !seen.insert(key) {
+                            continue;
                         }
-                        counts.library = library.len();
-                        if fresh == 0 {
-                            break;
-                        }
+                        downloads.push(item);
+                        fresh += 1;
                     }
-                    Err(e) => {
-                        failed.push(format!("个人书库：{}", sync_error_text(&e)));
+                    counts.downloads = downloads.len();
+                    if fresh == 0 {
                         break;
                     }
                 }
-                std::thread::sleep(PAGE_THROTTLE);
-            }
-            job.state.set_counts(&counts);
-        }
-        if ready && allow_downloads {
-            job.state.set_step("正在读取下载历史…", 60);
-            let mut seen: HashSet<String> = HashSet::new();
-            for page in 1..=DOWNLOADS_MAX_PAGES {
-                if started.elapsed() > TOTAL_BUDGET {
-                    truncated = true;
+                Err(e) => {
+                    failed.push(format!("下载历史：{}", sync_error_text(&e)));
                     break;
                 }
-                match client.fetch_download_history(page) {
-                    Ok(items) if items.is_empty() => break,
-                    Ok(items) => {
-                        let mut fresh = 0usize;
-                        for item in items {
-                            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-                            let date = item.get("date").and_then(Value::as_str).unwrap_or("");
-                            let key = format!("{title}|{date}");
-                            if title.trim().is_empty() || !seen.insert(key) {
-                                continue;
-                            }
-                            downloads.push(item);
-                            fresh += 1;
-                        }
-                        counts.downloads = downloads.len();
-                        if fresh == 0 {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        failed.push(format!("下载历史：{}", sync_error_text(&e)));
-                        break;
-                    }
-                }
-                std::thread::sleep(PAGE_THROTTLE);
             }
-            job.state.set_counts(&counts);
+            std::thread::sleep(PAGE_THROTTLE);
         }
+        job.state.set_counts(&counts);
     }
 
-    // 5) 落库（快照里空的部分会保留旧值）
+    // 6) 预热搜索缓存：书库派生 6 词 + 全本 4 词 + 热门搜索 6 词（预算不足就跳过）。
+    let keywords = search_keywords_for_sync(&conn, &library);
+    preheat_searches(&conn, &client, &job.state, &started, &keywords);
+
+    // 7) 落库（快照里空的部分会保留旧值）
     job.state.set_step("正在保存推荐数据…", 85);
     let mut hot: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
     if !popular.is_empty() {
@@ -340,12 +359,15 @@ pub(crate) fn run(job: &SyncJob) -> Result<(), String> {
         let _ = dailybooks_core::taste::record_like_titles(&conn, &liked);
     }
 
-    // 6) 登录后：用本地算法生成今日书单（推荐页「为你推荐」）
+    // 8) 登录后：用本地算法生成今日书单（推荐页「为你推荐」）
     if job.logged_in {
         job.state.set_step("正在生成今日推荐…", 92);
         let opts = build_options(job);
         if let Err(e) = recommender::generate(&conn, &opts) {
             failed.push(format!("生成推荐：{e}"));
+        } else {
+            // v3.5 AC4：书单刚生成 → 后台用大模型补推荐理由（单飞，不阻塞同步）。
+            crate::llm_why::spawn_now(&job.db_path);
         }
     }
 
@@ -390,6 +412,100 @@ fn sync_error_text(err: &NetError) -> String {
         NetError::NotLoggedIn => "登录已失效，请重新登录".to_string(),
         other => other.to_string(),
     }
+}
+
+/// 读个人书库（翻页直到空页 / 超预算 / 出错）。
+fn fetch_library_pages(
+    client: &Arc<ZlibClient>,
+    state: &SyncState,
+    started: &Instant,
+    counts: &mut Counts,
+) -> Vec<Value> {
+    let mut library: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for page in 1..=LIBRARY_MAX_PAGES {
+        if started.elapsed() > TOTAL_BUDGET {
+            break;
+        }
+        match client.fetch_mylibrary(page) {
+            Ok(items) if items.is_empty() => break,
+            Ok(items) => {
+                let mut fresh = 0usize;
+                for item in items {
+                    let key =
+                        core_key(item.get("title").and_then(Value::as_str).unwrap_or(""));
+                    if key.is_empty() || !seen.insert(key) {
+                        continue;
+                    }
+                    library.push(item);
+                    fresh += 1;
+                }
+                counts.library = library.len();
+                if fresh == 0 {
+                    break;
+                }
+            }
+            Err(e) => {
+                state.set_failed(vec![format!("个人书库：{}", sync_error_text(&e))], false);
+                break;
+            }
+        }
+        std::thread::sleep(PAGE_THROTTLE);
+    }
+    library
+}
+
+/// 同步阶段要预热的搜索词：书库派生 6 词 + 全本 4 词 + 热门搜索 6 词。
+fn search_keywords_for_sync(conn: &Connection, library: &[Value]) -> Vec<String> {
+    let library_titles: Vec<String> = library
+        .iter()
+        .map(|item| {
+            item.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let liked = dailybooks_core::feedback::liked_authors(conn).unwrap_or_default();
+    let mut words: Vec<String> =
+        recommender::search_keywords(&library_titles, &liked, &[], recommender::SEARCH_MAX_QUERIES);
+    for query in taxonomy::COMPLETE_QUERIES.iter().chain(taxonomy::HOT_QUERIES.iter()) {
+        let word = (*query).to_string();
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
+}
+
+/// 预热搜索缓存：书库派生 6 词 + 全本 4 词 + 热门搜索 6 词（预算不足就跳过）。
+///
+/// 推荐流本身只读缓存（不联网）；这里的联网只发生在同步线程里。
+/// 返回真正联网抓了几次。
+fn preheat_searches(
+    conn: &Connection,
+    client: &Arc<ZlibClient>,
+    state: &SyncState,
+    started: &Instant,
+    keywords: &[String],
+) -> usize {
+    // 预算不足 30 秒就跳过（预热不是必需项，别把同步拖超时）。
+    if started.elapsed() > TOTAL_BUDGET - SEARCH_PREHEAT_BUDGET {
+        return 0;
+    }
+    state.set_step("正在预热搜索缓存…", 70);
+    let day = store::today_local();
+    recommender::preheat_search_cache(conn, keywords, &day, &|kw| {
+        if kw.starts_with("完结") || kw == "全本" || kw == "全集" || kw == "套装" {
+            // 全本栏目的词带年份筛（实测 102 → 34 条）。
+            client.search_years(kw, taxonomy::COMPLETE_YEAR_FROM, "")
+        } else {
+            client.search(kw)
+        }
+        .unwrap_or_default()
+    })
 }
 
 /// 从快照条目里取书名（去重、去空白），供批量写「喜欢」用。

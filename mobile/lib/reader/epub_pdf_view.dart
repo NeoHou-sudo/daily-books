@@ -34,6 +34,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../theme/app_theme.dart';
 import 'reader_theme.dart';
+import 'replace_rules.dart';
 import 'toc_sheet.dart';
 
 /// 排版透传参数：`setTypography` 一次性把这些值推进 WebView（不重建页面）。
@@ -275,6 +276,57 @@ String _jsString(String value) {
       .replaceAll('\u2029', '\\u2029');
 }
 
+// ------------------------------------------------------------------ 文字替换（取文）
+
+/// 对「取出来的文字」（PDF 当前页文本）执行文字替换。
+///
+/// [rulesJson] 与 `replace_rules.dart` 的导出格式一致（`{ enabled, rules: [...] }`）；
+/// [isTitle] 为真时只看「作用于目录标题」的规则，否则看「作用于正文」的规则。
+/// PDF 画面不替换（方案 Q5）：只作用于 [PdfReaderViewState.currentText] 返回的文本。
+/// 规则为空 / 总开关关着 / JSON 损坏时原样返回，不抛异常。
+Future<String> applyReplaceRulesToText(
+  String text,
+  String rulesJson, {
+  required String bookKey,
+  bool isTitle = false,
+}) async {
+  if (text.isEmpty || rulesJson.isEmpty) return text;
+  final ReplaceRuleStore store = ReplaceRuleStore.fromJson(rulesJson);
+  if (!store.hasActiveRules) return text;
+  try {
+    final ReplaceResult result = await applyReplaceRules(
+      text,
+      store.rules,
+      bookKey: bookKey,
+      isTitle: isTitle,
+    );
+    return result.text;
+  } catch (_) {
+    return text;
+  }
+}
+
+/// 生成「给 EPUB 页面下发文字替换规则」的 JS 脚本。
+///
+/// 页面还没 ready（`window.Reader` 还没挂上）时先把规则存进 `window.__pendingReplaceRules`，
+/// 等页面准备好后再补发。抽成纯函数：单测可以拿假实现当「灌 JS」的出口，验证假 JS 调用。
+String epubSetReplaceRulesScript(String rulesJson, {String bookKey = ''}) {
+  return '(function (rulesJson, bookKey) {'
+      ' if (window.Reader && window.Reader.setReplaceRules) {'
+      ' window.Reader.setReplaceRules(rulesJson, bookKey);'
+      ' } else { window.__pendingReplaceRules = [rulesJson, bookKey]; }'
+      '})(${jsonEncode(rulesJson)}, ${jsonEncode(bookKey)})';
+}
+
+/// 把文字替换规则下发到 EPUB 页面（[runJs] 是「往 WebView 灌 JS」的出口）。
+Future<void> sendEpubReplaceRules(
+  String rulesJson, {
+  String bookKey = '',
+  required Future<void> Function(String script) runJs,
+}) {
+  return runJs(epubSetReplaceRulesScript(rulesJson, bookKey: bookKey));
+}
+
 // ------------------------------------------------------------------ EPUB
 
 /// EPUB 阅读视图（EPUB.js）。
@@ -293,10 +345,19 @@ class EpubReaderView extends StatefulWidget {
     this.foregroundColorHex = '#25322A',
     this.fontSize = 18,
     this.lineHeight = 1.8,
+    this.replaceRulesJson = '',
+    this.bookKey = '',
   });
 
   final Uint8List fileBytes;
   final String initialCfi;
+
+  /// 首次打开时内嵌进页面的文字替换规则 JSON（与 `replace_rules.dart` 导出一致）。
+  /// 规则变更用 [EpubReaderViewState.setReplaceRules] 下发，不重建 WebView。
+  final String replaceRulesJson;
+
+  /// 书身份（bookKey）：规则的「仅本书生效」按它匹配。
+  final String bookKey;
   final ValueChanged<ReaderLocation>? onProgress;
   final ValueChanged<String>? onError;
   final String backgroundColorHex;
@@ -318,6 +379,11 @@ class EpubReaderViewState extends State<EpubReaderView> {
   String _error = '';
   int _token = 0;
 
+  /// 页面当前已经生效的规则签名（内嵌进 HTML 或上次 [setReplaceRules] 下发的那份）。
+  String _appliedReplaceSignature = '';
+
+  String get _replaceSignature => '${widget.bookKey}\u0000${widget.replaceRulesJson}';
+
   /// 底层 [WebViewController]；加载失败时为 `null`。
   WebViewController? get controller => _controller;
 
@@ -330,6 +396,8 @@ class EpubReaderViewState extends State<EpubReaderView> {
   @override
   void initState() {
     super.initState();
+    // 首屏 HTML 里已经内嵌了 widget.replaceRulesJson，这一份就是「已生效」。
+    _appliedReplaceSignature = _replaceSignature;
     _prepare();
   }
 
@@ -343,6 +411,19 @@ class EpubReaderViewState extends State<EpubReaderView> {
       });
       _prepare();
     }
+  }
+
+  /// 下发文字替换规则（[rulesJson] 与 `replace_rules.dart` 的导出格式一致）。
+  ///
+  /// 页面在每个 section 的文本节点上做替换（标题用「作用于目录标题」的规则，正文用
+  /// 「作用于正文」的规则）；规则变更后按新规则重算并重载当前位置（当前 CFI）。
+  /// 与首屏内嵌的那份相同就跳过，避免每次重建都白重载一次。
+  Future<void> setReplaceRules(String rulesJson, {String bookKey = ''}) async {
+    final String signature = '$bookKey\u0000$rulesJson';
+    if (signature == _appliedReplaceSignature) return;
+    _appliedReplaceSignature = signature;
+    // 页面还没 ready（window.Reader 还没挂上）时先存起来，页面准备好后再补发。
+    await sendEpubReplaceRules(rulesJson, bookKey: bookKey, runJs: _runJs);
   }
 
   /// 下一页。
@@ -465,6 +546,8 @@ class EpubReaderViewState extends State<EpubReaderView> {
 
   Future<void> _prepare() async {
     final int token = ++_token;
+    // 重开 / 重试时 HTML 会按当前 widget 的规则重新内嵌，签名跟着重置。
+    _appliedReplaceSignature = _replaceSignature;
     try {
       await _ReaderAssets.syncVendorFiles();
       if (!mounted || token != _token) return;
@@ -548,7 +631,9 @@ class EpubReaderViewState extends State<EpubReaderView> {
         .replaceAll('__B64__', _jsString(base64))
         .replaceAll('__INITIAL_CFI__', _jsString(widget.initialCfi))
         .replaceAll('__FONT_SIZE__', widget.fontSize > 0 ? widget.fontSize.toStringAsFixed(1) : '18.0')
-        .replaceAll('__LINE_HEIGHT__', widget.lineHeight > 0 ? widget.lineHeight.toStringAsFixed(2) : '1.80');
+        .replaceAll('__LINE_HEIGHT__', widget.lineHeight > 0 ? widget.lineHeight.toStringAsFixed(2) : '1.80')
+        .replaceAll('__REPLACE_RULES__', _jsString(widget.replaceRulesJson))
+        .replaceAll('__REPLACE_BOOK_KEY__', _jsString(widget.bookKey));
   }
 
   @override
@@ -663,6 +748,91 @@ const String _epubTemplate = r'''<!DOCTYPE html>
     var locationsReady = false;
     var spineLength = 0;
 
+    // ------------------------------------------------------------ 文字替换（v3.6 AC10）
+    // 规则 JSON 与 replace_rules.dart 的导出一致：{ enabled, rules: [...] }。
+    var replaceStore = { enabled: true, rules: [] };
+    var replaceBookKey = __REPLACE_BOOK_KEY__ || '';
+    function loadReplaceStore(raw) {
+      try {
+        var data = (typeof raw === 'string') ? JSON.parse(raw) : raw;
+        if (!data || typeof data !== 'object') return { enabled: true, rules: [] };
+        var list = [];
+        if (Object.prototype.toString.call(data.rules) === '[object Array]') {
+          for (var i = 0; i < data.rules.length; i++) {
+            var r = data.rules[i];
+            if (r && typeof r === 'object' && r.id) list.push(r);
+          }
+        }
+        return { enabled: data.enabled !== false, rules: list };
+      } catch (e) {
+        return { enabled: true, rules: [] };
+      }
+    }
+    // 对一段文字按规则替换；isTitle 为真时只看「作用于目录标题」的规则，
+    // 否则看「作用于正文」的规则（与 applyReplaceRules 同一口径）。
+    function replaceText(text, isTitle) {
+      if (!text || !replaceStore.enabled || !replaceStore.rules.length) return text;
+      var rules = replaceStore.rules.slice().sort(function (a, b) {
+        return (Number(a.order) || 0) - (Number(b.order) || 0);
+      });
+      var out = text;
+      for (var i = 0; i < rules.length; i++) {
+        var rule = rules[i];
+        if (rule.enabled === false) continue;
+        var pattern = rule.pattern == null ? '' : String(rule.pattern);
+        if (!pattern) continue;
+        var inScope = isTitle ? !!rule.scopeTitle : (rule.scopeContent !== false);
+        if (!inScope) continue;
+        var scope = rule.scope == null ? '' : String(rule.scope).trim();
+        if (scope && replaceBookKey.indexOf(scope) < 0) continue;
+        var exclude = rule.excludeScope == null ? '' : String(rule.excludeScope).trim();
+        if (exclude && replaceBookKey.indexOf(exclude) >= 0) continue;
+        var replacement = rule.replacement == null ? '' : String(rule.replacement);
+        try {
+          if (rule.isRegex) {
+            out = out.replace(new RegExp(pattern, 'g'), replacement);
+          } else if (out.indexOf(pattern) >= 0) {
+            out = out.split(pattern).join(replacement);
+          }
+        } catch (e) {}
+      }
+      return out;
+    }
+    // 把一节里的文本节点按规则替换：标题（h1–h6 / title）走标题规则，其余走正文规则。
+    // 原文记在节点上，规则变了能按原文重算（不会越换越长）。
+    function applyReplaceToDocument(doc) {
+      try {
+        var body = doc && doc.body;
+        if (!body) return;
+        var walker = doc.createTreeWalker(body, NodeFilter.SHOW_TEXT, null);
+        var nodes = [];
+        var node;
+        while ((node = walker.nextNode())) nodes.push(node);
+        for (var i = 0; i < nodes.length; i++) {
+          var n = nodes[i];
+          var parent = n.parentNode;
+          var tag = parent && parent.nodeName ? String(parent.nodeName).toLowerCase() : '';
+          var isTitle = tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' ||
+              tag === 'h5' || tag === 'h6' || tag === 'title';
+          if (typeof n.__replaceRaw !== 'string') n.__replaceRaw = String(n.nodeValue || '');
+          var replaced = replaceText(n.__replaceRaw, isTitle);
+          if (replaced !== n.nodeValue) n.nodeValue = replaced;
+        }
+      } catch (e) {}
+    }
+    function applyReplaceToAll() {
+      if (!rendition) return;
+      try {
+        var contents = rendition.getContents();
+        if (!contents || !contents.length) return;
+        for (var i = 0; i < contents.length; i++) {
+          var doc = contents[i] && contents[i].document;
+          if (doc) applyReplaceToDocument(doc);
+        }
+      } catch (e) {}
+    }
+    replaceStore = loadReplaceStore(__REPLACE_RULES__ || '');
+
     function emitProgress(location) {
       if (!location || !location.start) return;
       currentCfi = location.start.cfi || currentCfi;
@@ -724,6 +894,13 @@ const String _epubTemplate = r'''<!DOCTYPE html>
       rendition.on('relocated', function (location) {
         emitProgress(location);
       });
+      // 每个 section 渲染前做文字替换（epub.js 的内容钩子）。
+      try {
+        rendition.hooks.content.register(function (contents) {
+          if (!contents || !contents.document) return;
+          applyReplaceToDocument(contents.document);
+        });
+      } catch (e) {}
       var first = initialCfi ? rendition.display(initialCfi) : rendition.display();
       first.catch(function () {
         // 旧 CFI 失效（例如文件被替换）时退回到开头，避免整本书打不开。
@@ -768,6 +945,19 @@ const String _epubTemplate = r'''<!DOCTYPE html>
                 (c.paddingTop || 0) + 'px ' + (c.paddingRight || 0) + 'px ' +
                   (c.paddingBottom || 0) + 'px ' + (c.paddingLeft || 0) + 'px'
               );
+            }
+          } catch (e) {}
+        },
+        // 下发文字替换规则（JSON 与 replace_rules.dart 的导出一致）。
+        // 规则变了：按原文重算当前已加载的节，并重载当前位置（当前 CFI）。
+        setReplaceRules: function (rulesJson, bookKey) {
+          try {
+            replaceStore = loadReplaceStore(rulesJson);
+            if (typeof bookKey === 'string') replaceBookKey = bookKey;
+            applyReplaceToAll();
+            if (rendition) {
+              var cfi = currentCfi || initialCfi || '';
+              if (cfi) { rendition.display(cfi); } else { rendition.display(); }
             }
           } catch (e) {}
         },
@@ -907,6 +1097,13 @@ const String _epubTemplate = r'''<!DOCTYPE html>
           return out;
         }
       };
+      // 页面准备好之前就下发的规则（setReplaceRules 早于 ready）：这里补发。
+      if (window.__pendingReplaceRules) {
+        try {
+          window.Reader.setReplaceRules(window.__pendingReplaceRules[0], window.__pendingReplaceRules[1]);
+        } catch (e) {}
+        window.__pendingReplaceRules = null;
+      }
       // 点击左右两侧 25% 区域翻页（保持中间可选中文字）。
       document.addEventListener('click', function (ev) {
         var w = window.innerWidth || 0;
@@ -959,6 +1156,12 @@ class PdfReaderViewState extends State<PdfReaderView> {
   String _error = '';
   int _token = 0;
 
+  /// 文字替换规则 JSON（与 `replace_rules.dart` 导出一致）与书身份。
+  /// PDF 画面不替换（方案 Q5）：只作用于 [currentText]（听书 / 书内搜索）取到的文字。
+  String _replaceRulesJson = '';
+  String _replaceBookKey = '';
+
+
   /// 底层 [WebViewController]；加载失败时为 `null`。
   WebViewController? get controller => _controller;
 
@@ -1008,7 +1211,17 @@ class PdfReaderViewState extends State<PdfReaderView> {
     }
   }
 
+  /// 设置文字替换规则（[rulesJson] 与 `replace_rules.dart` 的导出格式一致）。
+  ///
+  /// 只影响之后 [currentText] 返回的文字（听书 / 书内搜索），画面不替换。
+  Future<void> setReplaceRules(String rulesJson, {String bookKey = ''}) async {
+    _replaceRulesJson = rulesJson;
+    _replaceBookKey = bookKey;
+  }
+
   /// 取当前页的纯文本（听书 / 书内搜索用）；取不到时返回空串。
+  ///
+  /// 返回前按 [setReplaceRules] 下发的规则替换（画面不替换，方案 Q5）。
   ///
   /// PDF 的文本要走 worker 异步解析，所以 JS 侧把结果存进 `window.__pdfTextResult`
   /// 再返回一个标记；Dart 侧轮询读取，最多等 3 秒（`getText` 内部也有 3 秒超时）。
@@ -1025,7 +1238,13 @@ class PdfReaderViewState extends State<PdfReaderView> {
         final Object? result = await web.runJavaScriptReturningResult(
           'window.__pdfTextResult',
         );
-        if (result is String) return result;
+        if (result is String) {
+          return await applyReplaceRulesToText(
+            result,
+            _replaceRulesJson,
+            bookKey: _replaceBookKey,
+          );
+        }
         await Future<void>.delayed(const Duration(milliseconds: 250));
       }
     } catch (_) {
@@ -1036,30 +1255,17 @@ class PdfReaderViewState extends State<PdfReaderView> {
 
   /// 在当前页里搜关键词，返回命中位置列表（最多 20 条）。
   ///
-  /// 页文本要异步解析，JS 侧把结果存进 `window.__pdfSearchResult`，
-  /// Dart 侧轮询读取（与 [currentText] 同一套取结果方式）。
+  /// 页文本要异步解析：先取 [currentText]（已按替换规则替换），再在 Dart 侧搜。
   Future<List<ReaderSearchHit>> searchText(String keyword) async {
-    final WebViewController? web = _controller;
-    if (web == null) return const <ReaderSearchHit>[];
     final String word = keyword.trim();
     if (word.isEmpty) return const <ReaderSearchHit>[];
-    try {
-      await web.runJavaScript('window.__pdfSearchResult = null');
-      await web.runJavaScript(
-        'window.Reader && window.Reader.searchText ? '
-        'window.Reader.searchText(${jsonEncode(word)}) : null',
-      );
-      for (int i = 0; i < 14; i++) {
-        final Object? raw = await web.runJavaScriptReturningResult(
-          'window.__pdfSearchResult',
-        );
-        if (raw is String) return parseSearchHits(raw);
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-    } catch (_) {
-      // 忽略：返回空结果由调用方按「没搜到」处理。
-    }
-    return const <ReaderSearchHit>[];
+    final String text = await currentText();
+    if (text.isEmpty) return const <ReaderSearchHit>[];
+    final List<BookSearchHit> hits = searchTextInBook(text, word, limit: 20);
+    return <ReaderSearchHit>[
+      for (final BookSearchHit hit in hits)
+        ReaderSearchHit(index: hit.offset, snippet: hit.snippet),
+    ];
   }
 
   Future<void> _runJs(String script) async {

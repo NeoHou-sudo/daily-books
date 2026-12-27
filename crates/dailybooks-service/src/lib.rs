@@ -7,6 +7,7 @@
 
 mod covers;
 mod download_jobs;
+mod douban_cold;
 mod douban_enrich;
 mod feed;
 mod handlers_backup;
@@ -15,6 +16,7 @@ mod handlers_core;
 mod handlers_net;
 mod handlers_sources;
 mod handlers_tts;
+mod llm_why;
 mod zlib_sync;
 
 use dailybooks_store as store;
@@ -224,6 +226,16 @@ impl AppService {
             zlib_sync: Arc::new(zlib_sync::SyncState::default()),
             download_jobs: download_jobs::new_job_map(),
         };
+        // 启动时把上次的下载额度读进内存：冷启动也能按额度扣减，不再「今天一本没扣」。
+        if let Some(quota) = store::get_state(&conn, "zlib_quota")
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_value::<dailybooks_net::zlib::Quota>(value).ok())
+        {
+            if let Ok(mut guard) = svc.zlib_quota.lock() {
+                *guard = Some(quota);
+            }
+        }
         svc.apply_tts_settings(&settings);
         Ok(svc)
     }

@@ -275,6 +275,8 @@ fn books_today(svc: &AppService, params: &Value) -> Result<Value, String> {
     let want = resolve_book_count(params, &settings)?;
     let opts = build_options(svc, &settings, want);
     let list = recommender::today_booklist(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
+    // v3.5 AC4：书单没有全部大模型理由时，后台补一轮（60 秒冷却 + 单飞，不阻塞本次返回）。
+    let _ = crate::llm_why::maybe_spawn_gap(&conn, svc.db_path(), 60.0);
     Ok(booklist_value(&list))
 }
 
@@ -284,6 +286,7 @@ fn books_refresh(svc: &AppService, params: &Value) -> Result<Value, String> {
     let want = resolve_book_count(params, &settings)?;
     let opts = build_options(svc, &settings, want);
     let list = recommender::generate(&conn, &opts).map_err(|e| e.to_string())?;
+    let _ = crate::llm_why::maybe_spawn_gap(&conn, svc.db_path(), 60.0);
     Ok(booklist_value(&list))
 }
 
@@ -293,6 +296,7 @@ fn books_reshuffle(svc: &AppService, params: &Value) -> Result<Value, String> {
     let want = resolve_book_count(params, &settings)?;
     let opts = build_options(svc, &settings, want);
     let list = recommender::reshuffle(&conn, Some(want), &opts).map_err(|e| e.to_string())?;
+    let _ = crate::llm_why::maybe_spawn_gap(&conn, svc.db_path(), 60.0);
     Ok(booklist_value(&list))
 }
 
@@ -304,6 +308,7 @@ fn books_refill(svc: &AppService, params: &Value) -> Result<Value, String> {
     let opts = build_options(svc, &settings, want);
     let list = recommender::refill(&conn, None, only_remove, &opts).map_err(|e| e.to_string())?;
     let refilled = list.refilled.unwrap_or(0);
+    let _ = crate::llm_why::maybe_spawn_gap(&conn, svc.db_path(), 60.0);
     Ok(json!({
         "ok": true,
         "day": list.day,
@@ -328,28 +333,6 @@ fn books_history(svc: &AppService, params: &Value) -> Result<Value, String> {
         })
         .collect();
     Ok(json!({"ok": true, "items": items}))
-}
-
-fn active_provider(
-    conn: &Connection,
-    settings: &Value,
-) -> Result<Option<store::LlmProvider>, String> {
-    let providers = store::list_providers(conn).map_err(|e| e.to_string())?;
-    let preferred = settings
-        .get("llm_provider_id")
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => String::new(),
-        })
-        .unwrap_or_default();
-    let chosen = providers
-        .iter()
-        .filter(|p| p.enabled)
-        .find(|p| !preferred.is_empty() && p.id.to_string() == preferred)
-        .or_else(|| providers.iter().find(|p| p.enabled))
-        .cloned();
-    Ok(chosen)
 }
 
 /// `books.detail`：豆瓣条目（简介 / 短评 / 出版信息 / 评分）+ 当当价格。
@@ -578,98 +561,8 @@ fn books_fill_llm_why(svc: &AppService, params: &Value) -> Result<Value, String>
         Some(d) if !d.is_empty() => d,
         _ => store::today_local(),
     };
-    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
-    let Some(provider) = active_provider(&conn, &settings)? else {
-        return Ok(json!({"ok": true, "updated": 0}));
-    };
-    let api_key = match store::get_provider_key(&conn, provider.id).map_err(|e| e.to_string())? {
-        Some(key) if !key.trim().is_empty() => key,
-        _ => return Ok(json!({"ok": true, "updated": 0})),
-    };
-    let Some(mut list) = recommender::get_booklist(&conn, &day).map_err(|e| e.to_string())? else {
-        return Ok(json!({"ok": true, "updated": 0}));
-    };
-    let targets: Vec<Book> = list
-        .books
-        .iter()
-        .filter(|book| book.why_source != "llm")
-        .cloned()
-        .collect();
-    if targets.is_empty() {
-        return Ok(json!({"ok": true, "updated": 0}));
-    }
-
-    let listing = targets
-        .iter()
-        .enumerate()
-        .map(|(idx, book)| {
-            let author = if book.author.trim().is_empty() {
-                "作者未知"
-            } else {
-                book.author.trim()
-            };
-            format!(
-                "{}. 《{}》｜{}｜{}｜{}",
-                idx + 1,
-                book.title,
-                author,
-                book.category,
-                book.source_label
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let messages = vec![
-        (
-            "system".to_string(),
-            "你是中文图书编辑，推荐语简洁、具体、不夸张，不使用感叹号。".to_string(),
-        ),
-        (
-            "user".to_string(),
-            format!(
-                "下面是今天的候选书单。请为每一本写一句话推荐理由（20~40 个汉字），\
-                 说明它适合什么样的读者或阅读场景。严格按「序号. 理由」的格式逐行输出，\
-                 不要重复书名，不要编造评分、销量或奖项。\n\n{listing}"
-            ),
-        ),
-    ];
-    let net_provider = dailybooks_net::llm::LlmProvider {
-        id: provider.id,
-        name: provider.name.clone(),
-        kind: provider.kind.clone(),
-        base_url: provider.base_url.clone(),
-        model: provider.model.clone(),
-        api_key,
-        enabled: provider.enabled,
-    };
-    // 失败静默：不影响书单，updated 返回 0。
-    let reply = match dailybooks_net::llm::chat(
-        &net_provider,
-        &messages,
-        0.7,
-        dailybooks_net::llm::DEFAULT_TIMEOUT,
-    ) {
-        Ok(reply) => reply,
-        Err(_) => return Ok(json!({"ok": true, "updated": 0})),
-    };
-    let reasons = recommender::parse_llm_reasons(&reply, &targets);
-    if reasons.is_empty() {
-        return Ok(json!({"ok": true, "updated": 0}));
-    }
-    let mut updated = 0i64;
-    for book in list.books.iter_mut() {
-        if let Some(text) = reasons.get(&taxonomy::core_key(&book.title)) {
-            if book.why != *text || book.why_source != "llm" {
-                book.why = text.clone();
-                book.why_source = "llm".to_string();
-                updated += 1;
-            }
-        }
-    }
-    if updated > 0 {
-        recommender::save_booklist(&conn, &day, &list.books, &list.pool)
-            .map_err(|e| e.to_string())?;
-    }
+    // v3.5 AC4：与后台线程共用同一套逻辑（`llm_why::run_once`），不再两套实现。
+    let updated = crate::llm_why::run_once(&conn, &day)?;
     Ok(json!({"ok": true, "updated": updated}))
 }
 

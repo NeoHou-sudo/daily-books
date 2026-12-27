@@ -180,6 +180,17 @@ fn cached_quota(svc: &AppService, conn: &Connection) -> Option<zlib::Quota> {
         .filter(|q| q.limit > 0 || q.used > 0 || !q.checked_at.trim().is_empty())
 }
 
+/// 内存里没额度时回退读持久化（冷启动 / 未登录），没有记录时返回 `null`。
+fn persisted_quota_json(conn: &Connection) -> Value {
+    store::get_state(conn, "zlib_quota")
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value::<zlib::Quota>(value).ok())
+        .filter(|q| q.limit > 0 || q.used > 0 || !q.checked_at.trim().is_empty())
+        .map(|q| quota_json(&q))
+        .unwrap_or(Value::Null)
+}
+
 fn set_session(svc: &AppService, client: Option<Arc<zlib::ZlibClient>>) {
     if let Ok(mut guard) = svc.zlib.lock() {
         *guard = client;
@@ -269,7 +280,8 @@ fn zlib_status(svc: &AppService) -> Result<Value, String> {
             .map(|q| quota_json(&q))
             .unwrap_or(Value::Null)
     } else {
-        Value::Null
+        // 未登录 / 内存里没额度时回退读持久化：重启后额度不该显示成空。
+        persisted_quota_json(&conn)
     };
     Ok(json!({
         "ok": true,
@@ -857,22 +869,23 @@ fn download_dir(svc: &AppService, settings: &Value) -> PathBuf {
 }
 
 fn download_run(svc: &AppService, params: &Value) -> Result<Value, String> {
-    let titles_val = params
-        .get("titles")
-        .ok_or_else(|| "请提供要下载的书名列表".to_string())?;
-    let arr = titles_val
-        .as_array()
-        .ok_or_else(|| "参数 titles 必须是字符串数组".to_string())?;
-    let mut titles: Vec<String> = Vec::new();
-    for (idx, value) in arr.iter().enumerate() {
-        let text = value
-            .as_str()
-            .ok_or_else(|| format!("参数 titles 的第 {} 项必须是字符串", idx + 1))?;
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            titles.push(trimmed.to_string());
-        }
-    }
+    // 入参两种写法都收：`items`（带作者 / 封皮 / 格式，新写法）与 `titles`（老写法，保留兼容）。
+    let (titles, requests) = parse_download_items(params)?;
+    let auto_shelve = get_opt_bool(params, "auto_shelve")?.unwrap_or(true);
+    let status = get_opt_str(params, "status")?.unwrap_or_else(|| "want".to_string());
+    queue_download(svc, titles, requests, auto_shelve, &status)
+}
+
+/// 内部入队一个下载任务（`bookshelf.add{download:true}` 也走这里，不走 FFI）。
+///
+/// 下载完后：写下载记录（含作者 / 封皮）→ 成功项写书架与书库 → 记「喜欢」→ 扣额度。
+pub(crate) fn queue_download(
+    svc: &AppService,
+    titles: Vec<String>,
+    requests: Vec<crate::download_jobs::DownloadRequest>,
+    auto_shelve: bool,
+    shelve_status: &str,
+) -> Result<Value, String> {
     if titles.is_empty() {
         return Err("请提供要下载的书名列表".to_string());
     }
@@ -950,6 +963,9 @@ fn download_run(svc: &AppService, params: &Value) -> Result<Value, String> {
     crate::download_jobs::start(crate::download_jobs::DownloadJob {
         job_id: job_id.clone(),
         titles: titles.clone(),
+        requests,
+        auto_shelve,
+        shelve_status: shelve_status.to_string(),
         client,
         dest_dir,
         prefer,
@@ -963,6 +979,82 @@ fn download_run(svc: &AppService, params: &Value) -> Result<Value, String> {
         disabled_formats,
     });
     Ok(json!({"ok": true, "job_id": job_id, "queued": titles.len() as i64}))
+}
+
+/// 解析下载入参：`items:[{title,author,cover,format}]`（新写法）与 `titles:[...]`（老写法）都能收。
+///
+/// 两者都传时以 `items` 为准（它带了封皮与作者）；只给 `titles` 时作者 / 封皮留空。
+fn parse_download_items(
+    params: &Value,
+) -> Result<(Vec<String>, Vec<crate::download_jobs::DownloadRequest>), String> {
+    let mut titles: Vec<String> = Vec::new();
+    let mut requests: Vec<crate::download_jobs::DownloadRequest> = Vec::new();
+    if let Some(items_val) = params.get("items") {
+        let arr = items_val.as_array().ok_or_else(|| "参数 items 必须是数组".to_string())?;
+        for (idx, value) in arr.iter().enumerate() {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| format!("参数 items 的第 {} 项必须是对象", idx + 1))?;
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if title.is_empty() {
+                continue;
+            }
+            let request = crate::download_jobs::DownloadRequest {
+                title: title.to_string(),
+                author: obj
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                cover: obj
+                    .get("cover")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                format: obj
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase(),
+            };
+            titles.push(request.title.clone());
+            requests.push(request);
+        }
+    }
+    // 只有 `titles` 时按老写法补：作者 / 封皮留空，由下载完成后按书名找。
+    if requests.is_empty() {
+        let arr = params
+            .get("titles")
+            .ok_or_else(|| "请提供要下载的书名列表".to_string())?
+            .as_array()
+            .ok_or_else(|| "参数 titles 必须是字符串数组".to_string())?;
+        for (idx, value) in arr.iter().enumerate() {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("参数 titles 的第 {} 项必须是字符串", idx + 1))?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            titles.push(trimmed.to_string());
+            requests.push(crate::download_jobs::DownloadRequest::default());
+        }
+    }
+    if titles.is_empty() {
+        return Err("请提供要下载的书名列表".to_string());
+    }
+    if titles.len() > 10 {
+        return Err("一次最多下载 10 本".to_string());
+    }
+    Ok((titles, requests))
 }
 
 /// `download.status`：查后台下载任务的进度与结果。
@@ -1252,4 +1344,182 @@ fn mail_magic(svc: &AppService, params: &Value) -> Result<Value, String> {
         "elapsed": result.elapsed,
         "message": result.message,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppService;
+    use std::sync::Mutex;
+
+    /// 并发测试串行化：`AppService::new` 会改写全局 `DAILY_BOOKS_HOME`。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn service() -> (AppService, std::sync::MutexGuard<'static, ()>) {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+        let svc = AppService::new(Some(dir.path().to_path_buf()))
+            .expect("创建测试服务失败");
+        Box::leak(Box::new(dir));
+        (svc, guard)
+    }
+
+    /// 离线写入「已登录过的额度」：不联网，直接落 `door_state` 与密钥。
+    fn seed_quota(svc: &AppService, checked_at: &str, used: i64, remaining: i64) {
+        let conn = svc.conn().expect("连接数据库失败");
+        let key = svc.secret_key_path();
+        store::set_secret_with_key(&conn, &key, SECRET_ZLIB_EMAIL, "t@example.com")
+            .expect("写邮箱失败");
+        store::set_secret_with_key(&conn, &key, SECRET_ZLIB_PASSWORD, "secret")
+            .expect("写密码失败");
+        store::set_state(
+            &conn,
+            "zlib_quota",
+            &json!({
+                "used": used,
+                "limit": 10,
+                "remaining": remaining,
+                "reset_text": "明日 0 点",
+                "checked_at": checked_at,
+            }),
+        )
+        .expect("写额度失败");
+    }
+
+    #[test]
+    fn app_service_loads_persisted_quota_into_memory() {
+        // 先在一个数据目录里写下额度，再用同一个目录新建服务（模拟重启）。
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+        {
+            let svc = AppService::new(Some(dir.path().to_path_buf())).expect("创建服务失败");
+            seed_quota(&svc, "2026-12-27 09:00", 1, 9);
+        }
+        // 重启：内存额度应从持久化读回来。
+        let svc = AppService::new(Some(dir.path().to_path_buf())).expect("重启服务失败");
+        let in_memory = svc.zlib_quota.lock().unwrap().clone();
+        assert_eq!(
+            in_memory.as_ref().map(|q| q.remaining),
+            Some(9),
+            "启动时要把额度读进内存"
+        );
+        assert_eq!(
+            in_memory.as_ref().map(|q| q.checked_at.clone()),
+            Some("2026-12-27 09:00".to_string()),
+            "检查时间要一起读回来（扣减靠它判账号）"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn zlib_status_quota_falls_back_to_persisted() {
+        let (svc, _guard) = service();
+        // 冷启动（未登录）时 quota 回退读持久化，不是 null。
+        seed_quota(&svc, "2026-12-27 09:00", 2, 8);
+        let v = svc.dispatch("zlib.status", &json!({}));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(
+            v["quota"]["remaining"], 8,
+            "未登录也要能读到持久化额度：{v}"
+        );
+    }
+
+    #[test]
+    fn download_run_accepts_items_with_cover_and_author() {
+        let (svc, _guard) = service();
+        seed_quota(&svc, "2026-12-27 09:00", 0, 10);
+        let v = svc.dispatch(
+            "download.run",
+            &json!({
+                "items": [
+                    {"title": "斗破苍穹", "author": "天蚕土豆", "cover": "https://img.example/a.jpg", "format": "epub"},
+                    {"title": "  ", "author": "空标题应跳过"}
+                ]
+            }),
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["job_id"].as_str().is_some(), "应有 job_id");
+        assert_eq!(v["queued"], 1, "空标题项要跳过：{v}");
+
+        // 老写法（只给 titles）仍然可用。
+        let old = svc.dispatch("download.run", &json!({"titles": ["剑来"]}));
+        assert_eq!(old["ok"], true, "老写法要兼容：{old}");
+        assert_eq!(old["queued"], 1);
+        assert!(svc.download_jobs.lock().unwrap().len() >= 2, "两批任务都应入表");
+    }
+
+    #[test]
+    fn download_run_items_invalid_is_chinese_error() {
+        let (svc, _guard) = service();
+        let v = svc.dispatch("download.run", &json!({"items": "不是数组"}));
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("items"));
+        let v2 = svc.dispatch("download.run", &json!({}));
+        assert_eq!(v2["ok"], false, "两个入参都不给应报错");
+        // 全空标题项按「没有可下载的书」处理，报中文错误。
+        let v3 = svc.dispatch("download.run", &json!({"items": [{"title": "  "}]}));
+        assert_eq!(v3["ok"], false, "{v3}");
+        assert!(
+            v3["error"].as_str().unwrap().contains("书名"),
+            "错误要中文说明：{v3}"
+        );
+    }
+
+    #[test]
+    fn download_status_is_three_state_with_cover_and_quota() {
+        let (svc, _guard) = service();
+        // 不存在的任务号：中文错误。
+        let missing = svc.dispatch("download.status", &json!({"job_id": "没有这个"}));
+        assert_eq!(missing["ok"], false, "{missing}");
+        // 摆一个已完成的部分成功任务，验证字段齐全。
+        let job_id = "dl-test";
+        let handle = crate::download_jobs::insert_job(&svc.download_jobs, job_id, 2);
+        {
+            let mut state = handle.lock().unwrap();
+            state.running = false;
+            state.done = 2;
+            state.ok_count = 1;
+            state.quota_remaining = Some(8);
+            state.results = vec![
+                json!({"ok": true, "title": "斗破苍穹", "cover": "https://img.example/a.jpg", "error": ""}),
+                json!({"ok": false, "title": "无源书", "cover": "", "error": "没有可下载的版本"}),
+            ];
+        }
+        let v = svc.dispatch("download.status", &json!({"job_id": job_id}));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"], "done", "部分成功应是 done：{v}");
+        assert_eq!(v["progress"], 1.0);
+        assert_eq!(v["ok_count"], 1);
+        assert_eq!(v["quota_remaining"], 8, "要带剩余额度");
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["results"][0]["cover"], "https://img.example/a.jpg");
+        assert_eq!(v["results"][1]["error"], "没有可下载的版本");
+
+        // 一本都没成功时是 failed。
+        let handle2 = crate::download_jobs::insert_job(&svc.download_jobs, "dl-failed", 1);
+        {
+            let mut state = handle2.lock().unwrap();
+            state.running = false;
+            state.done = 1;
+            state.ok_count = 0;
+            state.results =
+                vec![json!({"ok": false, "title": "找不到", "error": "搜索不到这本书"})];
+        }
+        let failed = svc.dispatch("download.status", &json!({"job_id": "dl-failed"}));
+        assert_eq!(failed["state"], "failed", "全部失败应是 failed：{failed}");
+        assert_eq!(failed["quota_remaining"], Value::Null, "没扣额度时为空");
+
+        // 运行中：state=running，进度按已完成本数算。
+        let handle3 = crate::download_jobs::insert_job(&svc.download_jobs, "dl-running", 5);
+        {
+            let mut state = handle3.lock().unwrap();
+            state.running = true;
+            state.done = 2;
+            state.results = vec![json!({"ok": true, "title": "下一本"})];
+        }
+        let running = svc.dispatch("download.status", &json!({"job_id": "dl-running"}));
+        assert_eq!(running["state"], "running", "{running}");
+        assert_eq!(running["progress"], 0.4, "进度按完成本数算");
+        assert_eq!(running["current"], "下一本", "运行中要给出正在下的书名");
+    }
 }

@@ -1068,6 +1068,7 @@ fn build_card(attrs: &HashMap<String, String>, inner: &str) -> Option<Value> {
         "cover": first_cover_src(inner),
         "href": href,
         "url": href,
+        "book_id": book_id_from_href(&href),
     }))
 }
 
@@ -1102,7 +1103,10 @@ pub fn parse_search_cards(html: &str) -> Vec<Value> {
             }
         };
         if let Some(card) = build_card(&attrs, inner) {
-            cards.push(card);
+            // 模板占位卡片（`${book.title}`）不是书，丢弃。
+            if !is_template_card(&card) {
+                cards.push(card);
+            }
         }
         pos = next_pos.max(whole.end());
     }
@@ -1162,6 +1166,34 @@ pub fn guess_language(title: &str) -> &'static str {
     } else {
         "english"
     }
+}
+
+/// 标题里含汉字：这类书即便页面写的 `language` 是 `english` 也不该被覆盖
+/// （v3.5 AC1：`13.67` 这类纯数字/符号书名靠标题猜语言更准）。
+pub fn title_has_chinese(title: &str) -> bool {
+    title
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// 模板未渲染的占位卡片：Z-Library 偶发把 `${book.title}` 这类模板串当成一本书返回。
+///
+/// 判定：标题含 `${`（模板标记），或 `book_id` 为空且标题以 `${` 开头。
+pub fn is_template_card(card: &Value) -> bool {
+    template_card(&card_text(card, "title"), &card_text(card, "book_id"))
+}
+
+/// [`is_template_card`] 的字段级版本（解析过程中逐字段判定时用）。
+pub fn template_card(title: &str, book_id: &str) -> bool {
+    let title = title.trim();
+    if title.contains("${") {
+        return true;
+    }
+    book_id.trim().is_empty() && title.starts_with("${")
+}
+
+fn card_text(card: &Value, key: &str) -> String {
+    card.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 /// 从首页 HTML 里取 Z-Recommend 的种子书 id（`/users/zrecommended#id,id,...`）。
@@ -1256,6 +1288,14 @@ pub fn parse_cover_cards(html: &str) -> Vec<Value> {
 /// 从 `/book/<id>` 链接里取书 id。
 static BOOK_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/book/([^/?#]+)").expect("BOOK_ID_RE 编译失败"));
+
+/// 从详情页链接里取书 id；取不到返回空串（不编造）。
+fn book_id_from_href(href: &str) -> String {
+    BOOK_ID_RE
+        .captures(href)
+        .map(|c| c[1].to_string())
+        .unwrap_or_default()
+}
 
 /// 解析下载历史页的 `<tr class="dstats-row">` 行。
 ///
@@ -2378,19 +2418,43 @@ impl ZlibClient {
                     .map(|v| v.as_str().unwrap_or("").is_empty())
                     .unwrap_or(true)
                 {
-                    let id = BOOK_ID_RE
-                        .captures(&href)
-                        .map(|c| c[1].to_string())
-                        .unwrap_or_default();
-                    obj.insert("book_id".to_string(), Value::String(id));
+                    obj.insert(
+                        "book_id".to_string(),
+                        Value::String(book_id_from_href(&href)),
+                    );
                 }
-                obj.insert(
-                    "language".to_string(),
-                    Value::String(
-                        guess_language(&obj.get("title").and_then(Value::as_str).unwrap_or(""))
-                            .to_string(),
-                    ),
-                );
+                // v3.5 AC1：页面自带 language 是可信值（书库页 `13.67` 这类
+                // 中文书也会被标成 english，但标题含汉字时以标题为准），
+                // 只有页面没给 language 时才按标题猜。
+                let title = obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let page_language = obj
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                let language = if page_language.is_empty() {
+                    guess_language(&title).to_string()
+                } else if matches!(page_language.as_str(), "chinese" | "zh" | "中文") {
+                    page_language
+                } else if title_has_chinese(&title) {
+                    // 标题含汉字却标成英文：以标题为准（Z-Library 对纯数字书名会猜错）。
+                    "chinese".to_string()
+                } else {
+                    page_language
+                };
+                obj.insert("language".to_string(), Value::String(language));
+                // 模板占位卡片（`${book.title}`）不是书，直接丢掉。
+                if template_card(
+                    obj.get("title").and_then(Value::as_str).unwrap_or(""),
+                    obj.get("book_id").and_then(Value::as_str).unwrap_or(""),
+                ) {
+                    continue;
+                }
             }
         }
         Ok(cards)
@@ -2492,13 +2556,31 @@ impl ZlibClient {
 
     /// 搜索书名，返回卡片列表（`title` / `author` / `extension` / `rating` /
     /// `language` / `year` / `publisher` / `filesize` / `href` / `url`）。
+    ///
+    /// `year_from` 非空时追加 `yearFrom` 查询参数（实测有效，用于「全本 / 全集」栏目）。
     pub fn search(&self, keyword: &str) -> Result<Vec<Value>, NetError> {
+        self.search_years(keyword, "", "")
+    }
+
+    /// [`search`] 的年份区间版本：`year_from` / `year_to` 为空时等价于 [`search`]。
+    pub fn search_years(
+        &self,
+        keyword: &str,
+        year_from: &str,
+        year_to: &str,
+    ) -> Result<Vec<Value>, NetError> {
         let keyword = keyword.trim();
         if keyword.is_empty() {
             return Err(NetError::Other("搜索关键词为空".to_string()));
         }
         let base = self.require_base()?;
-        let url = format!("{base}/s/{}?", urlencoding::encode(keyword));
+        let mut url = format!("{base}/s/{}?", urlencoding::encode(keyword));
+        if !year_from.trim().is_empty() {
+            url.push_str(&format!("yearFrom={}", urlencoding::encode(year_from.trim())));
+        }
+        if !year_to.trim().is_empty() {
+            url.push_str(&format!("yearTo={}", urlencoding::encode(year_to.trim())));
+        }
         let mut resp = self.send_request(Method::GET, &url, None, SEARCH_TIMEOUT)?;
         let mut html = String::from_utf8_lossy(&resp.body).into_owned();
 
@@ -3041,6 +3123,39 @@ mod tests {
     }
 
     // ------------------------------------------------------------ 搜索卡片
+
+    #[test]
+    fn parse_search_cards_drops_template_placeholders() {
+        // v3.5 AC1：模板未渲染的占位卡片（`${book.title}`）不是书。
+        let html = r#"
+        <html><body>
+        <z-bookcard href="/book/9" extension="epub">
+            <div slot="title">${book.title}</div><div slot="author">${book.author}</div>
+        </z-bookcard>
+        <z-bookcard href="/book/10" extension="epub">
+            <div slot="title">正常书</div><div slot="author">作者</div>
+        </z-bookcard>
+        </body></html>
+        "#;
+        let cards = parse_search_cards(html);
+        assert_eq!(cards.len(), 1, "模板占位卡片应被过滤：{cards:?}");
+        assert_eq!(cards[0]["title"], "正常书");
+
+        // 无 href 的纯模板条目同样识别。
+        assert!(is_template_card(&json!({"title": "${book.title}"})));
+        assert!(is_template_card(&json!({"title": "${book.title}", "book_id": ""})));
+        assert!(!is_template_card(&json!({"title": "三体", "book_id": "12"})));
+        assert!(!is_template_card(&json!({"title": "三体"})));
+    }
+
+    #[test]
+    fn parse_search_cards_reads_book_id_from_href() {
+        let cards = parse_search_cards(
+            r#"<z-bookcard href="/book/777/xyz"><div slot="title">书库里的书</div></z-bookcard>"#,
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["book_id"], "777");
+    }
 
     #[test]
     fn parse_search_cards_handles_zbookcard_variants() {
@@ -3931,6 +4046,82 @@ mod tests {
             logged.fetch_mylibrary(2).unwrap_err(),
             NetError::NotLoggedIn
         ));
+    }
+
+    #[test]
+    fn mock_mylibrary_keeps_chinese_title_language_and_drops_template_card() {
+        // v3.5 AC1：书库页里标题含汉字时以标题判语言（页面 language 不可信）；
+        // 标题没有汉字时保留页面值；模板占位卡片不出现在书库里。
+        let server = MockServer::start(|req| {
+            respond_html(
+                req,
+                200,
+                r#"<z-bookcard href="/book/777/xyz" extension="epub" language="english">
+                <div slot="title">神墓：辰东作品</div><div slot="author">某作者</div></z-bookcard>
+                <z-bookcard href="/book/778/abc" extension="epub" language="english">
+                <div slot="title">13.67</div><div slot="author">某作者</div></z-bookcard>
+                <z-bookcard href="/book/779/def" extension="epub">
+                <div slot="title">${book.title}</div></z-bookcard>"#,
+            )
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        *client.profile_url.lock().unwrap() = format!("{}/profile/1", server.base);
+        let cards = client.fetch_mylibrary(1).unwrap();
+        assert_eq!(cards.len(), 2, "模板卡片应被丢弃：{cards:?}");
+        let by_title: std::collections::HashMap<String, Value> = cards
+            .iter()
+            .map(|c| (c["title"].as_str().unwrap().to_string(), c.clone()))
+            .collect();
+        // 标题含汉字 → 以标题为准，判成中文。
+        assert_eq!(by_title["神墓：辰东作品"]["language"], "chinese");
+        // 标题无汉字 → 保留页面值 english。
+        assert_eq!(by_title["13.67"]["language"], "english");
+        assert_eq!(by_title["13.67"]["book_id"], "778");
+    }
+
+    #[test]
+    fn mock_search_sends_year_from_and_parses_cards() {
+        // v3.5 AC1：「全本」栏目预热要用 yearFrom 筛出近年成书（实测 102 → 34 条）。
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let server = MockServer::start(move |req| {
+            cap.lock().unwrap().push(req.url().to_string());
+            respond_html(
+                req,
+                200,
+                r#"<z-bookcard href="/book/501/abc" extension="epub" rating="4.6">
+                <div slot="title">斗破苍穹</div><div slot="author">天蚕土豆</div></z-bookcard>"#,
+            );
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        let cards = client.search_years("斗破苍穹", "2010", "").unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["title"], "斗破苍穹");
+        assert_eq!(cards[0]["book_id"], "501");
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("yearFrom=2010"), "{}", logs[0]);
+    }
+
+    #[test]
+    fn mock_search_without_years_omits_year_params() {
+        // 老行为不变：不传年份时 URL 里不带 yearFrom / yearTo。
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let server = MockServer::start(move |req| {
+            cap.lock().unwrap().push(req.url().to_string());
+            respond_html(
+                req,
+                200,
+                r#"<z-bookcard href="/book/502/abc"><div slot="title">正常书</div></z-bookcard>"#,
+            );
+        });
+        let client = ZlibClient::new(&server.base, "", "");
+        assert_eq!(client.search("正常书").unwrap().len(), 1);
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(!logs[0].contains("yearFrom"), "{}", logs[0]);
+        assert!(!logs[0].contains("yearTo"), "{}", logs[0]);
     }
 
     #[test]

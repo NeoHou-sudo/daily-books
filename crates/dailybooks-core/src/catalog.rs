@@ -7,7 +7,8 @@
 //! 查表，因此两边看到的是同一份数据。
 
 use crate::model::{
-    BookSeed, CatalogBook, CatalogSearchResult, CatalogStats, FormatCount, Snapshot, TagCount,
+    BookSeed, CatalogBook, CatalogSearchResult, CatalogStats, FormatCount, LibrarySeedRow,
+    Snapshot, TagCount,
 };
 use crate::taxonomy::{
     category_title, clean_author, clean_text, core_key, display_title, primary_category, year_of,
@@ -717,6 +718,23 @@ fn rows_by_origin(conn: &Connection, origin: &str) -> rusqlite::Result<Vec<BookS
 /// 书库里已有的书（title/author），供推荐模块排除「已拥有」。
 pub fn library_rows(conn: &Connection) -> rusqlite::Result<Vec<BookSeed>> {
     rows_by_origin(conn, ORIGIN_LIBRARY)
+}
+
+/// 书库里带 `book_id` 的书（v3.5 AC1：拿 id 当 Z-Recommend 的种子）。
+pub fn library_seed_rows(conn: &Connection) -> rusqlite::Result<Vec<LibrarySeedRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT title, author, book_id, rating FROM catalog_books WHERE origin = '{ORIGIN_LIBRARY}' \
+         ORDER BY rating DESC, id DESC"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(LibrarySeedRow {
+            title: row_str(row, "title")?,
+            author: row_str(row, "author")?,
+            book_id: row_str(row, "book_id")?,
+            rating: row_f64(row, "rating")?,
+        })
+    })?;
+    rows.collect()
 }
 
 /// 下载历史里的书（title/author），同样用于排除「已拥有」。

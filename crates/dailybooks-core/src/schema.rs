@@ -295,6 +295,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // v3.4：目录封皮 + 豆瓣评分/评分人数（旧库增量补列，不清库）。
     ensure_column(conn, "catalog_books", "cover", "TEXT NOT NULL DEFAULT ''")?;
+    // v3.6：下载记录带上作者与封皮（下载完成后进书架 / 推荐流都要用）。
+    ensure_column(conn, "downloads", "author", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "downloads", "cover", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "douban_content", "rating", "REAL NOT NULL DEFAULT 0")?;
     ensure_column(conn, "douban_content", "votes", "INTEGER NOT NULL DEFAULT 0")?;
     let missing: i64 = conn.query_row(

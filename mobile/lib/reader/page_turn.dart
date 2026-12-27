@@ -12,6 +12,7 @@
 /// - [ReaderPageTurn.scroll] 上下滚动由上层直接给滚动视图，本文件不参与。
 library;
 
+import 'dart:math' as math;
 import 'dart:ui' as ui show Gradient;
 
 import 'package:flutter/material.dart';
@@ -449,6 +450,140 @@ class _PageTurnPageState extends State<PageTurnPage>
   }
 }
 
+/// 折角边缘（二次贝塞尔：起点 [start] → 控制点 [control] → 终点 [end]）与页面边框的交点。
+///
+/// 返回按曲线参数升序排好的交点；以下情况返回 `null`（交点不合法，落在页外），
+/// 仿真翻页此时退化为整页直出（不画折角）：
+/// - 曲线（连同控制点带出的弧度）有任何一段落在页面外；
+/// - 与页面边框的交点不足两个（定不出折角边缘）。
+List<Offset>? simulationFoldBorderIntersections(
+  Offset start,
+  Offset control,
+  Offset end,
+  Size size, {
+  double epsilon = 0.5,
+}) {
+  if (size.width <= 0 || size.height <= 0) return null;
+  final Rect allowed = Rect.fromLTWH(0, 0, size.width, size.height).inflate(epsilon);
+
+  Offset pointAt(double t) {
+    final double u = 1.0 - t;
+    return Offset(
+      u * u * start.dx + 2 * u * t * control.dx + t * t * end.dx,
+      u * u * start.dy + 2 * u * t * control.dy + t * t * end.dy,
+    );
+  }
+
+  // 先把曲线采样一遍：只要有一点跑出页面，交点就不合法。
+  const int samples = 64;
+  for (int i = 0; i <= samples; i++) {
+    if (!allowed.contains(pointAt(i / samples))) return null;
+  }
+
+  final List<double> ts = <double>[0.0, 1.0];
+  // 解 a t^2 + b t + c = target，取 (0, 1) 内的根。
+  void solveLine(double a, double b, double c, double target) {
+    final double c0 = c - target;
+    if (a.abs() < 1e-9) {
+      if (b.abs() < 1e-9) return;
+      final double t = -c0 / b;
+      if (t > 0 && t < 1) ts.add(t);
+      return;
+    }
+    final double disc = b * b - 4 * a * c0;
+    if (disc < 0) return;
+    final double root = math.sqrt(disc);
+    for (final double t in <double>[(-b - root) / (2 * a), (-b + root) / (2 * a)]) {
+      if (t > 0 && t < 1) ts.add(t);
+    }
+  }
+
+  // 与四条边求交点：x = 0 / x = W / y = 0 / y = H。
+  for (final double border in <double>[0, size.width]) {
+    solveLine(start.dx - 2 * control.dx + end.dx, 2 * (control.dx - start.dx), start.dx, border);
+  }
+  for (final double border in <double>[0, size.height]) {
+    solveLine(start.dy - 2 * control.dy + end.dy, 2 * (control.dy - start.dy), start.dy, border);
+  }
+  ts.sort();
+  bool onBorder(Offset p) =>
+      p.dx.abs() <= epsilon ||
+      (p.dx - size.width).abs() <= epsilon ||
+      p.dy.abs() <= epsilon ||
+      (p.dy - size.height).abs() <= epsilon;
+  final List<Offset> hits = <Offset>[];
+  for (final double t in ts) {
+    final Offset p = pointAt(t.clamp(0.0, 1.0).toDouble());
+    if (!allowed.contains(p)) return null;
+    // 端点不在边框上就不算交点（否则曲线整段在页内也会被当成「有两个交点」）。
+    if (!onBorder(p)) continue;
+    if (hits.any((Offset q) => (q - p).distance <= epsilon)) continue;
+    hits.add(p);
+  }
+  if (hits.length < 2) return null;
+  return hits;
+}
+
+/// 折角仿真的几何：折痕位置 + 折角边缘（二次贝塞尔）+ 与页面边框的交点。
+class SimulationFold {
+  const SimulationFold({
+    required this.creaseX,
+    required this.curl,
+    required this.creaseTop,
+    required this.creaseBottom,
+    required this.edgeMid,
+    required this.intersections,
+  });
+
+  final double creaseX;
+  final double curl;
+  final Offset creaseTop;
+  final Offset creaseBottom;
+
+  /// 折角边缘（二次贝塞尔）的控制点。
+  final Offset edgeMid;
+
+  /// 折角边缘与页面边框的交点（见 [simulationFoldBorderIntersections]）。
+  final List<Offset> intersections;
+
+  /// 按页面尺寸与进度算折角几何；折角边缘与页面边框的交点不合法（落在页外）时返回 `null`，
+  /// 调用方退化为整页直出。
+  static SimulationFold? compute({
+    required Size size,
+    required double progress,
+    required int direction,
+  }) {
+    if (size.width <= 0 || size.height <= 0) return null;
+    final double p = progress.clamp(0.0, 1.0);
+    final bool flipLeft = direction < 0;
+    // 折角「翻起宽度」：随进度从一侧顶到另一侧。
+    final double foldWidth = (size.width * (1.05 - p)).clamp(0.0, size.width * 1.05);
+    final double creaseX = flipLeft ? foldWidth : size.width - foldWidth;
+    // 折痕两侧的贝塞尔控制点：让折角有弧度，而不是生硬的直角。
+    final double curl = (size.width * 0.06).clamp(8.0, size.width * 0.22);
+    final Offset creaseTop = Offset(creaseX, 0);
+    final Offset creaseBottom = Offset(creaseX, size.height);
+    final Offset edgeMid = flipLeft
+        ? Offset(foldWidth + curl, size.height * 0.5)
+        : Offset(size.width - foldWidth - curl, size.height * 0.5);
+    final List<Offset>? intersections = simulationFoldBorderIntersections(
+      creaseTop,
+      edgeMid,
+      creaseBottom,
+      size,
+    );
+    if (intersections == null) return null;
+    return SimulationFold(
+      creaseX: creaseX,
+      curl: curl,
+      creaseTop: creaseTop,
+      creaseBottom: creaseBottom,
+      edgeMid: edgeMid,
+      intersections: intersections,
+    );
+  }
+}
+
 /// 折角仿真翻页的绘制器：折角起点跟手（由 [progress] 驱动）、300ms 量级的动画。
 class SimulationPainter extends CustomPainter {
   SimulationPainter({
@@ -457,6 +592,7 @@ class SimulationPainter extends CustomPainter {
     this.background,
     this.dragProgress,
     this.dragWidth,
+    this.fold,
   });
 
   /// 翻页进度 0–1。
@@ -474,25 +610,34 @@ class SimulationPainter extends CustomPainter {
   /// 跟手时的页面宽度（算折角落点用）。
   final double? dragWidth;
 
+  /// 折角几何；不传时按绘制尺寸现算。交点不合法时为 `null`（退化为整页直出，不画折角）。
+  final SimulationFold? fold;
+
+  /// 按页面尺寸算出折角几何（交点不合法返回 `null`）。
+  SimulationFold? computeFold(Size size) =>
+      fold ??
+      SimulationFold.compute(
+        size: size,
+        progress: (dragProgress ?? progress).clamp(0.0, 1.0),
+        direction: direction,
+      );
+
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
+    final SimulationFold? geometry = computeFold(size);
+    // 折角边缘与页面边框的交点不合法（落在页外）：退化为整页直出，不画折角 / 阴影 / 背面。
+    if (geometry == null) return;
     final double p = (dragProgress ?? progress).clamp(0.0, 1.0);
     final Rect page = Offset.zero & size;
     final Color paper = background ?? const Color(0xFFF4EFE4);
     final bool flipLeft = direction < 0;
-
-    // 折角「翻起宽度」：随进度从一侧顶到另一侧。
-    final double foldWidth = (size.width * (1.05 - p)).clamp(0.0, size.width * 1.05);
-    final double creaseX = flipLeft ? foldWidth : size.width - foldWidth;
-
-    // 折痕两侧的贝塞尔控制点：让折角有弧度，而不是生硬的直角。
-    final double curl = (size.width * 0.06).clamp(8.0, size.width * 0.22);
-    final Offset creaseTop = Offset(creaseX, 0);
-    final Offset creaseBottom = Offset(creaseX, size.height);
-    final Offset edgeMid = flipLeft
-        ? Offset(foldWidth + curl, size.height * 0.5)
-        : Offset(size.width - foldWidth - curl, size.height * 0.5);
+    final double creaseX = geometry.creaseX;
+    final double foldWidth = flipLeft ? creaseX : size.width - creaseX;
+    final double curl = geometry.curl;
+    final Offset creaseTop = geometry.creaseTop;
+    final Offset creaseBottom = geometry.creaseBottom;
+    final Offset edgeMid = geometry.edgeMid;
 
     // 折痕阴影：贴着折痕的窄带，越靠折痕越深。
     final Rect shadowRect = Rect.fromLTWH(
@@ -573,7 +718,8 @@ class SimulationPainter extends CustomPainter {
         oldDelegate.direction != direction ||
         oldDelegate.background != background ||
         oldDelegate.dragProgress != dragProgress ||
-        oldDelegate.dragWidth != dragWidth;
+        oldDelegate.dragWidth != dragWidth ||
+        oldDelegate.fold != fold;
   }
 }
 

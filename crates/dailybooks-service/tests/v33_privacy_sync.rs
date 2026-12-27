@@ -364,7 +364,9 @@ fn sync_runs_in_background_and_fills_feed() {
 
     let feed = call(&svc, "feed.start", json!({"count": 12}));
     assert_eq!(feed["ok"], true, "{feed}");
-    assert_eq!(feed["phase"], "online");
+    // v3.5 栏目化：还没有今日书单，第一个有货的栏目是「Z-Library 推荐」。
+    assert_eq!(feed["phase"], "zrec");
+    assert_eq!(feed["column"], "zrec");
     let titles: Vec<&str> = feed["books"]
         .as_array()
         .unwrap()

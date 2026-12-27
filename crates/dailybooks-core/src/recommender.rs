@@ -10,7 +10,9 @@
 //! 核心库不碰网络：`generate` 全程只读本地库/快照/缓存；定向搜索只有在显式传入
 //! `searcher` 且 `allow_network = true` 时才会调用（测试或预热用）。
 
-use crate::model::{Book, BookSeed, Booklist, BuyLink, Candidate, DoubanItem, RatingItem};
+use crate::model::{
+    Book, BookSeed, Booklist, BuyLink, Candidate, DoubanItem, LibrarySeedRow, RatingItem,
+};
 use crate::taxonomy::{
     COLLECTION_AUTHORS, DOUBAN_MIN_RATING, DOUBAN_MIN_VOTES, FAMILY_ORDER, INTEREST_WEIGHTS,
 };
@@ -487,6 +489,41 @@ pub fn build_online_candidates(
 
 // ------------------------------------------------------------------ 定向搜索（补充供给）
 
+/// Z-Recommend 的种子数上限（`/papi/book/recommended/mosaic/30` 一次收 30 个左右）。
+pub const ZREC_SEED_MAX: usize = 30;
+
+/// 从书库里挑 Z-Recommend 的种子书 id（v3.5 AC1）。
+///
+/// 书库里的书都是用户主动挑过的：拿它们的 `book_id` 当种子，Z-Recommend 才会
+/// 按「你的口味」算书，而不是按匿名首页算。按「家族权重 → 评分」取最多
+/// [`ZREC_SEED_MAX`] 个；`book_id` 为空的行跳过（不编造 id）。
+pub fn library_seed_ids(rows: &[LibrarySeedRow]) -> Vec<String> {
+    let mut rows: Vec<&LibrarySeedRow> = rows.iter().filter(|row| !row.book_id.trim().is_empty()).collect();
+    let weight_of = |title: &str| -> f64 {
+        taxonomy::family_weight(&taxonomy::primary_category(&taxonomy::category_title(title)))
+    };
+    rows.sort_by(|a, b| {
+        let weight_a = weight_of(&a.title);
+        let weight_b = weight_of(&b.title);
+        weight_b
+            .total_cmp(&weight_a)
+            .then(b.rating.total_cmp(&a.rating))
+            .then(a.title.cmp(&b.title))
+    });
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for row in rows {
+        if out.len() >= ZREC_SEED_MAX {
+            break;
+        }
+        let id = row.book_id.trim().to_string();
+        if !id.is_empty() && seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// 按书库口味派生搜索词：先补缺口最大的方向，再补书库高频作者。
 ///
 /// `wanted_families` 是「个性化来源供不上」的家族（按缺口降序）；为空时按书库占比。
@@ -584,6 +621,54 @@ fn search_cache_put(conn: &Connection, keyword: &str, day: &str, cards: &[Value]
          created_at = excluded.created_at",
         params![keyword, day, payload, now_secs()],
     );
+}
+
+/// 预热的搜索缓存读取（v3.5 AC1/AC2：推荐流只读缓存，同步阶段负责写）。
+pub fn search_cache_read(conn: &Connection, keyword: &str) -> Option<Vec<Value>> {
+    search_cache_get(conn, keyword)
+}
+
+/// 同步阶段预热搜索缓存：逐个关键词调 `search` 并写进 `search_cache`。
+///
+/// 缓存里已有该词（未过期）就跳过，不重复联网；`search`  panic 不影响后续词。
+/// 返回真正联网抓了几次。
+pub fn preheat_search_cache(
+    conn: &Connection,
+    keywords: &[String],
+    day: &str,
+    search: &dyn Fn(&str) -> Vec<Value>,
+) -> usize {
+    let day_resolved = resolve_day(day);
+    let mut fetched = 0usize;
+    for keyword in keywords {
+        if keyword.trim().is_empty() {
+            continue;
+        }
+        if search_cache_get(conn, keyword).is_some() {
+            continue;
+        }
+        let fetched_cards = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search(keyword)))
+            .unwrap_or_default();
+        search_cache_put(conn, keyword, &day_resolved, &fetched_cards);
+        fetched += 1;
+    }
+    fetched
+}
+
+/// 读某一天缓存里的搜索卡片（推荐流「全本」栏目用，只读不联网）。
+pub fn search_cache_cards(conn: &Connection, keywords: &[&str]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for keyword in keywords {
+        for card in search_cache_get(conn, keyword).unwrap_or_default() {
+            let key = taxonomy::core_key(clean_value_text(card.get("title")).as_str());
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(card);
+        }
+    }
+    out
 }
 
 /// 定向搜索结果 -> 候选（来源 zsearch）。
@@ -2048,10 +2133,19 @@ pub fn build_with_pool(
             .then_with(|| family_rank(a).cmp(&family_rank(b)))
             .then_with(|| a.cmp(b))
     });
-    if !gaps.is_empty() {
+    // 定向搜索补充供给：按缺口派生的词 + 同步阶段预热过的热门搜索词
+    // （v3.5 AC1 点5：书单候选要包含 `search_cache` 派生候选，否则「为你推荐」
+    //  在公开推荐池很薄时会一直空着）。这里只读缓存，不联网。
+    {
         let library_titles: Vec<String> = library.iter().map(|row| row.title.clone()).collect();
         let liked = feedback::liked_authors(conn)?;
-        let keywords = search_keywords(&library_titles, &liked, &gaps, SEARCH_MAX_QUERIES);
+        let mut keywords = search_keywords(&library_titles, &liked, &gaps, SEARCH_MAX_QUERIES);
+        for query in taxonomy::HOT_QUERIES {
+            let word = (*query).to_string();
+            if !keywords.contains(&word) {
+                keywords.push(word);
+            }
+        }
         let mut known_keys: HashSet<String> =
             personalized.iter().map(|item| item.key.clone()).collect();
         let extra = build_search_candidates(
@@ -3403,6 +3497,92 @@ mod tests {
     }
 
     // ------------------------------------------------------------------ 搜索词
+
+    #[test]
+    fn library_seed_ids_prefers_family_weight_and_skips_missing_id() {
+        // v3.5 AC1：书库书的 id 当 Z-Recommend 种子；家族权重高 / 评分高的在前，
+        // 没有 book_id 的行跳过，最多 30 个。
+        let rows = vec![
+            LibrarySeedRow {
+                title: "斗破苍穹".into(),
+                author: "天蚕土豆".into(),
+                book_id: "1001".into(),
+                rating: 4.5,
+            },
+            LibrarySeedRow {
+                title: "Python 教程".into(),
+                author: "".into(),
+                book_id: "1002".into(),
+                rating: 4.9,
+            },
+            LibrarySeedRow {
+                title: "没有 id 的书".into(),
+                author: "".into(),
+                book_id: "".into(),
+                rating: 5.0,
+            },
+            LibrarySeedRow {
+                title: "遮天".into(),
+                author: "辰东".into(),
+                book_id: "1003".into(),
+                rating: 4.0,
+            },
+        ];
+        let ids = library_seed_ids(&rows);
+        assert_eq!(ids.len(), 3, "没有 id 的行不应进种子：{ids:?}");
+        // 男频（斗破苍穹 / 遮天，家族权重 0.46）排在「学习考证」之后仍按权重降序。
+        assert!(
+            ids[0] == "1001" || ids[0] == "1003",
+            "男频网文应排在最前：{ids:?}"
+        );
+        assert_eq!(ids.last().unwrap(), "1002", "{ids:?}");
+    }
+
+    #[test]
+    fn library_seed_ids_caps_at_thirty_and_dedupes() {
+        let rows: Vec<LibrarySeedRow> = (1..=40)
+            .map(|i| LibrarySeedRow {
+                title: format!("书{i}"),
+                author: String::new(),
+                book_id: format!("b{i}"),
+                rating: 4.0,
+            })
+            .collect();
+        let ids = library_seed_ids(&rows);
+        assert_eq!(ids.len(), ZREC_SEED_MAX, "{ids:?}");
+        assert_eq!(ids.len(), ids.into_iter().collect::<HashSet<_>>().len(), "种子必须去重");
+    }
+
+    #[test]
+    fn preheat_search_cache_writes_only_missing_keywords() {
+        let conn = memory_conn();
+        search_cache_put(&conn, "已有", "2026-12-27", &[json!({"title": "旧"})]);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_in = calls.clone();
+        let fetched = preheat_search_cache(
+            &conn,
+            &["已有".to_string(), "全新词".to_string(), "  ".to_string()],
+            "2026-12-27",
+            &|kw| {
+                calls_in.lock().unwrap().push(kw.to_string());
+                vec![json!({"title": format!("结果{kw}")})]
+            },
+        );
+        assert_eq!(fetched, 1, "已缓存与空词都不该联网");
+        assert_eq!(*calls.lock().unwrap(), vec!["全新词".to_string()]);
+        let cards = search_cache_cards(&conn, &["全新词", "没有的词"]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["title"], "结果全新词");
+    }
+
+    #[test]
+    fn search_cache_cards_dedupes_across_keywords() {
+        let conn = memory_conn();
+        search_cache_put(&conn, "词A", "2026-12-27", &[json!({"title": "同一本书"})]);
+        search_cache_put(&conn, "词B", "2026-12-27", &[json!({"title": "同一本书（套装）"})]);
+        let cards = search_cache_cards(&conn, &["词A", "词B"]);
+        assert_eq!(cards.len(), 1, "同键（去版本/套装后缀）只留一条：{cards:?}");
+    }
 
     #[test]
     fn search_keywords_interleaves_and_truncates() {

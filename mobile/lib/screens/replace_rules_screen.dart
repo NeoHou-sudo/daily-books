@@ -11,7 +11,11 @@ import '../reader/replace_rules.dart';
 /// 规则存在 `SharedPreferences` 的 `reader_replace_rules` 键里，
 /// 由阅读页在正文分页之前执行（见 [ReplaceRule] 文件头注释）。
 class ReplaceRulesScreen extends StatefulWidget {
-  const ReplaceRulesScreen({super.key});
+  const ReplaceRulesScreen({super.key, this.initialScope = ''});
+
+  /// 从阅读页的「替换」入口进来时带上当前书的书身份（bookKey）：
+  /// 新增规则的作用范围默认填成它，做到「仅本书生效」。
+  final String initialScope;
 
   @override
   State<ReplaceRulesScreen> createState() => _ReplaceRulesScreenState();
@@ -53,6 +57,7 @@ class _ReplaceRulesScreenState extends State<ReplaceRulesScreen> {
         title: existing == null ? '新增替换规则' : '编辑替换规则',
         initial: existing,
         nextId: _newId(),
+        initialScope: existing == null ? widget.initialScope.trim() : '',
       ),
     );
   }
@@ -225,7 +230,8 @@ class _ReplaceRulesScreenState extends State<ReplaceRulesScreen> {
                 Text(
                   '规则在正文分页之前执行：先把「查找」的内容换成「替换为」。'
                   '作用范围留空对所有书生效；填了书名、书链接或本地文件路径就只对这些书生效。'
-                  '改完规则后已打开的书要退出再进入才重新排版。',
+                  '${widget.initialScope.trim().isEmpty ? '' : '从阅读页进来时，新增规则的作用范围会默认填成当前这本书（仅本书生效）。'}'
+                  '改完规则回到阅读页会自动按新规则重新排版。',
                   style: TextStyle(
                     fontSize: 11,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -374,11 +380,15 @@ class _RuleFormDialog extends StatefulWidget {
     required this.title,
     this.initial,
     required this.nextId,
+    this.initialScope = '',
   });
 
   final String title;
   final ReplaceRule? initial;
   final String nextId;
+
+  /// 新增规则时「作用范围」的默认值（从阅读页进来时是当前书的 bookKey）。
+  final String initialScope;
 
   @override
   State<_RuleFormDialog> createState() => _RuleFormDialogState();
@@ -392,7 +402,7 @@ class _RuleFormDialogState extends State<_RuleFormDialog> {
   late final TextEditingController _replacementCtrl =
       TextEditingController(text: widget.initial?.replacement ?? '');
   late final TextEditingController _scopeCtrl =
-      TextEditingController(text: widget.initial?.scope ?? '');
+      TextEditingController(text: widget.initial?.scope ?? widget.initialScope);
   late final TextEditingController _excludeCtrl =
       TextEditingController(text: widget.initial?.excludeScope ?? '');
   late bool _isRegex = widget.initial?.isRegex ?? false;

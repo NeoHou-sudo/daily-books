@@ -15,12 +15,14 @@ import '../reader/page_turn.dart';
 import '../reader/progress_sheet.dart';
 import '../reader/reader_settings_sheet.dart';
 import '../reader/reader_theme.dart';
+import '../reader/replace_rules.dart';
 import '../reader/toc_sheet.dart';
 import '../reader/txt_chapters.dart';
 import '../reader/txt_paginator.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../tts/tts_service.dart';
+import 'replace_rules_screen.dart';
 
 /// 阅读页：同时支持「本地书」与「书源在线章节」两种模式，界面照开源阅读（Legado）。
 ///
@@ -116,6 +118,17 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   bool _ttsAutoNext = true;
   int _sleepMinutes = 0;
   Timer? _sleepTickTimer;
+
+  // ---------------------------------------------------------------- 文字替换
+
+  /// 文字替换规则（`SharedPreferences` 的 `reader_replace_rules`），打开阅读页时读一次。
+  ReplaceRuleStore _replaceRules = const ReplaceRuleStore(enabled: true, rules: <ReplaceRule>[]);
+
+  /// 本地 TXT 的原文：规则变更时用原文重算，不重读文件。
+  String _rawFullText = '';
+
+  /// 在线书规则变更后要恢复的章内字符偏移（分页模式下按百分比换算）。
+  int? _pendingOnlineAnchor;
 
   // ---------------------------------------------------------------- 书签 / 目录
 
@@ -244,6 +257,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   bool get _isLocalEpub => !_isOnline && _format == 'epub';
 
   bool get _isLocalPdf => !_isOnline && _format == 'pdf';
+
+  /// 书身份（bookKey）：在线书用 bookUrl（没有就用书名），本地书用文件路径（没有就用书名）。
+  /// 规则的「仅本书生效」就是把这个 key 填进规则的 scope。
+  String get _replaceBookKey {
+    if (_isOnline) return _bookUrl.isNotEmpty ? _bookUrl : _bookTitle;
+    return _filePath.isNotEmpty ? _filePath : _bookTitle;
+  }
 
   bool get _scrollMode =>
       // 「上下滚动」翻页方式才走滚动布局；「点击区域=上下翻页」只是点按时的翻页方向，
@@ -489,6 +509,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     try {
       await _loadSettings();
       if (!mounted || _disposed) return;
+      await _loadReplaceRules();
+      if (!mounted || _disposed) return;
       _bookmarks = BookmarkStore(await SharedPreferences.getInstance());
       await _loadBookmarks();
       if (_isOnline) {
@@ -512,6 +534,50 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     } finally {
       _booting = false;
     }
+  }
+
+  /// 读文字替换规则；读盘失败按「总开关开着 + 空规则」处理（不做任何替换）。
+  Future<void> _loadReplaceRules() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      _replaceRules = ReplaceRuleStore.load(prefs);
+    } catch (_) {
+      _replaceRules = const ReplaceRuleStore(enabled: true, rules: <ReplaceRule>[]);
+    }
+  }
+
+  /// 对一段正文 / 标题执行当前替换规则（总开关关着或没有规则时原样返回）。
+  Future<String> _applyRules(String text, {bool isTitle = false}) async {
+    final ReplaceRuleStore store = _replaceRules;
+    if (text.isEmpty || !store.hasActiveRules) return text;
+    try {
+      final ReplaceResult result = await applyReplaceRules(
+        text,
+        store.rules,
+        bookKey: _replaceBookKey,
+        isTitle: isTitle,
+      );
+      return result.text;
+    } catch (_) {
+      return text;
+    }
+  }
+
+  /// TXT 分章并把目录标题也按「作用于目录标题」的规则替换。
+  Future<List<TxtChapter>> _splitTxtChaptersWithRules(String text) async {
+    final List<TxtChapter> raw = splitTxtChapters(text, bookTitle: _bookTitle);
+    final List<TxtChapter> out = <TxtChapter>[];
+    for (final TxtChapter chapter in raw) {
+      final String title = await _applyRules(chapter.title, isTitle: true);
+      out.add(TxtChapter(
+        index: chapter.index,
+        title: title,
+        start: chapter.start,
+        end: chapter.end,
+        volume: chapter.volume,
+      ));
+    }
+    return out;
   }
 
   Future<void> _loadSettings() async {
@@ -588,6 +654,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   Future<void> _bootLocal() async {
     _fullText = '';
+    _rawFullText = '';
     _fileBytes = null;
     _paginator = null;
     _paginatorKey = '';
@@ -648,8 +715,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           text = '';
         }
       }
+      // 先按规则替换再分章分页；原文留在 _rawFullText，规则变更时用原文重算。
+      _rawFullText = text;
+      text = await _applyRules(text);
+      if (!mounted || _disposed) return;
       _fullText = text;
-      _txtChapters = splitTxtChapters(text, bookTitle: _bookTitle);
+      _txtChapters = await _splitTxtChaptersWithRules(text);
+      if (!mounted || _disposed) return;
       _initialTxtOffset = _resolveTxtInitialOffset(text);
       _paginator = null;
       _paginatorKey = '';
@@ -844,6 +916,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           if (useIdx > maxIndex) maxIndex = useIdx;
           count++;
         }
+        // 目录标题同样按「作用于目录标题」的规则替换。
+        for (final MapEntry<int, String> entry in titles.entries.toList()) {
+          titles[entry.key] = await _applyRules(entry.value, isTitle: true);
+        }
         if (!_disposed && mounted) {
           setState(() {
             _chapterTitles
@@ -880,11 +956,15 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           ? rawIdx.toInt()
           : (rawIdx is String ? (int.tryParse(rawIdx) ?? index) : index);
       final String rawTitle = _text(res['title']);
-      final String title =
-          rawTitle.isNotEmpty ? rawTitle : (_chapterTitles[index] ?? '第 ${index + 1} 章');
-      final String content = res['content'] is String
+      // 章节标题按「作用于目录标题」的规则替换（回落的目录标题已经替换过，不再重复套）。
+      final String title = rawTitle.isNotEmpty
+          ? await _applyRules(rawTitle, isTitle: true)
+          : (_chapterTitles[index] ?? '第 ${index + 1} 章');
+      final String rawContent = res['content'] is String
           ? res['content'] as String
           : (res['content'] == null ? '' : '${res['content']}');
+      // 正文按「作用于正文」的规则替换，在进 _chapterCache 之前完成。
+      final String content = await _applyRules(rawContent);
       return _ChapterData(
         index: returnedIndex >= 0 ? returnedIndex : index,
         title: title,
@@ -935,8 +1015,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _chapterPercent = pct;
     _pendingScrollPercent = pct;
     _hasPendingScroll = true;
-    // 换了章：分页模式回到该章第一页。
+    // 换了章：分页模式回到该章第一页；上一次规则变更留下的定位偏移作废。
     _onlinePageIndex = 0;
+    _pendingOnlineAnchor = null;
     if (mounted) setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _disposed) return;
@@ -1448,7 +1529,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       final List<TocEntry> entries = await state.loadTocEntries();
       if (entries.isEmpty) return;
       if (!mounted) return;
-      setState(() => _epubToc = entries);
+      // 目录标题按「作用于目录标题」的规则替换。
+      final List<TocEntry> replaced = <TocEntry>[];
+      for (final TocEntry entry in entries) {
+        replaced.add(TocEntry(
+          index: entry.index,
+          title: await _applyRules(entry.title, isTitle: true),
+          volume: entry.volume,
+          pageIndex: entry.pageIndex,
+        ));
+      }
+      if (!mounted) return;
+      setState(() => _epubToc = replaced);
     } catch (_) {
       // 取不到目录时保持空列表（界面上显示「目录为空」）。
     }
@@ -2917,9 +3009,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final String key = '${_chapterIndex}|${text.length}|${width.toStringAsFixed(1)}|'
         '${height.toStringAsFixed(1)}|${style.fontSize}|${style.height}';
     if (key == _onlinePaginatorKey && _onlinePaginator != null) return;
-    final int anchor = _onlinePaginator == null
-        ? 0
-        : _onlinePaginator!.pageAt(_onlinePageIndex).start;
+    // 规则变更后重排：按「章节 + 百分比」换算出的字符偏移恢复位置。
+    final int anchor = _pendingOnlineAnchor ??
+        (_onlinePaginator == null ? 0 : _onlinePaginator!.pageAt(_onlinePageIndex).start);
+    _pendingOnlineAnchor = null;
     _onlinePaginator = TxtPaginator.paginate(
       text: text,
       width: width,
@@ -3067,6 +3160,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (bytes == null) return const SizedBox.shrink();
     // 排版变更不再重建整个 WebView：通过 setTypography 即时生效。
     _applyEpubTypography();
+    unawaited(_applyEpubReplaceRules());
     return Padding(
       padding: _safeInsets(),
       child: Column(
@@ -3084,6 +3178,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 foregroundColorHex: _palette.hexForeground,
                 fontSize: _config.fontSize,
                 lineHeight: _config.lineHeight,
+                // 首屏就带上当前规则；规则变更走 setReplaceRules 下发，不重建 WebView。
+                replaceRulesJson: _replaceRules.encodeJson(),
+                bookKey: _replaceBookKey,
               ),
             ),
           ),
@@ -3096,6 +3193,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Widget _buildPdfReader() {
     final Uint8List? bytes = _fileBytes;
     if (bytes == null) return const SizedBox.shrink();
+    // PDF 只对 currentText()（听书 / 书内搜索）替换，画面不替换（方案 Q5）。
+    unawaited(_applyPdfReplaceRules());
     return Padding(
       padding: _safeInsets(),
       child: Column(
@@ -3118,6 +3217,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         ],
       ),
     );
+  }
+
+  /// 把当前文字替换规则下发给 PDF 视图（只作用于 currentText 取到的文字）。
+  Future<void> _applyPdfReplaceRules() async {
+    final PdfReaderViewState? state = _pdfKey.currentState;
+    if (state == null) return;
+    await state.setReplaceRules(_replaceRules.encodeJson(), bookKey: _replaceBookKey);
   }
 
   /// 把当前排版配置（字号 / 行距 / 段距 / 对齐 / 首行缩进 / 字重 / 页边距 / 字体族）
@@ -3145,6 +3251,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (signature == _lastEpubTypography) return;
     _lastEpubTypography = signature;
     unawaited(state.setTypography(typography));
+  }
+
+  /// 把当前文字替换规则下发给 EPUB 的 WebView（规则没变时由页面自己跳过）。
+  Future<void> _applyEpubReplaceRules() async {
+    final EpubReaderViewState? state = _epubKey.currentState;
+    if (state == null) return;
+    await state.setReplaceRules(_replaceRules.encodeJson(), bookKey: _replaceBookKey);
   }
 
   /// EPUB / PDF 翻页（按钮与滑动都走这里）：先播过渡再触发翻页，
@@ -3314,6 +3427,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       ),
       _ToolButton(Icons.settings, '设置', _openSettings),
       _ToolButton(Icons.search, '搜索', _openSearchPanel),
+      _ToolButton(Icons.text_fields, '替换', _openReplaceRules),
     ];
     return Container(
       decoration: BoxDecoration(
@@ -3487,6 +3601,103 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (mounted) setState(() {});
   }
 
+  // ---------------------------------------------------------------- 文字替换入口
+
+  /// 打开文字替换管理页（带当前书的 bookKey，新增规则默认「仅本书生效」）。
+  ///
+  /// 返回后规则有变化就清掉用旧规则算出来的正文 / 目录 / 分页缓存，按「章节 + 百分比」恢复位置。
+  Future<void> _openReplaceRules() async {
+    _hideMenu();
+    final String before = _replaceRules.encodeJson();
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (BuildContext ctx) => ReplaceRulesScreen(initialScope: _replaceBookKey),
+    ));
+    if (!mounted || _disposed) return;
+    await _loadReplaceRules();
+    if (!mounted || _disposed) return;
+    if (_replaceRules.encodeJson() == before) return;
+    await _applyReplaceRulesChange();
+  }
+
+  /// 规则变了：清章节缓存 / 分页缓存，按「章节 + 百分比」恢复位置（书签 / 进度可能轻微偏移）。
+  Future<void> _applyReplaceRulesChange() async {
+    if (_isOnline) {
+      final double pct = _chapterPercent.clamp(0.0, 1.0).toDouble();
+      _chapterCache.clear();
+      _chapterTitles.clear();
+      _tocLoaded = false;
+      _tocLoading = false;
+      _onlinePaginator = null;
+      _onlinePaginatorKey = '';
+      _onlinePageIndex = 0;
+      final _ChapterData? data = await _fetchChapter(_chapterIndex);
+      if (!mounted || _disposed) return;
+      if (data != null) {
+        _applyChapter(data, scrollPercent: pct);
+        // 分页模式按章内百分比换算成字符偏移，重建分页器时定位到附近那一页。
+        if (!_scrollMode) _pendingOnlineAnchor = (pct * data.content.length).round();
+      }
+      unawaited(_loadToc());
+      unawaited(_preloadNextChapter());
+      _scheduleProgress(_onlineProgressParams());
+      return;
+    }
+    if (_isLocalTxt) {
+      // 记下当前位置：章节序号 + 章内百分比。
+      final int offset = _paginator?.pageAt(_pageIndex).start ?? _txtOffset;
+      final int chapterIdx = _currentTxtChapterIndex();
+      final TxtChapter? chapter = _txtChapters.isEmpty ? null : _txtChapters[chapterIdx];
+      double within = 0;
+      if (chapter != null) {
+        final int chapterStart = chapter.start;
+        final int chapterEnd = chapterIdx + 1 < _txtChapters.length
+            ? _txtChapters[chapterIdx + 1].start
+            : _fullText.length;
+        if (chapterEnd > chapterStart) {
+          within = ((offset - chapterStart) / (chapterEnd - chapterStart))
+              .clamp(0.0, 1.0)
+              .toDouble();
+        }
+      }
+      // 用原文重算，不重读文件。
+      final String replaced = await _applyRules(_rawFullText);
+      if (!mounted || _disposed) return;
+      _fullText = replaced;
+      _txtChapters = await _splitTxtChaptersWithRules(replaced);
+      if (!mounted || _disposed) return;
+      int anchor = 0;
+      if (chapter != null && _txtChapters.isNotEmpty) {
+        final int idx = chapterIdx < _txtChapters.length ? chapterIdx : _txtChapters.length - 1;
+        final TxtChapter c = _txtChapters[idx];
+        final int chapterStart = c.start;
+        final int chapterEnd =
+            idx + 1 < _txtChapters.length ? _txtChapters[idx + 1].start : replaced.length;
+        anchor = (chapterStart + (within * (chapterEnd - chapterStart)).round())
+            .clamp(0, replaced.length)
+            .toInt();
+      }
+      _paginator = null;
+      _paginatorKey = '';
+      _pageIndex = 0;
+      _pendingAnchor = anchor;
+      _txtOffset = anchor;
+      if (mounted) setState(() {});
+      _scheduleProgress(_currentProgressParams());
+      return;
+    }
+    if (_isLocalEpub) {
+      // 目录标题也替换过：清掉缓存，下次打开目录按新规则重建。
+      _epubToc = <TocEntry>[];
+      await _applyEpubReplaceRules();
+      if (mounted) setState(() {});
+      return;
+    }
+    if (_isLocalPdf) {
+      await _applyPdfReplaceRules();
+      return;
+    }
+  }
+
   // ---------------------------------------------------------------- 书内搜索
 
   /// 打开搜索面板：TXT 搜整本、在线书搜当前章、EPUB / PDF 搜当前节 / 页。
@@ -3532,6 +3743,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (word.isEmpty) return const <BookSearchHit>[];
     if (_isLocalEpub || _isLocalPdf) {
       // WebView 里的文本：用页面的 searchText（最多 20 条）。
+      // PDF 的 searchText 先取 currentText（已按替换规则替换）再在 Dart 侧搜（画面不替换）。
       final List<ReaderSearchHit> hits = _isLocalEpub
           ? await _epubKey.currentState?.searchText(word) ?? const <ReaderSearchHit>[]
           : await _pdfKey.currentState?.searchText(word) ?? const <ReaderSearchHit>[];

@@ -328,6 +328,19 @@ pub struct BookSeed {
     pub author: String,
 }
 
+/// 书库里带 `book_id` 的一行（v3.5 AC1：拿 id 当 Z-Recommend 的种子）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LibrarySeedRow {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub book_id: String,
+    #[serde(default)]
+    pub rating: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
