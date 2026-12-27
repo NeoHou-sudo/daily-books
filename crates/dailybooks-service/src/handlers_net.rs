@@ -958,6 +958,15 @@ pub(crate) fn queue_download(
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().map(|q| q.checked_at.clone()))
+        .or_else(|| {
+            // 冷启动：内存里还没有额度 → 用持久化的 checked_at 作基准
+            // （与 `decrement_quota` 内存为空时回退读持久化的口径一致，否则永远对不上、不扣）。
+            store::get_state(&conn, "zlib_quota")
+                .ok()
+                .flatten()
+                .and_then(|value| serde_json::from_value::<dailybooks_net::zlib::Quota>(value).ok())
+                .map(|q| q.checked_at)
+        })
         .unwrap_or_default();
     let handle = crate::download_jobs::insert_job(&svc.download_jobs, &job_id, titles.len());
     crate::download_jobs::start(crate::download_jobs::DownloadJob {

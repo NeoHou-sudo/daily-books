@@ -278,6 +278,8 @@ fn finish_job(
 ) -> (Vec<Value>, usize, Option<i64>) {
     let mut ok_count = 0usize;
     let mut out: Vec<Value> = Vec::with_capacity(normalized.len());
+    // 下载成功的书整批写一次 catalog（逐本写会每本全表扫描一遍 catalog_books）。
+    let mut catalog_entries: Vec<Value> = Vec::new();
     for (index, item) in normalized.iter().enumerate() {
         let request = job.requests.get(index).cloned().unwrap_or_default();
         if let Some(conn) = conn {
@@ -305,7 +307,7 @@ fn finish_job(
                 if job.auto_shelve {
                     shelve_downloaded(conn, item, &request, &job.shelve_status);
                 }
-                record_in_catalog(conn, item, &request);
+                catalog_entries.push(catalog_entry(item, &request));
             }
         }
         out.push(json!({
@@ -320,6 +322,11 @@ fn finish_job(
             "error": item.error,
             "seconds": item.seconds,
         }));
+    }
+    if let Some(conn) = conn {
+        if !catalog_entries.is_empty() {
+            let _ = dailybooks_core::catalog::import_snapshot(conn, &[], &catalog_entries, None);
+        }
     }
     let quota_remaining = if ok_count > 0 {
         decrement_quota(&job.quota, conn, ok_count as i64, &job.quota_stamp)
@@ -357,23 +364,18 @@ fn shelve_downloaded(
 ///
 /// 推荐流的封皮按 `catalog_books` 查（`feed::catalog_cover`），不写这条就查不到封面。
 /// 已有条目时只补缺的字段，不覆盖；txt 没有封皮就留空，不编造。
-fn record_in_catalog(
-    conn: &Connection,
+fn catalog_entry(
     item: &dailybooks_net::zlib::DownloadResult,
     request: &DownloadRequest,
-) {
-    if !item.ok {
-        return;
-    }
-    let entry = json!({
+) -> Value {
+    json!({
         "title": item.title,
         "author": request.author,
         "extension": item.ext,
         "cover": request.cover,
         "rating": item.rating,
         "filesize": bytes_text(item.size),
-    });
-    let _ = dailybooks_core::catalog::import_snapshot(conn, &[], &[entry], None);
+    })
 }
 
 /// 文件大小的人类可读写法（书库展示用）；0 字节留空。

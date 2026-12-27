@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// 单飞名额：已有一轮在跑就直接返回。
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// `run_once` 的互斥锁：后台线程与 `books.fill_llm_why` 手动调用不会同时写同一张书单。
+static RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 触发冷却：`feed.start` 里 30 分钟内只触发一次（避免频繁调用大模型）。
 const FEED_TRIGGER_SECS: f64 = 1800.0;
 /// 状态在 `door_state` 里的键。
@@ -84,6 +87,8 @@ fn spawn(db_path: PathBuf) {
 ///
 /// 返回实际更新了几本；没配服务商 / 没有书单 / 调用失败时返回 `Ok(0)`（不报错）。
 pub(crate) fn run_once(conn: &Connection, day: &str) -> Result<i64, String> {
+    // 同一时刻只允许一轮（手动触发与后台线程排队执行，不并发写书单）。
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let settings = store::load_settings(conn).map_err(|e| e.to_string())?;
     let Some(provider) = active_provider(conn, &settings)? else {
         return Ok(0);

@@ -489,6 +489,11 @@ pub fn import_snapshot(
     snapshot_meta: Option<&Snapshot>,
 ) -> rusqlite::Result<ImportResult> {
     crate::schema::init(conn)?;
+    // 清理历史遗留的模板占位卡片（旧版本把 `${book.title}` 这类串当成书写进了书库）。
+    let _ = conn.execute(
+        "DELETE FROM catalog_books WHERE title LIKE '%${%'",
+        [],
+    );
 
     let library: Vec<Value> = library
         .iter()

@@ -575,13 +575,16 @@ FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
     hash = (hash * 31 + code) & 0x7fffffff;
   }
   const List<double> ratios = <double>[2 / 3, 3 / 4, 4 / 5];
+  final String author = feedTextOf(json['author']);
+  final String meta = feedTextOf(json['meta']);
   return FeedItem(
     title: title,
-    author: feedTextOf(json['author']),
+    author: author,
     category: feedTextOf(json['category']),
     rating: rating.value,
     ratingSource: rating.source,
-    why: feedTextOf(json['why'], fallback: feedTextOf(json['meta'])),
+    // 「为什么推荐」为空时退回简介行；简介行和作者一样就不再重复显示一遍。
+    why: feedTextOf(json['why'], fallback: meta == author ? '' : meta),
     whySource: feedTextOf(json['why_source']),
     cover: feedTextOf(json['cover']),
     aspect: ratios[hash % ratios.length],

@@ -1139,6 +1139,8 @@ fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
         String::new()
     };
     let column_id = session.column.id();
+    // v3.5 AC4：滚动加载路径也触发一次（30 分钟冷却 + 单飞）。
+    let _ = crate::llm_why::maybe_spawn(&conn, svc.db_path());
     Ok(batch_value(
         &conn,
         &session_id,
