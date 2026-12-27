@@ -261,5 +261,30 @@ void main() {
       expect(find.byType(Padding), findsWidgets);
       expect(config.firstLineIndent, 2);
     });
+
+    testWidgets('听书高亮按「段」换字色，不会把整页都染色', (WidgetTester tester) async {
+      const String text = '第一段内容\n第二段正在朗读\n第三段内容';
+      final ReaderConfig config = ReaderConfig()..firstLineIndent = 0;
+      // 第二段的区间：'第一段内容\n' 是 6 个字符，第二段 7 个字。
+      await tester.pumpWidget(_harness(
+        ReaderText(
+          text: text,
+          style: const TextStyle(fontSize: 16),
+          config: config,
+          paraSpacing: 8,
+          highlight: const TtsHighlight(start: 6, end: 13),
+        ),
+      ));
+      final Iterable<Text> texts = tester.widgetList<Text>(find.byType(Text));
+      // 只有第二段用 Text.rich 画了强调色；第一、三段是普通 Text。
+      final List<Text> rich =
+          texts.where((Text t) => t.textSpan != null).toList();
+      expect(rich.length, 1, reason: '只有正在朗读的那一段换字色');
+      final List<TextSpan> spans =
+          (rich.single.textSpan! as TextSpan).children!.cast<TextSpan>();
+      final TextSpan colored =
+          spans.firstWhere((TextSpan sp) => sp.style?.color != null);
+      expect(colored.text, '第二段正在朗读');
+    });
   });
 }

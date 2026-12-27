@@ -61,12 +61,80 @@ enum TtsState {
   paused,
 }
 
+/// 一个待朗读的段落（队列的最小单位）。
+///
+/// [startOffset] / [endOffset] 是该段在 [text] 里的字符区间 `[start, end)`，
+/// 阅读器靠它把「正在读哪一段」映射回正文里的行区间做高亮（照开源阅读：按段落朗读、
+/// 当前段文字换强调色）。
+class TtsParagraph {
+  const TtsParagraph({
+    required this.index,
+    required this.text,
+    required this.startOffset,
+    required this.endOffset,
+  });
+
+  /// 段落在其所在章 / 节 / 页里的序号（从 0 开始）。
+  final int index;
+
+  /// 段落纯文本（朗读用的就是它）。
+  final String text;
+
+  /// 该段在其所在章 / 节 / 页正文里的起始字符偏移（含）。
+  final int startOffset;
+
+  /// 该段在其所在章 / 节 / 页正文里的结束字符偏移（不含）。
+  final int endOffset;
+
+  int get length => endOffset - startOffset;
+
+  @override
+  String toString() =>
+      'TtsParagraph($index, $startOffset..$endOffset, ${text.length}字)';
+}
+
+/// 把一段正文按「换行」切成段落（v3.4 听书的朗读粒度）。
+///
+/// - 空行会被跳过（不朗读空行，也不占序号）；
+/// - [startOffset] / [endOffset] 是**在原文里的真实偏移**（不是去掉空行后的紧凑偏移），
+///   这样高亮定位与点击回查都直接对准原文；
+/// - `\r\n` / 行首尾空白只影响朗读文本（会 trim），不影响偏移区间；
+/// - 纯函数，便于单测。
+List<TtsParagraph> splitTtsParagraphs(String text) {
+  final List<TtsParagraph> out = <TtsParagraph>[];
+  if (text.isEmpty) return out;
+  final List<int> bounds = <int>[0];
+  for (int i = 0; i < text.length; i++) {
+    if (text.codeUnitAt(i) == 10) bounds.add(i + 1);
+  }
+  int index = 0;
+  for (int b = 0; b < bounds.length; b++) {
+    final int lineStart = bounds[b];
+    final int lineEnd = (b + 1 < bounds.length) ? bounds[b + 1] - 1 : text.length;
+    final String raw = text.substring(lineStart, lineEnd);
+    final String trimmed = raw.replaceAll('\r', '').trim();
+    if (trimmed.isEmpty) continue;
+    // trim 掉的首尾空白不计入区间：高亮与点击定位对准的是可见文字本身。
+    final int lead = raw.length - raw.trimLeft().length;
+    final int tail = raw.length - raw.trimRight().length;
+    out.add(TtsParagraph(
+      index: index,
+      text: trimmed,
+      startOffset: lineStart + lead,
+      endOffset: lineEnd - tail,
+    ));
+    index++;
+  }
+  return out;
+}
+
 /// 朗读队列里的一项（通常是一章）。
 class TtsItem {
   const TtsItem({
     required this.chapterIndex,
     required this.title,
     required this.text,
+    this.bookTitle = '',
   });
 
   /// 章节序号（从 0 开始；本地 TXT 可为 0）。
@@ -77,6 +145,18 @@ class TtsItem {
 
   /// 要朗读的纯文本正文。
   final String text;
+
+  /// 书名（锁屏 / 通知栏标题用「书名 · 章节名」）；空时只显示章节名。
+  final String bookTitle;
+
+  /// 通知栏标题：「书名 · 章节名」；书名为空或等于章节名时只显示章节名。
+  String get notificationTitle {
+    final String book = bookTitle.trim();
+    final String chapter = title.trim();
+    if (book.isEmpty) return chapter;
+    if (chapter.isEmpty || chapter == book) return book;
+    return '$book · $chapter';
+  }
 
   @override
   String toString() => 'TtsItem($chapterIndex, $title, ${text.length}字)';
@@ -220,6 +300,12 @@ class SleepTimer {
   }
 }
 
+/// 段落读完 / 段与段之间推进的回调（高亮渲染用）。
+///
+/// 每前进一段就调一次；阅读器在这里把高亮移到新段（TXT / 在线改字色，
+/// EPUB / PDF 调 JS `highlightParagraph`）。返回 `false` 表示调用方已不再需要朗读。
+typedef TtsParagraphCallback = void Function(TtsParagraph paragraph);
+
 /// 听书服务（单例 + [ChangeNotifier]）。
 class TtsService extends ChangeNotifier {
   static const MethodChannel _notificationChannel =
@@ -231,12 +317,17 @@ class TtsService extends ChangeNotifier {
 
   Future<void> _notify(String method, {String title = '', String text = ''}) async {
     if (!Platform.isAndroid) return;
+    // 段落级进度：锁屏 / 通知栏的进度条（`PlaybackState.setProgress`）。
+    final int current = _paragraphs.isEmpty ? 0 : _paragraphIndex + 1;
+    final int count = _paragraphs.isEmpty ? 0 : _paragraphs.length;
     try {
-      await _notificationChannel.invokeMethod<void>(method, <String, String>{
+      await _notificationChannel.invokeMethod<void>(method, <String, dynamic>{
         'title': title,
         'text': text,
         // 播放状态一并传给原生侧，让通知栏按钮（播放 / 暂停）显示成对的图标。
         'playing': method == 'start' ? '1' : (method == 'stop' ? '0' : '2'),
+        'progress': current,
+        'total': count,
       });
     } catch (_) {
       // 通知不可用时不影响朗读。
@@ -262,9 +353,9 @@ class TtsService extends ChangeNotifier {
       case 'stop':
         await stop();
       case 'next':
-        await chapterNext();
+        await paragraphNext();
       case 'prev':
-        await chapterPrev();
+        await paragraphPrev();
     }
     return null;
   }
@@ -293,6 +384,12 @@ class TtsService extends ChangeNotifier {
   double _progress = 0;
   String _lastError = '';
   int _generation = 0;
+
+  /// 当前章节被切好的段落（朗读的最小单位）。
+  List<TtsParagraph> _paragraphs = const <TtsParagraph>[];
+
+  /// 当前正在朗读（或暂停在）的段落序号（[TtsParagraph.index]）。
+  int _paragraphIndex = 0;
 
   /// 中文音色列表缓存（首次调用 `getVoices` 后填充；失败时为空）。
   List<TtsVoiceInfo>? _voiceCache;
@@ -328,6 +425,11 @@ class TtsService extends ChangeNotifier {
 
   TtsChapterEndCallback? _onChapterEnd;
 
+  TtsParagraphCallback? _onParagraph;
+
+  /// 上一段高亮的位置（供 [highlightedParagraph] 清除用）。
+  TtsParagraph? _lastHighlighted;
+
   // ------------------------------------------------------------------ 只读状态
 
   TtsState get state => _state;
@@ -348,8 +450,37 @@ class TtsService extends ChangeNotifier {
   /// 当前章节标题；空闲时为空串。
   String get currentTitle => current?.title ?? '';
 
+  /// 锁屏 / 通知栏标题：「书名 · 章节名」；空闲时为空串。
+  String get notificationTitle => current?.notificationTitle ?? '';
+
   /// 当前章节进度 0.0–1.0。
   double get progress => _progress;
+
+  /// 当前正在朗读（或暂停在）的段落；空闲或还没切段时为 `null`。
+  ///
+  /// 阅读器靠它决定正文里哪几行换强调色（[TtsParagraph.startOffset] /
+  /// [TtsParagraph.endOffset] 是该段在正文里的字符区间）。
+  TtsParagraph? get currentParagraph {
+    final int idx = _paragraphs.isEmpty ? -1 : _paragraphIndex;
+    if (idx < 0 || idx >= _paragraphs.length) return null;
+    return _paragraphs[idx];
+  }
+
+  /// 当前段在其所在章 / 节 / 页内的序号（从 0 开始）；空闲时为 `null`。
+  int? get currentParagraphIndex => currentParagraph?.index;
+
+  /// 段落级进度 0.0–1.0（当前段在整章段落中的位置；只有一段时为 0）。
+  double get paragraphProgress {
+    if (_paragraphs.isEmpty) return 0;
+    if (_paragraphs.length == 1) return 1;
+    return _paragraphIndex / (_paragraphs.length - 1);
+  }
+
+  /// 当前章节（正在朗读或暂停在的那一项）；空闲时为 `null`。
+  TtsItem? get currentChapter => current;
+
+  /// 当前章的段落总数（朗读中为 0 表示还没切段）。
+  int get paragraphCount => _paragraphs.length;
 
   /// 语速倍率（0.5–2.0，1.0 为正常）。
   double get rate => _rate;
@@ -380,16 +511,24 @@ class TtsService extends ChangeNotifier {
 
   /// 朗读队列。
   ///
-  /// - [items]：按顺序朗读的章节；空文本会被自动过滤。
+  /// - [items]：按顺序朗读的章节；空文本会被自动过滤。每项内部再按换行切成段落，
+  ///   一段一段地读（v3.4 的朗读粒度）。
+  /// - [paragraphs]：显式指定当前项的段落（不传就按 [splitTtsParagraphs] 自动切）。
+  ///   阅读器用它传「点正文某段从该段开始」的起点。
+  /// - [startParagraph]：从第几段开始（按 [TtsParagraph.index] 匹配，找不到就从头）。
   /// - [autoNext]：为 true 时读完当前项自动读队列下一项；队列读完后再看 [onChapterEnd]。
   /// - [onChapterEnd]：仅 `autoNext == true` 且队列没有下一项时调用；返回非空项则继续，
   ///   返回 null 则结束。在线模式可在回调里按 `chapterIndex + 1` 取下一章正文。
+  /// - [onParagraph]：每朗读一段调一次（高亮渲染用）。
   ///
   /// 会先停止当前正在播放的内容，再从 [items] 第一项开始。
   Future<void> speakQueue(
     List<TtsItem> items, {
     bool autoNext = true,
+    List<TtsParagraph>? paragraphs,
+    int startParagraph = 0,
     TtsChapterEndCallback? onChapterEnd,
+    TtsParagraphCallback? onParagraph,
   }) async {
     final List<TtsItem> playable = items
         .where((TtsItem item) => item.text.trim().isNotEmpty)
@@ -404,11 +543,20 @@ class TtsService extends ChangeNotifier {
     _index = playable.isEmpty ? -1 : 0;
     _autoNext = autoNext;
     _onChapterEnd = onChapterEnd;
+    _onParagraph = onParagraph;
+    _lastHighlighted = null;
     _resumeOffset = 0;
     _speakBase = 0;
     _lastProgressStart = 0;
     _progress = 0;
     _lastError = '';
+    if (paragraphs != null) {
+      _paragraphs = paragraphs;
+      _paragraphIndex = _findParagraphIndex(paragraphs, startParagraph);
+    } else {
+      _paragraphs = const <TtsParagraph>[];
+      _paragraphIndex = 0;
+    }
     notifyListeners();
 
     await _stopEngine();
@@ -419,28 +567,155 @@ class TtsService extends ChangeNotifier {
     await _speakCurrent();
   }
 
+  /// 从某一段开始朗读（[speakQueue] 的 [startParagraph] 之外的便捷入口）。
+  ///
+  /// 用于「点正文任意段，从该段开始并继续整章」：段落已在队列里，这里只挪起点。
+  /// 当前没有段落（还没开始朗读）时返回 false，调用方应先 [speakQueue]。
+  bool startFromParagraph(int paragraphIndex) {
+    final TtsParagraph? target = _paragraphs
+        .where((TtsParagraph p) => p.index == paragraphIndex)
+        .cast<TtsParagraph?>()
+        .firstWhere((TtsParagraph? p) => p != null, orElse: () => null);
+    if (target == null) return false;
+    return jumpToParagraphIndex(target.index);
+  }
+
+  /// 跳到第 [index] 段并立即续读（播放中的从新段重读，暂停中的直接续读）。
+  ///
+  /// 段序越界会被夹紧到 `[0, paragraphCount)`。
+  bool jumpToParagraphIndex(int index) {
+    if (_paragraphs.isEmpty) return false;
+    final int safe = _clampInt(index, 0, _paragraphs.length - 1);
+    _paragraphIndex = safe;
+    _progress = 0;
+    _resumeOffset = 0;
+    _generation++;
+    if (_state == TtsState.speaking) {
+      unawaited(_speakCurrent());
+    } else if (_state == TtsState.paused) {
+      unawaited(_speakCurrent());
+    }
+    return true;
+  }
+
+  /// 上一段（段落级）。已到第一段时回到上一项（章 / 节 / 页）的末尾段。
+  ///
+  /// 返回是否真的动了；没动（例如空闲、或已在最开头）时返回 false。
+  Future<bool> paragraphPrev() async {
+    if (_state == TtsState.idle) return false;
+    if (_paragraphIndex > 0) {
+      _paragraphIndex--;
+      // 段内挪动必须重发朗读：否则引擎还在念上一段，等它读完 _handleComplete 又会再 +1。
+      _resumeOffset = 0;
+      _progress = 0;
+      _generation++;
+      _notifyParagraph();
+      if (_state == TtsState.speaking || _state == TtsState.paused) {
+        await _stopEngine();
+        await _speakCurrent();
+      }
+      return true;
+    }
+    final TtsItem? previous = (_index > 0) ? _queue[_index - 1] : null;
+    if (previous == null) return false;
+    _index--;
+    _resumeOffset = 0;
+    _progress = 0;
+    await _loadParagraphs(previous);
+    if (_paragraphs.isNotEmpty) _paragraphIndex = _paragraphs.length - 1;
+    if (_state == TtsState.speaking || _state == TtsState.paused) {
+      await _speakCurrent();
+    }
+    return true;
+  }
+
+  /// 下一段（段落级）。已到本项最后一段时推进到下一项（章 / 节 / 页）。
+  ///
+  /// 返回是否真的动了。
+  Future<bool> paragraphNext() async {
+    if (_state == TtsState.idle) return false;
+    if (_paragraphIndex + 1 < _paragraphs.length) {
+      _paragraphIndex++;
+      _resumeOffset = 0;
+      _progress = 0;
+      _generation++;
+      _notifyParagraph();
+      if (_state == TtsState.speaking || _state == TtsState.paused) {
+        await _stopEngine();
+        await _speakCurrent();
+      }
+      return true;
+    }
+    if (_index + 1 < _queue.length) {
+      _index++;
+      _resumeOffset = 0;
+      _progress = 0;
+      final TtsItem? next = current;
+      if (next == null) return false;
+      await _loadParagraphs(next);
+      _paragraphIndex = 0;
+      if (_state == TtsState.speaking || _state == TtsState.paused) {
+        await _speakCurrent();
+      }
+      return true;
+    }
+    // 队列里没有了：交给「下一章」回调（在线书 / EPUB 下一节 / PDF 下一页）。
+    final TtsChapterEndCallback? loader = _onChapterEnd;
+    if (loader != null) {
+      final TtsItem? next = await loader(current?.chapterIndex ?? -1, current!);
+      if (next != null && next.text.trim().isNotEmpty) {
+        _queue.add(next);
+        _index = _queue.length - 1;
+        _resumeOffset = 0;
+        _progress = 0;
+        await _loadParagraphs(next);
+        _paragraphIndex = 0;
+        if (_state == TtsState.speaking || _state == TtsState.paused) {
+          await _speakCurrent();
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 当前高亮中的段落（阅读器渲染时取一次即可；[currentParagraph] 是语义上的「正在读哪段」）。
+  ///
+  /// 暂停 / 停止 / 手动翻页时变回 `null` —— 阅读器看到 `null` 就清掉强调色（照开源阅读行为）。
+  TtsParagraph? get highlightedParagraph => _lastHighlighted;
+
+  /// 清掉高亮（暂停 / 停止 / 手动翻页时由阅读器调用，确保不残留）。
+  void clearHighlight() {
+    if (_lastHighlighted == null) return;
+    _lastHighlighted = null;
+    notifyListeners();
+  }
+
   /// 暂停：记住当前词边界并停止引擎。
+  ///
+  /// 暂停会清掉正文高亮（照开源阅读行为：暂停 / 停止 / 手动翻页都不留高亮）。
   Future<void> pause() async {
     if (_state != TtsState.speaking) return;
     _resumeOffset = _lastProgressStart;
     _generation++;
     _state = TtsState.paused;
+    _lastHighlighted = null;
     notifyListeners();
     await _stopEngine();
     final TtsItem? item = current;
     if (item != null) {
-      await _notify('update', title: item.title, text: '已暂停');
+      await _notify('update', title: item.notificationTitle, text: '已暂停');
     }
   }
 
-  /// 继续：从暂停位置（上次词边界）接着读当前章节。
+  /// 继续：从当前段落接着读（引擎不支持暂停时「继续 = 从当前段重读」）。
   Future<void> resume() async {
     if (_state != TtsState.paused || current == null) return;
     _resumeOffset = _lastProgressStart;
     await _speakCurrent();
   }
 
-  /// 停止并清空队列，回到 idle。
+  /// 停止并清空队列，回到 idle（同时清掉正文高亮）。
   Future<void> stop() async {
     await _notify('stop');
     _sleepTimer.cancel();
@@ -449,11 +724,15 @@ class TtsService extends ChangeNotifier {
     _state = TtsState.idle;
     _queue.clear();
     _index = -1;
+    _paragraphs = const <TtsParagraph>[];
+    _paragraphIndex = 0;
+    _lastHighlighted = null;
     _resumeOffset = 0;
     _speakBase = 0;
     _lastProgressStart = 0;
     _progress = 0;
     _onChapterEnd = null;
+    _onParagraph = null;
     if (changed) notifyListeners();
     await _stopEngine();
   }
@@ -721,18 +1000,38 @@ class TtsService extends ChangeNotifier {
       return;
     }
     final int gen = _generation;
+    // 本项的段落还没切过（例如 `jumpToItem` 刚换项）就先切一遍。
+    if (_paragraphs.isEmpty) await _loadParagraphs(item);
+    if (gen != _generation) return;
+
+    final TtsParagraph? paragraph = currentParagraph;
+    if (paragraph == null) {
+      // 取不到段落（空文本）：当作本项读完，交给队列 / 下一章回调。
+      _progress = 1.0;
+      _advanceFromCompletion();
+      return;
+    }
+
     final String full = item.text;
     final int maxStart = full.isEmpty ? 0 : full.length - 1;
     final int start = _clampInt(_resumeOffset, 0, maxStart);
-    final String chunk = full.substring(start);
+    // 段落文本就是朗读单元；从段落起点开始读，读到段落结尾。
+    final int paraStart = _clampInt(paragraph.startOffset, 0, maxStart);
+    // 续读（暂停后继续 / 引擎不支持暂停时「从当前段重读」）：如果记住的偏移落在这段里，
+    // 就从那个位置接着读；否则读整段。
+    final int chunkStart = start >= paraStart && start < paragraph.endOffset
+        ? start
+        : paraStart;
+    final String chunk = full.substring(chunkStart, paragraph.endOffset);
 
     _speakBase = start;
     _lastProgressStart = start;
     _state = TtsState.speaking;
     _lastError = '';
-    _progress = full.isEmpty ? 0.0 : start / full.length;
+    _progress = full.isEmpty ? 0.0 : (paragraph.startOffset / full.length);
     notifyListeners();
-    _notify('start', title: item.title, text: '正在朗读');
+    _highlight(paragraph);
+    _notify('start', title: item.notificationTitle, text: _preview(paragraph.text));
 
     try {
       await _ensureInitialised();
@@ -759,11 +1058,46 @@ class TtsService extends ChangeNotifier {
     }
   }
 
+  /// 把一段文本的预览文字取出来（通知栏第二行 / 播放面板都用，最多 [limit] 字）。
+  String _preview(String text, {int limit = 20}) {
+    final String trimmed = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (trimmed.length <= limit) return trimmed;
+    return '${trimmed.substring(0, limit)}…';
+  }
+
+  /// 高亮当前段：记住它（供 [highlightedParagraph] 读取），并通知阅读器重绘。
+  void _highlight(TtsParagraph paragraph) {
+    if (_lastHighlighted == paragraph) return;
+    _lastHighlighted = paragraph;
+    _onParagraph?.call(paragraph);
+    notifyListeners();
+  }
+
+  /// 段落变化后通知一次（上一段 / 下一段手动切换时高亮要跟着走）。
+  void _notifyParagraph() {
+    _highlight(currentParagraph!);
+  }
+
+  /// 把某一项（章 / 节 / 页）的正文切成段落。
+  Future<void> _loadParagraphs(TtsItem item) async {
+    if (_paragraphs.isNotEmpty) return;
+    _paragraphs = splitTtsParagraphs(item.text);
+    if (_paragraphIndex >= _paragraphs.length) _paragraphIndex = 0;
+  }
+
   void _handleComplete() {
     if (_state != TtsState.speaking) return;
     if (DateTime.now().isBefore(_suppressCompletionUntil)) return;
     final TtsItem? finished = current;
     if (finished == null) return;
+    // 本段读完：先看还有没有下一段（整章 / 整节 / 整页逐段读），
+    // 没有下一段才算「本项读完」，交给队列 / 下一章回调。
+    if (_paragraphIndex + 1 < _paragraphs.length) {
+      _paragraphIndex++;
+      _highlight(currentParagraph!);
+      unawaited(_speakCurrent());
+      return;
+    }
     if (_progress < 1.0) {
       _progress = 1.0;
       notifyListeners();
@@ -788,11 +1122,33 @@ class TtsService extends ChangeNotifier {
     final int globalStart = _clampInt(_speakBase + startOffset, 0, total);
     final int globalEnd = _clampInt(_speakBase + endOffset, 0, total);
     _lastProgressStart = globalStart;
-    final double next = globalEnd / total;
+    // 进度按「段落序号 + 段内位置」算，跨段时不会因为段长差异来回跳。
+    final double next = _chapterProgress(globalEnd);
     if ((next - _progress).abs() >= 0.01 || next >= 1.0) {
       _progress = next;
       notifyListeners();
     }
+  }
+
+  /// 把正文里的字符偏移换算成本项的 0.0–1.0 进度（段落序号 + 段内比例）。
+  double _chapterProgress(int offset) {
+    if (_paragraphs.isEmpty) return 0.0;
+    final int total = current?.text.length ?? 0;
+    if (total <= 0) return 0.0;
+    int index = _paragraphIndex;
+    for (int i = 0; i < _paragraphs.length; i++) {
+      if (_paragraphs[i].startOffset <= offset) {
+        index = i;
+      } else {
+        break;
+      }
+    }
+    if (_paragraphs.length == 1) return offset / total;
+    final TtsParagraph paragraph = _paragraphs[index];
+    final int span = paragraph.length <= 0 ? 1 : paragraph.length;
+    final double within =
+        ((offset - paragraph.startOffset).clamp(0, span)) / span;
+    return (index + within) / _paragraphs.length;
   }
 
   Future<void> _advanceFromCompletion() async {
@@ -807,10 +1163,8 @@ class TtsService extends ChangeNotifier {
       return;
     }
     if (_index + 1 < _queue.length) {
-      _index += 1;
-      _resumeOffset = 0;
-      _progress = 0;
-      await _speakCurrent();
+      await jumpToItem(_index + 1);
+      if (current != null) await _speakCurrent();
       return;
     }
     final TtsChapterEndCallback? loader = _onChapterEnd;
@@ -833,6 +1187,8 @@ class TtsService extends ChangeNotifier {
       if (next != null && next.text.trim().isNotEmpty) {
         _queue.add(next);
         _index = _queue.length - 1;
+        _paragraphs = const <TtsParagraph>[];
+        _paragraphIndex = 0;
         _resumeOffset = 0;
         _progress = 0;
         await _speakCurrent();
@@ -847,12 +1203,43 @@ class TtsService extends ChangeNotifier {
     _state = TtsState.idle;
     _queue.clear();
     _index = -1;
+    _paragraphs = const <TtsParagraph>[];
+    _paragraphIndex = 0;
+    _lastHighlighted = null;
     _resumeOffset = 0;
     _speakBase = 0;
     _lastProgressStart = 0;
     _progress = 0;
     _onChapterEnd = null;
+    _onParagraph = null;
     notifyListeners();
+  }
+
+  /// 找到段序为 [paragraphIndex] 的段落在列表中的下标；找不到时退回首段下标。
+  int _findParagraphIndex(List<TtsParagraph> paragraphs, int paragraphIndex) {
+    if (paragraphs.isEmpty) return 0;
+    for (int i = 0; i < paragraphs.length; i++) {
+      if (paragraphs[i].index == paragraphIndex) return i;
+    }
+    return 0;
+  }
+
+  /// 切换当前项（章 / 节 / 页）时调用：重新切段并从头读。
+  ///
+  /// 上一段 / 下一段跨项时用它。
+  Future<void> jumpToItem(int itemIndex) async {
+    if (_queue.isEmpty) return;
+    final int safe = _clampInt(itemIndex, 0, _queue.length - 1);
+    if (safe == _index) return;
+    _index = safe;
+    _paragraphs = const <TtsParagraph>[];
+    _paragraphIndex = 0;
+    _resumeOffset = 0;
+    _progress = 0;
+    _generation++;
+    if (_state == TtsState.speaking || _state == TtsState.paused) {
+      await _speakCurrent();
+    }
   }
 
   int _clampInt(int value, int min, int max) {

@@ -177,7 +177,6 @@ pub fn default_settings() -> Value {
         "zlib_allow_library": true,
         "zlib_allow_downloads": true,
         "zlib_record_search": false,
-        "zlib_hide_adult": true,
         "zlib_hide_cbz": false,
         "zlib_sync_done": false
     })
@@ -222,7 +221,6 @@ pub const SETTING_KEYS: &[&str] = &[
     "zlib_allow_library",
     "zlib_allow_downloads",
     "zlib_record_search",
-    "zlib_hide_adult",
     "zlib_hide_cbz",
     "zlib_sync_done",
 ];

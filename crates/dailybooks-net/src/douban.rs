@@ -95,9 +95,63 @@ pub fn fetch_douban_pool(timeout_secs: f64) -> Result<Vec<DoubanItem>, String> {
     })
 }
 
+/// 豆瓣站点根地址（联想接口用）。
+const DOUBAN_BASE: &str = "https://book.douban.com";
+
+/// 用书名找豆瓣条目地址（`/j/subject_suggest`，带 `Referer` 与桌面 UA）。
+///
+/// 返回第一条 `/subject/<id>/` 地址；没有结果或接口异常返回 `Ok(None)` / `Err`。
+pub fn suggest_url(title: &str) -> Result<Option<String>, crate::zlib::NetError> {
+    suggest_url_at(DOUBAN_BASE, title)
+}
+
+/// `suggest_url` 的可指定站点版本（测试用本地 mock 服务器）。
+fn suggest_url_at(base: &str, title: &str) -> Result<Option<String>, crate::zlib::NetError> {
+    use crate::zlib::NetError;
+    let q = title.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let url = format!("{base}/j/subject_suggest?q={}", urlencoding::encode(q));
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent(crate::http::UA)
+        .build()
+        .map_err(|e| NetError::Network(e.to_string()))?;
+    let resp = client
+        .get(&url)
+        .header("Referer", format!("{DOUBAN_BASE}/"))
+        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+        .send()
+        .map_err(|e| NetError::Network(e.to_string()))?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| NetError::Network(e.to_string()))?;
+    if !status.is_success() {
+        return Err(NetError::HttpStatus {
+            status: status.as_u16(),
+            message: "豆瓣联想接口失败".to_string(),
+        });
+    }
+    Ok(parse_suggest_subject(&body))
+}
+
+/// 从联想接口的 JSON 数组里取第一条 `/subject/` 地址。
+fn parse_suggest_subject(body: &str) -> Option<String> {
+    let items: serde_json::Value = serde_json::from_str(body).ok()?;
+    items
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("url").and_then(|v| v.as_str()))
+        .map(|u| u.trim().to_string())
+        .find(|u| u.contains("/subject/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     const CHART_FIXTURE: &str = r#"
 <html><body>
@@ -245,5 +299,118 @@ mod tests {
         assert_eq!(DOUBAN_SECTIONS[0].1, "https://book.douban.com/chart");
         assert_eq!(DOUBAN_TAGS, &["心理学", "历史", "中国史", "小说", "推理", "文学"]);
         assert_eq!(tag_url("推理"), "https://book.douban.com/tag/%E6%8E%A8%E7%90%86");
+    }
+
+    // ------------------------------------------------------------ 联想接口
+
+    struct MockServer {
+        base: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(tiny_http::Request) + Send + Sync + 'static,
+        {
+            let server = tiny_http::Server::http("127.0.0.1:0").expect("启动 mock 服务失败");
+            let base = match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => format!("http://{addr}"),
+                _ => panic!("unexpected listen addr"),
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match server.recv_timeout(Duration::from_millis(30)) {
+                        Ok(Some(request)) => handler(request),
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn respond_json(req: tiny_http::Request, body: &str) {
+        let header = tiny_http::Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"application/json; charset=utf-8"[..],
+        )
+        .unwrap();
+        let resp = tiny_http::Response::from_string(body.to_string())
+            .with_status_code(200)
+            .with_header(header);
+        let _ = req.respond(resp);
+    }
+
+    #[test]
+    fn suggest_url_parses_first_subject_and_sends_referer() {
+        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let server = MockServer::start(move |req| {
+            let url = req.url().to_string();
+            let referer = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Referer"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            captured.lock().unwrap().push((url, referer));
+            respond_json(
+                req,
+                r#"[{"title":"三体","url":"https://book.douban.com/subject/2567698/","type":"b","id":"2567698"}]"#,
+            );
+        });
+        let got = suggest_url_at(&server.base, "三体").unwrap();
+        assert_eq!(
+            got.as_deref(),
+            Some("https://book.douban.com/subject/2567698/")
+        );
+        let logs = seen.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(
+            logs[0].0.starts_with("/j/subject_suggest?q="),
+            "{}",
+            logs[0].0
+        );
+        assert_eq!(logs[0].1, "https://book.douban.com/");
+    }
+
+    #[test]
+    fn suggest_url_returns_none_when_no_subject() {
+        let server = MockServer::start(|req| respond_json(req, "[]"));
+        assert_eq!(suggest_url_at(&server.base, "没有结果").unwrap(), None);
+        // 空白书名直接返回 None，不发请求。
+        assert_eq!(suggest_url_at(&server.base, "   ").unwrap(), None);
+    }
+
+    #[test]
+    fn suggest_url_reports_http_error() {
+        let server = MockServer::start(|req| {
+            let resp = tiny_http::Response::from_string("blocked").with_status_code(403);
+            let _ = req.respond(resp);
+        });
+        let err = suggest_url_at(&server.base, "三体").unwrap_err();
+        assert!(
+            matches!(err, crate::zlib::NetError::HttpStatus { status: 403, .. }),
+            "{err:?}"
+        );
     }
 }

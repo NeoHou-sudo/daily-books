@@ -37,6 +37,8 @@ class TtsForegroundService : Service() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_TEXT = "text"
         const val EXTRA_PLAYING = "playing"
+        const val EXTRA_PROGRESS = "progress"
+        const val EXTRA_TOTAL = "total"
 
         /** Dart 侧接收播放控制的通道名（`TtsService` 里注册 handler）。 */
         const val TTS_CONTROL_CHANNEL = "dailybooks/tts_control"
@@ -65,13 +67,22 @@ class TtsForegroundService : Service() {
             manager.createNotificationChannel(channel)
         }
 
-        fun start(context: Context, title: String, text: String, playing: String) {
+        fun start(
+            context: Context,
+            title: String,
+            text: String,
+            playing: String,
+            progress: Long = 0L,
+            total: Long = 0L,
+        ) {
             ensureChannel(context)
             val intent = Intent(context, TtsForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_PLAYING, playing)
+                putExtra(EXTRA_PROGRESS, progress)
+                putExtra(EXTRA_TOTAL, total)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -80,13 +91,22 @@ class TtsForegroundService : Service() {
             }
         }
 
-        fun update(context: Context, title: String, text: String, playing: String) {
+        fun update(
+            context: Context,
+            title: String,
+            text: String,
+            playing: String,
+            progress: Long = 0L,
+            total: Long = 0L,
+        ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val intent = Intent(context, TtsForegroundService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_PLAYING, playing)
+                putExtra(EXTRA_PROGRESS, progress)
+                putExtra(EXTRA_TOTAL, total)
             }
             context.startService(intent)
         }
@@ -100,6 +120,10 @@ class TtsForegroundService : Service() {
     private var playing: Boolean = true
     private var title: String = "每日书单"
     private var text: String = "正在朗读"
+
+    /** 当前段的序号 / 该段所在章（节 / 页）的段落总数：锁屏进度条用。 */
+    private var progress: Long = 0L
+    private var total: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -166,6 +190,8 @@ class TtsForegroundService : Service() {
         title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifEmpty { "每日书单" }
         text = intent.getStringExtra(EXTRA_TEXT).orEmpty().ifEmpty { "正在朗读" }
         playing = isPlaying(intent.getStringExtra(EXTRA_PLAYING))
+        progress = (intent.getLongExtra(EXTRA_PROGRESS, 0L)).coerceAtLeast(0L)
+        total = (intent.getLongExtra(EXTRA_TOTAL, 0L)).coerceAtLeast(0L)
         updatePlaybackState()
         startForeground(NOTIFICATION_ID, buildNotification())
         return START_NOT_STICKY
@@ -179,10 +205,11 @@ class TtsForegroundService : Service() {
             PlaybackState.ACTION_SKIP_TO_NEXT or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             PlaybackState.ACTION_STOP
+        // 位置字段单位是毫秒；这里不知道音频真实时长，不能塞段落序号（锁屏进度条会显示乱值）。
+        // 段落级进度继续由通知文案里的「第 N / M 段」表示。
         val builder = PlaybackState.Builder()
             .setActions(actions)
-            // setPosition 传 0（没有位置/时长语义），只表达播速。
-            .setState(state, 0L, if (playing) 1.0f else 0f)
+            .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (playing) 1.0f else 0f)
         mediaSession?.setPlaybackState(builder.build())
     }
 

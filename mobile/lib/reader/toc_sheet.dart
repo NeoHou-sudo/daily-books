@@ -243,8 +243,9 @@ class _TocSheetState extends State<_TocSheet> {
       onTap: () => Navigator.of(context).pop(entry.index),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-        color: selected ? _palette.foreground.withOpacity(0.09) : null,
+        // 选中底色写进 decoration（不能同时给 `color`，会断言失败）。
         decoration: BoxDecoration(
+          color: selected ? _palette.foreground.withOpacity(0.09) : null,
           border: Border(bottom: BorderSide(color: _line)),
         ),
         child: Row(

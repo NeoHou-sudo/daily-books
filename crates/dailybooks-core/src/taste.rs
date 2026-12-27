@@ -14,14 +14,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::model::{BookSeed, RatingItem, TagHit};
 
 pub type TasteMap = BTreeMap<String, (f64, f64)>;
 
 /// 先验：α0 = 1 + PRIOR_STRENGTH * 该标签在书库里的占比。
-pub const PRIOR_STRENGTH: f64 = 2.0;
+///
+/// 书库是用户主动挑过的书，占比本身就是强信号，所以强度要给足
+/// （书库 100 本全是一个方向时 α≈7，期望约 0.875）。
+pub const PRIOR_STRENGTH: f64 = 6.0;
 pub const BASE_ALPHA: f64 = 1.0;
 pub const BASE_BETA: f64 = 1.0;
 
@@ -54,6 +57,23 @@ fn now_secs() -> f64 {
 fn tag_key(dim: &str, tag: &str) -> String {
     format!("{dim}:{tag}")
 }
+
+/// `feedback::set_feedback` 返回的是 `Result<_, String>`，这里包一层适配 `rusqlite::Error`。
+struct FormatErr(String);
+
+impl std::fmt::Display for FormatErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::fmt::Debug for FormatErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for FormatErr {}
 
 /// 读出所有标签的 (α, β)。
 pub fn load_taste(conn: &Connection) -> rusqlite::Result<TasteMap> {
@@ -252,6 +272,52 @@ pub fn library_prior(library: &[BookSeed]) -> HashMap<String, f64> {
         .collect()
 }
 
+/// 把一批书名写成「喜欢」反馈并同步更新口味标签。
+///
+/// 书库 / 下载历史里的书都算用户主动挑过的，等价于点过「喜欢」（Q1：书库也算强偏好）。
+/// - 每本书按 `core_key` 落一条 `feedback`；已经是「不喜欢」的不覆盖（负反馈优先）；
+/// - 同一本书重复写入幂等：反馈只有一条，口味按每维度一次权重累加，不会重复计数；
+/// - `core_key` 为空的标题（只有标点符号）跳过。
+///
+/// 返回真正写成「喜欢」的书数（跳过与保持「不喜欢」的不计入）。
+pub fn record_like_titles(conn: &Connection, titles: &[String]) -> rusqlite::Result<usize> {
+    use crate::{feedback, tags, taxonomy};
+
+    let mut written = 0usize;
+    for raw in titles {
+        let title = taxonomy::clean_text(raw);
+        if title.is_empty() {
+            continue;
+        }
+        let key = taxonomy::core_key(&title);
+        if key.is_empty() {
+            continue;
+        }
+        let already_disliked = conn
+            .query_row(
+                "SELECT verdict FROM feedback WHERE title_key = ?1",
+                rusqlite::params![&key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            == Some("dislike");
+        if !already_disliked {
+            feedback::set_feedback(conn, &title, "like", "", &key).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(FormatErr(e)))
+            })?;
+            // 口味标签用书名+分类生成；set_feedback 失败时这条同样跳过。
+            let category = taxonomy::primary_category(&taxonomy::category_title(&title));
+            let hits = tags::tag_book(&title, "", &category);
+            let _ = update_tags(conn, &hits, true);
+        }
+        if !already_disliked {
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
 /// 清空口味学习结果（后台「重置口味」用）。
 pub fn reset_taste(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM tag_taste", [])?;
@@ -333,7 +399,7 @@ mod tests {
     fn prior_for_uses_library_share() {
         let mut prior = HashMap::new();
         prior.insert("genre:玄幻".to_string(), 0.5);
-        assert_eq!(prior_for("genre:玄幻", &prior), (2.0, 1.0));
+        assert_eq!(prior_for("genre:玄幻", &prior), (4.0, 1.0));
         assert_eq!(prior_for("genre:科幻", &prior), (1.0, 1.0));
         assert_eq!(prior_for("genre:科幻", &HashMap::new()), (1.0, 1.0));
     }
@@ -366,8 +432,8 @@ mod tests {
         let mut prior = HashMap::new();
         prior.insert("genre:玄幻".to_string(), 1.0);
         let tags = vec![hit("genre", "玄幻", 1.0)];
-        // α = 1 + 2*1 = 3, β = 1 → 期望 3/4
-        assert!((expected_tags(&tags, &taste, &prior) - 0.75).abs() < 1e-12);
+        // α = 1 + 6*1 = 7, β = 1 → 期望 7/8
+        assert!((expected_tags(&tags, &taste, &prior) - 0.875).abs() < 1e-12);
         // 已有口味记录时优先用记录，不看先验
         let mut taste = TasteMap::new();
         taste.insert("genre:玄幻".to_string(), (2.0, 8.0));
@@ -626,6 +692,59 @@ mod tests {
         // α = 1 + (7-1)*0.5 = 4；β = 1 + 0 = 1
         assert!((learned["genre:老"].0 - 4.0).abs() < 1e-12);
         assert!((learned["genre:老"].1 - 1.0).abs() < 1e-12);
+    }
+
+    // ---------------------------------------------------------- 书库 / 下载 → 喜欢
+
+    #[test]
+    fn record_like_titles_writes_like_feedback_and_learns_tags() {
+        let conn = test_conn();
+        let written =
+            record_like_titles(&conn, &["神墓".to_string(), "剑来".to_string()]).unwrap();
+        assert_eq!(written, 2);
+        let items = crate::feedback::list_feedback(&conn).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|row| row.verdict == "like"));
+        // 口味标签真的更新过
+        let learned = load_taste(&conn).unwrap();
+        assert!(!learned.is_empty(), "记录喜欢后应有口味标签");
+    }
+
+    #[test]
+    fn record_like_titles_is_idempotent_and_never_overwrites_dislike() {
+        let conn = test_conn();
+        let titles = vec!["遮天".to_string(), "  ".to_string(), "。".to_string()];
+        assert_eq!(record_like_titles(&conn, &titles).unwrap(), 1);
+        // 空标题与无意义标题跳过，不产生反馈
+        assert_eq!(crate::feedback::list_feedback(&conn).unwrap().len(), 1);
+
+        let before = load_taste(&conn).unwrap();
+        assert_eq!(record_like_titles(&conn, &titles).unwrap(), 1, "重复调用应再次写入");
+        assert_eq!(
+            load_taste(&conn).unwrap().len(),
+            before.len(),
+            "重复写入不应新增标签键"
+        );
+        // 反馈仍是 1 条（UPSERT，不重复）
+        assert_eq!(crate::feedback::list_feedback(&conn).unwrap().len(), 1);
+
+        // 点过「不喜欢」的书不会被自动喜欢覆盖
+        crate::feedback::set_feedback(&conn, "圣墟", "dislike", "webnovel", "").unwrap();
+        assert_eq!(record_like_titles(&conn, &["圣墟".to_string()]).unwrap(), 0);
+        let items = crate::feedback::list_feedback(&conn).unwrap();
+        let row = items.iter().find(|r| r.title == "圣墟").unwrap();
+        assert_eq!(row.verdict, "dislike", "负反馈优先于自动喜欢");
+    }
+
+    #[test]
+    fn record_like_titles_uses_core_key_for_editions() {
+        let conn = test_conn();
+        record_like_titles(
+            &conn,
+            &["斗破苍穹".to_string(), "斗破苍穹（典藏版）".to_string()],
+        )
+        .unwrap();
+        assert_eq!(crate::feedback::list_feedback(&conn).unwrap().len(), 1);
     }
 
     // ---------------------------------------------------------- 书库先验

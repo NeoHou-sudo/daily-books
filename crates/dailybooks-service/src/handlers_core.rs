@@ -255,10 +255,8 @@ fn build_options(svc: &AppService, settings: &Value, count: usize) -> recommende
         zlib_base,
         douban_pool: load_douban_pool_explicit(&svc.data_home),
         searcher: None,
-        hide_adult: settings
-            .get("zlib_hide_adult")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        // v3.4 AC10：成人词表过滤已移除，构建选项固定为不过滤。
+        hide_adult: false,
     }
 }
 
@@ -366,11 +364,15 @@ fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
     let cached = store::get_douban_content(&conn, &key).map_err(|e| e.to_string())?;
     let mut summary = String::new();
     let mut reviews = Value::Array(Vec::new());
+    let mut cached_rating = 0.0f64;
+    let mut cached_votes = 0i64;
     let mut content_ready = false;
     let mut douban = serde_json::json!({});
     if let Some(item) = cached.as_ref().filter(|c| c.is_fresh()) {
         summary = item.summary.clone();
         reviews = item.reviews.clone();
+        cached_rating = item.rating;
+        cached_votes = item.votes;
         content_ready =
             !summary.is_empty() || reviews.as_array().map(|a| !a.is_empty()).unwrap_or(false);
     }
@@ -379,6 +381,8 @@ fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
             douban = serde_json::json!({
                 "summary": summary,
                 "reviews": reviews,
+                "rating": cached_rating,
+                "votes": cached_votes,
                 "cached": true,
             });
         } else {
@@ -398,8 +402,17 @@ fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
                     .map(|a| !a.is_empty())
                     .unwrap_or(false)
             {
-                let _ =
-                    store::save_douban_content(&conn, &key, &url, &fresh_summary, &fresh_reviews);
+                let fresh_rating = fetched.get("rating").and_then(Value::as_f64).unwrap_or(0.0);
+                let fresh_votes = fetched.get("votes").and_then(Value::as_i64).unwrap_or(0);
+                let _ = store::save_douban_content(
+                    &conn,
+                    &key,
+                    &url,
+                    &fresh_summary,
+                    &fresh_reviews,
+                    fresh_rating,
+                    fresh_votes,
+                );
                 summary = fresh_summary;
                 reviews = fresh_reviews;
                 content_ready = true;
@@ -478,11 +491,13 @@ pub(crate) fn enrich_booklist_content(
             .get("reviews")
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new()));
+        let rating = fetched.get("rating").and_then(Value::as_f64).unwrap_or(0.0);
+        let votes = fetched.get("votes").and_then(Value::as_i64).unwrap_or(0);
         if summary.is_empty() && reviews.as_array().map(|a| a.is_empty()).unwrap_or(true) {
             failed += 1;
             continue;
         }
-        if store::save_douban_content(conn, &key, &url, &summary, &reviews).is_ok() {
+        if store::save_douban_content(conn, &key, &url, &summary, &reviews, rating, votes).is_ok() {
             enriched += 1;
         } else {
             failed += 1;

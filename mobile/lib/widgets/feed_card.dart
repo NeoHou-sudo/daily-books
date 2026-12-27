@@ -15,6 +15,7 @@ class FeedCard extends StatefulWidget {
     this.author = '',
     this.category = '',
     this.rating,
+    this.ratingSource = RatingSource.none,
     this.why = '',
     this.cover = '',
     required this.aspect,
@@ -29,6 +30,10 @@ class FeedCard extends StatefulWidget {
   final String author;
   final String category;
   final double? rating;
+
+  /// 评分来源（决定徽标上的「豆瓣」/「zlib」小字）。
+  final RatingSource ratingSource;
+
   final String why;
   final String cover;
 
@@ -325,6 +330,7 @@ class _FeedCardState extends State<FeedCard> {
   Widget _ratingBadge() {
     final double? rating = widget.rating;
     if (rating == null || rating <= 0) return const SizedBox.shrink();
+    final String source = ratingSourceLabel(widget.ratingSource);
     return Positioned(
       right: 6,
       top: 6,
@@ -347,6 +353,14 @@ class _FeedCardState extends State<FeedCard> {
               rating.toStringAsFixed(1),
               style: const TextStyle(fontSize: 10, color: Colors.white),
             ),
+            if (source.isNotEmpty) ...<Widget>[
+              const SizedBox(width: 2),
+              Text(
+                source,
+                style: const TextStyle(
+                    fontSize: 8, color: Color(0xCCFFFFFF)),
+              ),
+            ],
           ],
         ),
       ),
@@ -369,6 +383,81 @@ int feedIntOf(Object? raw) {
   return 0;
 }
 
+/// 评分来源：决定卡片徽标与详情页上标哪个出处。
+enum RatingSource {
+  /// 没有评分（不显示徽标）。
+  none,
+
+  /// 豆瓣 10 分制（引擎 `douban_rating` 或 `douban.rating`）。
+  douban,
+
+  /// Z-Library 5 分制（引擎 `rating` / `composite`），显示时 ×2 换成 10 分制。
+  zlib,
+}
+
+String ratingSourceLabel(RatingSource source) {
+  switch (source) {
+    case RatingSource.douban:
+      return '豆瓣';
+    case RatingSource.zlib:
+      return 'zlib';
+    case RatingSource.none:
+      return '';
+  }
+}
+
+/// 卡片实际显示的评分（10 分制）与它的来源。
+///
+/// 规则（方案 §4.2）：优先豆瓣 10 分制；没有豆瓣分才用 zlib 5 分制 ×2。
+class RatingDisplay {
+  const RatingDisplay({this.value, this.source = RatingSource.none});
+
+  /// 10 分制评分；无评分时为 null。
+  final double? value;
+  final RatingSource source;
+
+  bool get isEmpty => value == null || (value ?? 0) <= 0;
+
+  /// 徽标 / chip 上的文本，如 `8.9`（无评分时为空串）。
+  String get label => isEmpty ? '' : '${value!.toStringAsFixed(1)}';
+}
+
+/// 从一条书单 JSON 里解出评分显示。
+///
+/// 字段口径：
+/// - `douban_rating`（v3.4 新字段）或 `douban.rating`（嵌套）：10 分制；
+/// - `rating` / `composite`：Z-Library 5 分制，显示时 ×2。
+/// `preferDouban` 为 false 时跳过豆瓣字段（用于「只有 zlib 分」的兜底判定）。
+RatingDisplay ratingDisplayOf(
+  Map<String, dynamic> json, {
+  bool preferDouban = true,
+}) {
+  if (preferDouban) {
+    final double? douban = _numOf(json['douban_rating']) ??
+        _doubanRatingIn(json['douban']);
+    if (douban != null && douban > 0) {
+      return RatingDisplay(value: douban, source: RatingSource.douban);
+    }
+  }
+  final double? zlib = _numOf(json['rating']) ?? _numOf(json['composite']);
+  if (zlib != null && zlib > 0) {
+    // zlib 是 5 分制，卡片与其它页面统一按 10 分制显示。
+    return RatingDisplay(
+      value: (zlib * 2).clamp(0.0, 10.0).toDouble(),
+      source: RatingSource.zlib,
+    );
+  }
+  return const RatingDisplay();
+}
+
+double? _numOf(Object? raw) => raw is num ? raw.toDouble() : null;
+
+double? _doubanRatingIn(Object? raw) {
+  if (raw is! Map) return null;
+  final Object? nested = Map<String, dynamic>.from(raw)['rating'];
+  return nested is num ? nested.toDouble() : null;
+}
+
 /// 瀑布流的一张卡数据。
 class FeedItem {
   const FeedItem({
@@ -376,6 +465,7 @@ class FeedItem {
     this.author = '',
     this.category = '',
     this.rating,
+    this.ratingSource = RatingSource.none,
     this.why = '',
     this.cover = '',
     this.aspect = 2 / 3,
@@ -389,6 +479,7 @@ class FeedItem {
   final String author;
   final String category;
   final double? rating;
+  final RatingSource ratingSource;
   final String why;
   final String cover;
   final double aspect;
@@ -409,11 +500,7 @@ class FeedItem {
 /// 2:3 / 3:4 / 4:5。
 FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
   final String title = feedTextOf(json['title'], fallback: '未命名');
-  final double? rating = json['rating'] is num
-      ? (json['rating'] as num).toDouble()
-      : (json['composite'] is num
-          ? (json['composite'] as num).toDouble()
-          : null);
+  final RatingDisplay rating = ratingDisplayOf(json);
   int hash = 11;
   for (final int code in title.codeUnits) {
     hash = (hash * 31 + code) & 0x7fffffff;
@@ -423,7 +510,8 @@ FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
     title: title,
     author: feedTextOf(json['author']),
     category: feedTextOf(json['category']),
-    rating: rating,
+    rating: rating.value,
+    ratingSource: rating.source,
     why: feedTextOf(json['why'], fallback: feedTextOf(json['meta'])),
     cover: feedTextOf(json['cover']),
     aspect: ratios[hash % ratios.length],

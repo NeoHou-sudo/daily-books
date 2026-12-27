@@ -63,13 +63,13 @@ class EmptyState extends StatelessWidget {
       child: Padding(
         padding: EdgeInsets.symmetric(
           horizontal: 24,
-          vertical: compact ? 28 : 56,
+          vertical: compact ? 12 : 20,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, size: compact ? 32 : 42, color: kMuted),
-            const SizedBox(height: 10),
+            Icon(icon, size: compact ? 26 : 34, color: kMuted),
+            const SizedBox(height: 8),
             Text(
               headline,
               textAlign: TextAlign.center,

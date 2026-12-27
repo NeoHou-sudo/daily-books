@@ -1,8 +1,9 @@
 /// 开源阅读风格的阅读设置底部弹层。
 ///
-/// 覆盖：字号滑杆、行距、段距、页边距（上下左右）、对齐、首行缩进、背景色（预置 + 自定义）、
-/// 文字颜色、亮度（系统 / 遮罩）、翻页方式、自动阅读速度、点击区域、屏幕方向、
-/// 状态栏与全屏、音量键翻页。所有项改动后立即回写 [ReaderConfig] 并持久化。
+/// 覆盖：字号滑杆、字重、行距、段距、页边距（上下左右）、对齐、首行缩进、背景色（预置 + 自定义）、
+/// 文字颜色、亮度（系统 / 遮罩）、翻页方式（含折角仿真）、动画时长、自动阅读速度、
+/// 点击区域、九宫格点击区域、页眉 / 页脚三栏内容、屏幕方向、状态栏与全屏、音量键翻页。
+/// 所有项改动后立即回写 [ReaderConfig] 并持久化。
 library;
 
 import 'dart:convert';
@@ -115,6 +116,15 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
                   _c.paragraphSpacing = v;
                   setState(() {});
                 }),
+                const SizedBox(height: 6),
+                _segment('字重', <ReaderFontWeight, Widget>{
+                  ReaderFontWeight.normal: const Text('正常'),
+                  ReaderFontWeight.bold: const Text('粗体'),
+                  ReaderFontWeight.light: const Text('细体'),
+                }, _c.fontWeight, (ReaderFontWeight v) {
+                  _c.fontWeight = v;
+                  setState(() {});
+                }),
               ]),
               _card('页边距', <Widget>[
                 _twoSliders('上', _c.marginTop, '下', _c.marginBottom, (double top, double bottom) {
@@ -158,11 +168,18 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
                 _segment('翻页方式', <ReaderPageTurn, Widget>{
                   ReaderPageTurn.cover: const Text('覆盖'),
                   ReaderPageTurn.swipe: const Text('滑动'),
+                  ReaderPageTurn.simulation: const Text('仿真'),
                   ReaderPageTurn.none: const Text('无动画'),
                   ReaderPageTurn.scroll: const Text('上下滚动'),
                   ReaderPageTurn.fade: const Text('淡入淡出'),
                 }, _c.pageTurn, (ReaderPageTurn v) {
                   _c.pageTurn = v;
+                  setState(() {});
+                }),
+                const SizedBox(height: 8),
+                _slider('动画时长（毫秒）', _c.pageAnimSpeed, 150, 600, 10,
+                    (double v) {
+                  _c.pageAnimSpeed = v;
                   setState(() {});
                 }),
                 const SizedBox(height: 12),
@@ -197,6 +214,20 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
                   _c.volumeKey = v;
                   setState(() {});
                 }),
+              ]),
+              _card('页眉', <Widget>[_headerRow('页眉', _c.header)]),
+              _card('页脚', <Widget>[_headerRow('页脚', _c.footer)]),
+              _card('九宫格点击区域', <Widget>[
+                _clickGridEditor(_c.clickActions, (ReaderClickActions a) {
+                  _c.clickActions = a;
+                  setState(() {});
+                }),
+                const SizedBox(height: 6),
+                Text(
+                  '点格子弹出可选动作。左列默认上一页、右列下一页、中中格菜单；'
+                  '九格里必须保留一格菜单，否则会强制把中中格恢复成菜单。',
+                  style: TextStyle(fontSize: 11, color: _muted, height: 1.4),
+                ),
               ]),
               const SizedBox(height: 14),
               _saveButton(),
@@ -592,6 +623,132 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
         Expanded(child: Text(label, style: TextStyle(fontSize: 13, color: _ink))),
         Switch(value: value, onChanged: onChanged),
       ],
+    );
+  }
+
+  /// 页眉 / 页脚的一行编辑：整体开关 + 左 / 中 / 右三栏各自选内容。
+  Widget _headerRow(String label, ReaderHeaderConfig config) {
+    return Column(
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Text('$label（左 / 中 / 右）', style: TextStyle(fontSize: 13, color: _ink)),
+            const Spacer(),
+            Text(config.visible ? '显示' : '不显示', style: TextStyle(fontSize: 12, color: _muted)),
+            const SizedBox(width: 8),
+            Switch(value: config.enabled, onChanged: (bool v) {
+              _headerPatch(label, config.copyWith(enabled: v));
+            }),
+          ],
+        ),
+        Row(
+          children: <Widget>[
+            for (int i = 0; i < 3; i++)
+              Expanded(
+                child: _headerFieldPicker(label, i, config, (ReaderHeaderField f) {
+                  _headerPatch(label, config.copyWith(
+                    left: i == 0 ? f : config.left,
+                    middle: i == 1 ? f : config.middle,
+                    right: i == 2 ? f : config.right,
+                  ));
+                }),
+              ),
+          ],
+        ),
+        if (!config.enabled)
+          Text('已整体关闭，页眉页脚不显示。', style: TextStyle(fontSize: 11, color: _muted)),
+      ],
+    );
+  }
+
+  Widget _headerFieldPicker(
+      String label, int slot, ReaderHeaderConfig config, void Function(ReaderHeaderField) onPick) {
+    final ReaderHeaderField current =
+        slot == 0 ? config.left : (slot == 1 ? config.middle : config.right);
+    final String slotName = slot == 0 ? '左' : (slot == 1 ? '中' : '右');
+    return PopupMenuButton<String>(
+      tooltip: '$label $slotName栏：${current.label}',
+      itemBuilder: (BuildContext ctx) => <PopupMenuEntry<String>>[
+        for (final ReaderHeaderField field in ReaderHeaderField.values)
+          PopupMenuItem<String>(value: field.id, child: Text(field.label)),
+      ],
+      onSelected: (String id) => onPick(ReaderHeaderField.byId(id)),
+      child: _chip(current != ReaderHeaderField.none, Text('$slotName：${current.label}')),
+    );
+  }
+
+  void _headerPatch(String label, ReaderHeaderConfig value) {
+    if (label == '页眉') {
+      _c.header = value;
+    } else {
+      _c.footer = value;
+    }
+    setState(() {});
+  }
+
+  /// 九宫格编辑：3×3 格子，点一格弹动作列表；没菜单格时强制恢复中中格。
+  Widget _clickGridEditor(ReaderClickActions actions, void Function(ReaderClickActions) onChanged) {
+    return SizedBox(
+      height: 108,
+      child: GridView.count(
+        crossAxisCount: 3,
+        mainAxisSpacing: 4,
+        crossAxisSpacing: 4,
+        shrinkWrap: true,
+        children: <Widget>[
+          for (int i = 0; i < ReaderClickActions.cellCount; i++)
+            Builder(
+              builder: (BuildContext ctx) {
+                final ReaderClickAction current = actions.cellAt(i);
+                final List<PopupMenuEntry<String>> items = <PopupMenuEntry<String>>[
+                  for (final ReaderClickAction action in ReaderClickAction.values)
+                    PopupMenuItem<String>(
+                      value: action.id,
+                      child: Row(
+                        children: <Widget>[
+                          Text(action.label),
+                          if (action == current) const Icon(Icons.check, size: 16),
+                        ],
+                      ),
+                    ),
+                ];
+                return PopupMenuButton<String>(
+                  tooltip: current.label,
+                  padding: EdgeInsets.zero,
+                  child: Container(
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: current == ReaderClickAction.menu ? _ink : _surface,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: current == ReaderClickAction.menu ? _ink : _line,
+                      ),
+                    ),
+                    child: Text(
+                      current.label,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: current == ReaderClickAction.menu ? _surface : _ink,
+                      ),
+                    ),
+                  ),
+                  itemBuilder: (BuildContext c) => items,
+                  onSelected: (String id) {
+                    final List<ReaderClickAction> cells = <ReaderClickAction>[
+                      for (int j = 0; j < ReaderClickActions.cellCount; j++)
+                        actions.cellAt(j),
+                    ];
+                    cells[i] = ReaderClickAction.byId(id);
+                    onChanged(ReaderClickActions.ensureMenuCell(
+                      ReaderClickActions(cells),
+                    ));
+                  },
+                );
+              },
+            ),
+        ],
+      ),
     );
   }
 

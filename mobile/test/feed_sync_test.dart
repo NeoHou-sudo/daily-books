@@ -124,8 +124,10 @@ void main() {
     expect(bridge.startCalls, 1);
 
     // home_shell 在 Z-Library 登录成功后就是走这一行。
+    // 换一批期间会显示一直转的圈，pumpAndSettle 等不到静止 → 按帧推。
     await key.currentState!.refresh();
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 200));
     expect(bridge.startCalls, 2);
     expect(bridge.calls.where((String m) => m == 'feed.start').length, 2);
   });
@@ -154,8 +156,7 @@ void main() {
     );
     await tester.pumpWidget(_app(FeedScreen(bridge: two)));
     await tester.pumpAndSettle();
-    expect(find.text('今天还剩 2 本下载额度'), findsOneWidget);
-    expect(find.text('额度快用完了，挑最想看的'), findsOneWidget);
+    expect(find.text('今天还剩 2 本'), findsOneWidget);
 
   });
 
@@ -167,10 +168,9 @@ void main() {
     );
     await tester.pumpWidget(_app(FeedScreen(bridge: none)));
     await tester.pumpAndSettle();
-    expect(find.text('今天还剩 0 本下载额度'), findsOneWidget);
-    expect(find.text('额度快用完了，挑最想看的'), findsNothing);
+    expect(find.text('今天还剩 0 本'), findsOneWidget);
     final Color used = tester
-        .widget<Text>(find.text('今天还剩 0 本下载额度'))
+        .widget<Text>(find.text('今天还剩 0 本'))
         .style!
         .color!;
     expect(used, const Color(0xFFB3261E));

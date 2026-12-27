@@ -1,4 +1,8 @@
-/// 阅读进度底部弹层：页码 / 百分比 / 时间 / 电量（电量在无法读取时不显示）。
+/// 阅读进度底部弹层：页码 / 百分比 / 时间 / 电量。
+///
+/// 电量来自原生 `MethodChannel("dailybooks/battery")`（阅读页每 60 秒刷新一次）；
+/// 取不到时 [ReaderProgressInfo.battery] 为 `null`，电量分支整个不显示
+/// （不显示假数字）。
 library;
 
 import 'package:flutter/material.dart';

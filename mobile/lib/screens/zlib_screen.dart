@@ -20,24 +20,14 @@ class ZlibraryScreen extends StatefulWidget {
   State<ZlibraryScreen> createState() => _ZlibraryScreenState();
 }
 
-/// 成人 / 漫画过滤词表（只读展示用，真实判定在 Rust 引擎里）。
-const List<String> kAdultWordsZh = <String>[
-  '略', '绿帽', '调教', '淫', '偷香', '艳情', '欲望传说', '女神攻略',
-  '出卖女神', '如影逐形', '性能力', '八改版', '九流术士', '娱乐春秋',
-  '邪门歪道系统', '色无戒', '情妇', '高H', 'NP',
-];
-
-const List<String> kAdultWordsEn = <String>[
-  'erotica', 'erotic', 'nsfw', 'porn', 'pornographic',
-  'hentai', 'bdsm', 'xxx', 'smut', 'sexual',
-];
-
 /// 设置开关：显示名 → 设置键 → 默认值。
+///
+/// v3.4 起「隐藏 18+ 内容」已下线（词表不展示、推荐/搜索不再按它过滤），
+/// `zlib_hide_cbz` 继续生效。
 const List<(String, String, bool)> kPrivacySwitches = <(String, String, bool)>[
   ('读取我的书库', 'zlib_allow_library', true),
   ('读取下载历史', 'zlib_allow_downloads', true),
   ('记录搜索关键词', 'zlib_record_search', false),
-  ('隐藏 18+ 内容', 'zlib_hide_adult', true),
   ('隐藏 CBZ 漫画', 'zlib_hide_cbz', false),
 ];
 
@@ -76,10 +66,9 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
 
   /// 授权与隐私开关当前值（键 → 值）；没读到设置时取契约默认值。
   final Map<String, bool> _privacy = <String, bool>{};
-  bool _showWordList = false;
   List<String> _recentSearch = const <String>[];
 
-  /// 搜索时被过滤掉的本数（18+ / CBZ）。
+  /// 搜索时被过滤掉的本数（CBZ 开关仍生效）。
   int _hiddenCount = 0;
 
   NativeBridge? get _bridge {
@@ -556,7 +545,7 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       _cards = raw is List
           ? raw.whereType<Map>().map((Map e) => Map<String, dynamic>.from(e)).toList()
           : <Map<String, dynamic>>[];
-      // 被 18+ / CBZ 过滤掉的本数（可能不出现，按 0 处理）。
+      // 被 CBZ 过滤掉的本数（可能不出现，按 0 处理）。
       final Object? hidden = res['hidden'];
       _hiddenCount = hidden is num ? hidden.toInt() : 0;
     });
@@ -1009,7 +998,7 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       if (_searched && !_searching && _hiddenCount > 0)
         Padding(
           padding: const EdgeInsets.only(top: 6),
-          child: Text('已隐藏 $_hiddenCount 本（18+ 关键词）',
+          child: Text('已隐藏 $_hiddenCount 本（CBZ）',
               style: TextStyle(fontSize: 11, color: kMuted, height: 1.4)),
         ),
       if (_cards.isNotEmpty) ...<Widget>[
@@ -1232,24 +1221,10 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
             onChanged: (bool value) => _setPrivacy(key, value),
           ),
         ),
-      const SizedBox(height: 6),
       Text(
-        '成人内容按书名关键词判定（不是平台标记），CBZ 开关只对有格式信息的来源生效'
-        '（Z-Library 公开推荐没有格式信息）。',
+        'CBZ 开关只对有格式信息的来源生效（Z-Library 公开推荐没有格式信息）。',
         style: TextStyle(fontSize: 11, color: kMuted, height: 1.5),
       ),
-      TextButton(
-        onPressed: () => setState(() => _showWordList = !_showWordList),
-        child: Text(_showWordList ? '收起词表' : '查看词表'),
-      ),
-      if (_showWordList) ...<Widget>[
-        const SizedBox(height: 2),
-        Text('中文：${kAdultWordsZh.join('、')}',
-            style: TextStyle(fontSize: 11, color: kMuted, height: 1.6)),
-        const SizedBox(height: 4),
-        Text('英文：${kAdultWordsEn.join('、')}',
-            style: TextStyle(fontSize: 11, color: kMuted, height: 1.6)),
-      ],
       if (_recentSearch.isNotEmpty) ...<Widget>[
         const SizedBox(height: 8),
         Text('最近搜索', style: TextStyle(fontSize: 11, color: kMuted)),

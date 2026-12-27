@@ -17,6 +17,10 @@ static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RATING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)property="v:average"[^>]*>\s*([\d.]+)"#).unwrap());
+// 「N 人评价」：真实页面数字与「人评价」之间常隔一个 `</span>`
+// （`<span property="v:votes">123456</span>人评价`），这里允许中间夹标签/空白。
+static VOTES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)(\d+)(?:<[^>]*>|\s)*人评价"#).unwrap());
 static INTRO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)<div class="intro">\s*(.*?)\s*</div>"#).unwrap());
 static INFO_RE: LazyLock<Regex> =
@@ -140,6 +144,10 @@ pub fn parse_douban_subject(html: &str) -> Value {
     let rating = RATING_RE
         .captures(html)
         .and_then(|c| c[1].parse::<f64>().ok());
+    let votes = VOTES_RE
+        .captures(html)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .unwrap_or(0);
     let intro = INTRO_RE
         .captures(html)
         .map(|c| strip_tags(&c[1]))
@@ -158,6 +166,7 @@ pub fn parse_douban_subject(html: &str) -> Value {
     json!({
         "title": title,
         "rating": rating,
+        "votes": votes,
         "intro": intro,
         "summary": summary,
         "publisher": info_field(&info, "出版社"),
@@ -209,6 +218,18 @@ mod tests {
 
     /// 豆瓣《三体》条目页真实片段（含 3 条热门短评）。
     const DOUBAN_FIXTURE: &str = include_str!("../tests/fixtures/douban_subject_2567698.html");
+    const DOUBAN_VOTES_FIXTURE: &str =
+        include_str!("../tests/fixtures/douban_subject_with_votes.html");
+
+    #[test]
+    fn parses_douban_votes() {
+        // v3.4 AC6：`(\\d+)人评价` → votes；没有标记时为 0。
+        let v = parse_douban_subject(DOUBAN_VOTES_FIXTURE);
+        assert_eq!(v["votes"], 123456);
+        assert_eq!(v["rating"], 8.9);
+        let v2 = parse_douban_subject(r#"<span property="v:itemreviewed">无人数</span>"#);
+        assert_eq!(v2["votes"], 0);
+    }
 
     #[test]
     fn parses_douban_subject() {

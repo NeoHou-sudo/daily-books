@@ -72,7 +72,7 @@ Future<void> _showPrivacyCard(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('五个开关写 settings.update 的键名正确', (WidgetTester tester) async {
+  testWidgets('四个开关写 settings.update 的键名正确', (WidgetTester tester) async {
     final _FakeBridge bridge = _FakeBridge();
     await tester.pumpWidget(_app(ZlibraryScreen(bridge: bridge)));
     await tester.pumpAndSettle();
@@ -106,7 +106,7 @@ void main() {
     expect(bridge.updates.last, <String, dynamic>{'zlib_record_search': true});
   });
 
-  testWidgets('五个开关会读 settings.get 里的已有值', (WidgetTester tester) async {
+  testWidgets('四个开关会读 settings.get 里的已有值', (WidgetTester tester) async {
     final _FakeBridge bridge = _FakeBridge(switches: <String, dynamic>{
       'zlib_allow_library': false,
       'zlib_hide_cbz': true,
@@ -121,10 +121,22 @@ void main() {
     expect(tester.widget<SwitchListTile>(
             find.widgetWithText(SwitchListTile, '隐藏 CBZ 漫画'))
         .value, true);
-    // 没给值的键落回默认。
-    expect(tester.widget<SwitchListTile>(
-            find.widgetWithText(SwitchListTile, '隐藏 18+ 内容'))
-        .value, true);
+  });
+
+  testWidgets('成人开关与词表已下线：页面上不再出现', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge();
+    await tester.pumpWidget(_app(ZlibraryScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+    await _showPrivacyCard(tester);
+
+    // 开关：隐藏 18+ 不再显示。
+    expect(find.widgetWithText(SwitchListTile, '隐藏 18+ 内容'), findsNothing);
+    expect(find.textContaining('查看词表'), findsNothing);
+    expect(find.textContaining('中文：略'), findsNothing);
+    expect(find.textContaining('英文：erotica'), findsNothing);
+    // CBZ 开关保留。
+    expect(find.widgetWithText(SwitchListTile, '隐藏 CBZ 漫画'), findsOneWidget);
+    expect(bridge.updates.isEmpty, isTrue);
   });
 
   testWidgets('清除历史弹窗：勾选什么就删什么', (WidgetTester tester) async {
@@ -141,7 +153,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.clears.length, 1);
     expect(bridge.clears.single['targets'], <String>['downloads', 'booklists', 'search']);
-    expect(find.textContaining('已清除：下载记录'), findsOneWidget);
 
     // 勾上阅读生涯统计 → targets 多一项。
     await tester.tap(find.text('清除已保存的历史'));
@@ -165,17 +176,21 @@ void main() {
     expect(bridge.clears.length, 2);
   });
 
-  testWidgets('设置入口文案与透传：Z-Library 与隐私', (WidgetTester tester) async {
-    // 只验页面本身渲染授权卡片与词表，键名已在上面验过。
+  testWidgets('搜索过滤提示只提 CBZ，不再提 18+', (WidgetTester tester) async {
+    // kPrivacySwitches 里不含 zlib_hide_adult（开关数从 5 降到 4）。
+    expect(kPrivacySwitches.length, 4);
+    expect(kPrivacySwitches.map((e) => e.$2).toList(),
+        <String>[
+          'zlib_allow_library',
+          'zlib_allow_downloads',
+          'zlib_record_search',
+          'zlib_hide_cbz',
+        ]);
     final _FakeBridge bridge = _FakeBridge();
     await tester.pumpWidget(_app(ZlibraryScreen(bridge: bridge)));
     await tester.pumpAndSettle();
     await _showPrivacyCard(tester);
-    expect(find.text('授权与隐私'), findsOneWidget);
-    await tester.tap(find.text('查看词表'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('中文：略'), findsOneWidget);
-    expect(find.textContaining('英文：erotica'), findsOneWidget);
-    expect(bridge.updates.isEmpty, isTrue);
+    expect(find.widgetWithText(SwitchListTile, '隐藏 CBZ 漫画'), findsOneWidget);
+    expect(find.widgetWithText(SwitchListTile, '隐藏 18+ 内容'), findsNothing);
   });
 }

@@ -212,6 +212,8 @@ pub struct CatalogBook {
     #[serde(default)]
     pub filesize: String,
     #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
     pub book_id: String,
     #[serde(default)]
     pub origin: String,

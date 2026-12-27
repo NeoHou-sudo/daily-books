@@ -1065,6 +1065,7 @@ fn build_card(attrs: &HashMap<String, String>, inner: &str) -> Option<Value> {
         "year": year,
         "publisher": publisher,
         "filesize": filesize,
+        "cover": first_cover_src(inner),
         "href": href,
         "url": href,
     }))
@@ -1179,6 +1180,20 @@ pub fn parse_zrecommend_seed_ids(html: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 从一段 HTML 里取第一张封面图的 `src`：跳过装饰图（`.svg`），只认
+/// `cdn-zlib` / `covers` 的地址；取不到返回空串（不编造）。
+fn first_cover_src(inner: &str) -> String {
+    static IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*"([^"]+)""#).expect("ZCOVER_IMG_RE 编译失败")
+    });
+    IMG_RE
+        .captures_iter(inner)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
+        .filter(|src| !src.to_ascii_lowercase().ends_with(".svg"))
+        .find(|src| src.contains("cdn-zlib") || src.contains("covers"))
+        .unwrap_or_default()
+}
+
 /// 解析 `<z-cover>` 封面卡（`/popular` 热门榜单用）。
 ///
 /// 返回 `{title, author, book_id, isbn, cover, url, language}`。
@@ -1190,9 +1205,6 @@ pub fn parse_cover_cards(html: &str) -> Vec<Value> {
     });
     static CLOSE_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?is)</z-cover\s*>").expect("ZCOVER_CLOSE_RE 编译失败"));
-    static IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*"([^"]+)""#).expect("ZCOVER_IMG_RE 编译失败")
-    });
 
     let mut out: Vec<Value> = Vec::new();
     let mut pos = 0usize;
@@ -1220,13 +1232,7 @@ pub fn parse_cover_cards(html: &str) -> Vec<Value> {
             continue;
         }
         let id = attr_first(&attrs, &["id"]);
-        let cover = IMG_RE
-            .captures_iter(inner)
-            .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-            // 装饰图（`img/y.svg` 等）不是封面，跳过。
-            .filter(|src| !src.to_ascii_lowercase().ends_with(".svg"))
-            .find(|src| src.contains("cdn-zlib") || src.contains("covers"))
-            .unwrap_or_default();
+        let cover = first_cover_src(inner);
         let href = if id.is_empty() {
             String::new()
         } else {
@@ -1309,6 +1315,7 @@ pub fn parse_history_rows(html: &str) -> Vec<Value> {
             "title": title,
             "author": "",
             "book_id": book_id,
+            "cover": first_cover_src(inner),
             "href": href,
             "url": href,
             "date": date,
@@ -2357,6 +2364,15 @@ impl ZlibClient {
                 let href = absolute_url(&href, &base);
                 obj.insert("href".to_string(), Value::String(href.clone()));
                 obj.insert("url".to_string(), Value::String(href.clone()));
+                let cover = obj
+                    .get("cover")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                obj.insert(
+                    "cover".to_string(),
+                    Value::String(absolute_url(&cover, &base)),
+                );
                 if obj
                     .get("book_id")
                     .map(|v| v.as_str().unwrap_or("").is_empty())
@@ -2415,6 +2431,15 @@ impl ZlibClient {
                 let href = absolute_url(&href, &base);
                 obj.insert("href".to_string(), Value::String(href.clone()));
                 obj.insert("url".to_string(), Value::String(href));
+                let cover = obj
+                    .get("cover")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                obj.insert(
+                    "cover".to_string(),
+                    Value::String(absolute_url(&cover, &base)),
+                );
             }
         }
         Ok(rows)
@@ -3075,6 +3100,22 @@ mod tests {
         assert_eq!(cards[1]["title"], "Only Title");
         assert_eq!(cards[1]["href"], "/book/10");
         assert!(parse_search_cards("<html>no cards</html>").is_empty());
+    }
+
+    #[test]
+    fn parse_search_cards_extracts_cover_and_skips_svg() {
+        // v3.4 AC5：`<z-bookcard>` 内部第一张封面图作为 `cover`；
+        // 只有装饰图（.svg）时 cover 为空串，不编造。
+        let html = r#"
+        <z-bookcard href="/book/1" extension="epub"><div slot="title">有封皮</div>
+            <img src="img/y.svg"><img src="https://cdn-zlib.example/c/1.jpg"></z-bookcard>
+        <z-bookcard href="/book/2" extension="epub"><div slot="title">只有装饰图</div>
+            <img src="img/y.svg"></z-bookcard>
+        "#;
+        let cards = parse_search_cards(html);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["cover"], "https://cdn-zlib.example/c/1.jpg");
+        assert_eq!(cards[1]["cover"], "");
     }
 
     // ------------------------------------------------------------ 额度
@@ -3866,7 +3907,7 @@ mod tests {
                 respond_html(
                     req,
                     200,
-                    r#"<z-bookcard href="/book/777/xyz" extension="epub" rating="4.5" language="chinese"><div slot="title">书库里的书</div><div slot="author">某人</div></z-bookcard>"#,
+                    r#"<z-bookcard href="/book/777/xyz" extension="epub" rating="4.5" language="chinese"><div slot="title">书库里的书</div><div slot="author">某人</div><img src="/covers/777.jpg"></z-bookcard>"#,
                 );
             } else {
                 respond_html(req, 200, LOGIN_HTML);
@@ -3885,6 +3926,7 @@ mod tests {
         assert_eq!(cards[0]["title"], "书库里的书");
         assert_eq!(cards[0]["book_id"], "777");
         assert_eq!(cards[0]["href"], format!("{}/book/777/xyz", server.base));
+        assert_eq!(cards[0]["cover"], format!("{}/covers/777.jpg", server.base));
         assert!(matches!(
             logged.fetch_mylibrary(2).unwrap_err(),
             NetError::NotLoggedIn
@@ -3899,7 +3941,7 @@ mod tests {
                 respond_html(
                     req,
                     200,
-                    r#"<table><tr class="dstats-row" data-item_id="55"><td>1</td><td><a href="/book/55/abc">三体</a></td><td>2024-01-02</td></tr></table>"#,
+                    r#"<table><tr class="dstats-row" data-item_id="55"><td>1</td><td><a href="/book/55/abc">三体</a></td><td><img src="/covers/55.jpg"></td><td>2024-01-02</td></tr></table>"#,
                 );
             } else {
                 respond_html(req, 200, LOGIN_HTML);
@@ -3910,6 +3952,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["title"], "三体");
         assert_eq!(rows[0]["book_id"], "55");
+        assert_eq!(rows[0]["cover"], format!("{}/covers/55.jpg", server.base));
         assert!(matches!(
             client.fetch_download_history(2).unwrap_err(),
             NetError::NotLoggedIn

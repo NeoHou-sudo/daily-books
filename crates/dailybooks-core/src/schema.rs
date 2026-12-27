@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS catalog_books (
     extension  TEXT NOT NULL DEFAULT '',
     rating     REAL NOT NULL DEFAULT 0,
     filesize   TEXT NOT NULL DEFAULT '',
+    cover      TEXT NOT NULL DEFAULT '',
     book_id    TEXT NOT NULL DEFAULT '',
     origin     TEXT NOT NULL DEFAULT 'library',
     updated_at REAL NOT NULL DEFAULT 0,
@@ -212,6 +213,8 @@ CREATE TABLE IF NOT EXISTS douban_content (
     url        TEXT NOT NULL DEFAULT '',
     summary    TEXT NOT NULL DEFAULT '',
     reviews    TEXT NOT NULL DEFAULT '[]',
+    rating     REAL NOT NULL DEFAULT 0,
+    votes      INTEGER NOT NULL DEFAULT 0,
     fetched_at REAL NOT NULL DEFAULT 0
 );
 "#;
@@ -279,6 +282,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             url        TEXT NOT NULL DEFAULT '',
             summary    TEXT NOT NULL DEFAULT '',
             reviews    TEXT NOT NULL DEFAULT '[]',
+            rating     REAL NOT NULL DEFAULT 0,
+            votes      INTEGER NOT NULL DEFAULT 0,
             fetched_at REAL NOT NULL DEFAULT 0
         );",
     )?;
@@ -288,6 +293,10 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         "dedupe_key",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    // v3.4：目录封皮 + 豆瓣评分/评分人数（旧库增量补列，不清库）。
+    ensure_column(conn, "catalog_books", "cover", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "douban_content", "rating", "REAL NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "douban_content", "votes", "INTEGER NOT NULL DEFAULT 0")?;
     let missing: i64 = conn.query_row(
         "SELECT COUNT(*) FROM catalog_books WHERE dedupe_key = ''",
         [],

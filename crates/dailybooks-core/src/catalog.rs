@@ -216,6 +216,7 @@ struct Entry {
     extension: String,
     rating: f64,
     filesize: String,
+    cover: String,
     book_id: String,
     origin: String,
     dedupe_key: String,
@@ -226,13 +227,14 @@ struct Entry {
 /// 只补空字段：已入库行 + 新快照条目，不覆盖已有值。
 fn fill_missing(existing: &Entry, item: &Map<String, Value>, author: &str) -> Entry {
     let mut merged = existing.clone();
-    let pairs: [(&str, String); 7] = [
+    let pairs: [(&str, String); 8] = [
         ("author", author.to_string()),
         ("year", year_of(&as_text(item.get("year")))),
         ("publisher", clean_text(&as_text(item.get("publisher")))),
         ("language", clean_text(&as_text(item.get("language")))),
         ("extension", clean_text(&as_text(item.get("extension")))),
         ("filesize", clean_text(&as_text(item.get("filesize")))),
+        ("cover", clean_text(&as_text(item.get("cover")))),
         (
             "book_id",
             clean_text(&py_or_text(item, &["book_id", "zlib_id"])),
@@ -246,6 +248,7 @@ fn fill_missing(existing: &Entry, item: &Map<String, Value>, author: &str) -> En
             "language" => &mut merged.language,
             "extension" => &mut merged.extension,
             "filesize" => &mut merged.filesize,
+            "cover" => &mut merged.cover,
             "book_id" => &mut merged.book_id,
             _ => continue,
         };
@@ -280,6 +283,7 @@ fn merge_into_pending(row: &mut Entry, merged: &Entry) {
     fill_if_empty(&mut row.language, &merged.language);
     fill_if_empty(&mut row.extension, &merged.extension);
     fill_if_empty(&mut row.filesize, &merged.filesize);
+    fill_if_empty(&mut row.cover, &merged.cover);
     fill_if_empty(&mut row.book_id, &merged.book_id);
     if row.rating == 0.0 && merged.rating != 0.0 {
         row.rating = merged.rating;
@@ -307,6 +311,9 @@ fn changed_fields(merged: &Entry, existing: &Entry) -> Vec<(&'static str, SqlVal
     if merged.filesize != existing.filesize {
         out.push(("filesize", SqlValue::Text(merged.filesize.clone())));
     }
+    if merged.cover != existing.cover {
+        out.push(("cover", SqlValue::Text(merged.cover.clone())));
+    }
     if merged.book_id != existing.book_id {
         out.push(("book_id", SqlValue::Text(merged.book_id.clone())));
     }
@@ -320,7 +327,7 @@ fn changed_fields(merged: &Entry, existing: &Entry) -> Vec<(&'static str, SqlVal
 fn existing_index(conn: &Connection) -> rusqlite::Result<HashMap<String, Entry>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, author, category, year, publisher, language, extension, \
-         rating, filesize, book_id, origin, dedupe_key FROM catalog_books ORDER BY id",
+         rating, filesize, cover, book_id, origin, dedupe_key FROM catalog_books ORDER BY id",
     )?;
     let rows = stmt.query_map([], |row| -> rusqlite::Result<Entry> {
         Ok(Entry {
@@ -334,6 +341,7 @@ fn existing_index(conn: &Connection) -> rusqlite::Result<HashMap<String, Entry>>
             extension: row_str(row, "extension")?,
             rating: row_f64(row, "rating")?,
             filesize: row_str(row, "filesize")?,
+            cover: row_str(row, "cover")?,
             book_id: row_str(row, "book_id")?,
             origin: row_str(row, "origin")?,
             dedupe_key: row_str(row, "dedupe_key")?,
@@ -434,6 +442,7 @@ fn queue_item(item: &Map<String, Value>, origin: &str, state: &mut ImportState<'
         extension: clean_text(&as_text(item.get("extension"))),
         rating: as_f64(item.get("rating")),
         filesize: clean_text(&as_text(item.get("filesize"))),
+        cover: clean_text(&as_text(item.get("cover"))),
         book_id: clean_text(&py_or_text(item, &["book_id", "zlib_id"])),
         origin: origin.to_string(),
         dedupe_key: key.clone(),
@@ -523,8 +532,8 @@ pub fn import_snapshot(
         conn.execute(
             "INSERT INTO catalog_books \
              (title, author, category, year, publisher, language, extension, rating, \
-              filesize, book_id, origin, updated_at, dedupe_key) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              filesize, cover, book_id, origin, updated_at, dedupe_key) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 row.title,
                 row.author,
@@ -535,6 +544,7 @@ pub fn import_snapshot(
                 row.extension,
                 row.rating,
                 row.filesize,
+                row.cover,
                 row.book_id,
                 row.origin,
                 now,
@@ -906,6 +916,7 @@ pub fn search(
             extension: row_str(row, "extension")?,
             rating: (rating * 100.0).round() / 100.0,
             filesize: row_str(row, "filesize")?,
+            cover: row_str(row, "cover")?,
             book_id: row_str(row, "book_id")?,
             origin: row_str(row, "origin")?,
         })
@@ -1000,7 +1011,7 @@ mod tests {
     fn row_by_title(conn: &Connection, title: &str) -> Entry {
         conn.query_row(
             "SELECT id, title, author, category, year, publisher, language, extension, \
-             rating, filesize, book_id, origin, dedupe_key FROM catalog_books WHERE title = ?1",
+             rating, filesize, cover, book_id, origin, dedupe_key FROM catalog_books WHERE title = ?1",
             [title],
             |row| {
                 Ok(Entry {
@@ -1014,6 +1025,7 @@ mod tests {
                     extension: row_str(row, "extension")?,
                     rating: row_f64(row, "rating")?,
                     filesize: row_str(row, "filesize")?,
+                    cover: row_str(row, "cover")?,
                     book_id: row_str(row, "book_id")?,
                     origin: row_str(row, "origin")?,
                     dedupe_key: row_str(row, "dedupe_key")?,

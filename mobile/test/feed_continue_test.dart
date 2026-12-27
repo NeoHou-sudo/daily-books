@@ -101,7 +101,9 @@ void main() {
 
     // 下拉刷新：从顶部往下拖。
     await tester.fling(find.byType(CustomScrollView), const Offset(0, 400), 1000);
-    await tester.pumpAndSettle();
+    // 「正在换一批…」的转圈会一直转，pumpAndSettle 等不到静止，按帧推。
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 200));
 
     final int reset = bridge.calls.where((String m) => m == 'feed.reset').length;
     final int start = bridge.calls.where((String m) => m == 'feed.start').length;

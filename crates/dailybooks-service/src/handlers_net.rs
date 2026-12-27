@@ -654,7 +654,9 @@ fn zlib_search(svc: &AppService, params: &Value) -> Result<Value, String> {
     }
 }
 
-/// 搜索成功后统一收尾：按开关过滤成人 / CBZ，并按开关记录搜索词。
+/// 搜索成功后统一收尾：按开关过滤 CBZ，并按开关记录搜索词。
+///
+/// v3.4 AC10：成人词表过滤已移除，不再按书名过滤。
 fn finish_search(
     conn: &Connection,
     settings: &Value,
@@ -662,10 +664,6 @@ fn finish_search(
     cards: Vec<Value>,
     switched: bool,
 ) -> Value {
-    let hide_adult = settings
-        .get("zlib_hide_adult")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let hide_cbz = settings
         .get("zlib_hide_cbz")
         .and_then(Value::as_bool)
@@ -674,10 +672,8 @@ fn finish_search(
     let kept: Vec<Value> = cards
         .into_iter()
         .filter(|card| {
-            let title = card.get("title").and_then(Value::as_str).unwrap_or("");
             let ext = card.get("extension").and_then(Value::as_str).unwrap_or("");
-            !(hide_adult && dailybooks_core::taxonomy::is_adult_title(title))
-                && !(hide_cbz && dailybooks_core::taxonomy::is_cbz(ext))
+            !(hide_cbz && dailybooks_core::taxonomy::is_cbz(ext))
         })
         .collect();
     let hidden = total.saturating_sub(kept.len());

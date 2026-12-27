@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/material.dart';
 
 import '../rust/native_bridge.dart';
@@ -49,13 +51,37 @@ class CoverImage extends StatefulWidget {
   /// Rust 引擎桥；为空时直接走本地自绘设计封面。
   final NativeBridge? bridge;
 
+  /// 预取一张网络封面（只发请求，不 build、不入树）。
+  ///
+  /// 预载下一批时给下一批前几本预热用；缓存里已有就直接返回。
+  static Future<Uint8List?> prefetchCover(String url) =>
+      _CoverImageState.prefetchNetworkCover(url);
+
+  /// 测试用：清空封面内存缓存。
+  @visibleForTesting
+  static void clearCacheForTest() =>
+      _CoverImageState.clearCoverCacheForTest();
+
+  /// 测试用：缓存里已驻留的封面张数（LRU 上限断言用）。
+  @visibleForTesting
+  static int cachedCountForTest() =>
+      _CoverImageState.cachedCoverCount();
+
+  /// 测试用：直接往缓存里放一张封面（验证 LRU 淘汰，不必真的联网）。
+  @visibleForTesting
+  static void putCoverForTest(String key, Uint8List bytes) =>
+      _CoverImageState.putCoverForTest(key, bytes);
+
   @override
   State<CoverImage> createState() => _CoverImageState();
 }
 
 class _CoverImageState extends State<CoverImage> {
   /// 本地封面内存缓存（键 -> 解码后的字节）。
-  static final Map<String, Uint8List> _fileCache = <String, Uint8List>{};
+  static final _CoverCache _fileCache = _CoverCache(
+    maxItems: 120,
+    maxBytes: 80 * 1024 * 1024,
+  );
 
   /// 正在飞的 `covers.get` 请求，避免同一键重复打 FFI。
   static final Map<String, Future<Uint8List>> _fileInflight =
@@ -113,7 +139,7 @@ class _CoverImageState extends State<CoverImage> {
     }
     final String key = _fileKey(src);
     _src = key;
-    final Uint8List? cached = _fileCache[key];
+    final Uint8List? cached = _fileCache.get(key);
     if (cached != null) {
       _bytes = cached;
       return;
@@ -124,12 +150,20 @@ class _CoverImageState extends State<CoverImage> {
     }
     final Future<Uint8List>? pending = _fileInflight[key];
     if (pending != null) {
-      pending.then(_onCoverBytes).catchError((Object _) => _enterDesign());
+      pending.then((Uint8List b) => _onCoverBytes(key, b)).catchError(
+          (Object _) => _onCoverError(key));
       return;
     }
     final Future<Uint8List> load = _fetchFile(key, src);
     _fileInflight[key] = load;
-    load.then(_onCoverBytes).catchError((Object _) => _enterDesign());
+    load.then((Uint8List b) => _onCoverBytes(key, b)).catchError(
+        (Object _) => _onCoverError(key));
+  }
+
+  /// 封面换书 / 换图后旧请求才回来：丢弃，别把上一本的封面贴到这一本上。
+  void _onCoverError(String key) {
+    if (!mounted || key != _src) return;
+    _enterDesign();
   }
 
   /// `file:covers/x.jpg` / `covers/x.jpg` / `x.jpg` 归一成同一缓存键。
@@ -139,8 +173,8 @@ class _CoverImageState extends State<CoverImage> {
     return 'file:$name';
   }
 
-  void _onCoverBytes(Uint8List bytes) {
-    if (!mounted) return;
+  void _onCoverBytes(String key, Uint8List bytes) {
+    if (!mounted || key != _src) return;
     setState(() => _bytes = bytes);
   }
 
@@ -156,52 +190,109 @@ class _CoverImageState extends State<CoverImage> {
     });
     if (res['ok'] == true && res['base64'] is String) {
       final Uint8List bytes = base64Decode('${res['base64']}');
-      _fileCache[key] = bytes;
+      _fileCache.put(key, bytes);
       return bytes;
     }
     _fileMissed.add(key);
     throw StateError('封面不存在：${res['error'] ?? src}');
   }
 
-  /// 自己发请求取封面字节。
+  /// 公共请求器：一个 `HttpClient` 长期复用（连接可复用），不再每张封面各自
+  /// 建连接再 `close(force: true)` —— 后者把服务端刚建好的连接掐掉，
+  /// 连续翻页时要反复建连，封面回来得很慢。
+  static HttpClient? _networkClient;
+
+  static HttpClient _httpClient() {
+    final HttpClient? existing = _networkClient;
+    if (existing != null) return existing;
+    final HttpClient client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..userAgent = _userAgent;
+    _networkClient = client;
+    return client;
+  }
+
+  static const String _userAgent =
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+
+  /// 预取下一批封面时只用这个方法（只发请求，不 build）。
+  static Future<Uint8List?> prefetchNetworkCover(String url) async {
+    final String key = url.trim();
+    if (key.isEmpty) return null;
+    final Uint8List? cached = _fileCache.get(key);
+    if (cached != null) return cached;
+    return _fetchNetworkBytes(key);
+  }
+
+  /// 测试用：清空封面内存缓存与已确认取不到的键集合。
+  static void clearCoverCacheForTest() {
+    _fileCache.clear();
+    _fileMissed.clear();
+  }
+
+  /// 测试用：缓存里已驻留的封面张数（LRU 上限断言用）。
+  static int cachedCoverCount() => _fileCache.length;
+
+  /// 测试用：直接往缓存里放一张封面（验证 LRU 淘汰，不必真的联网）。
+  static void putCoverForTest(String key, Uint8List bytes) =>
+      _fileCache.put(key, bytes);
+
+  /// 自己发请求取封面字节（不走 [Image.network]）：
   ///
-  /// 不用 `Image.network`：Dart 的 HttpClient 会额外带一个默认 User-Agent，
-  /// 豆瓣图床看到重复/不匹配的 UA 会直接 403/418。
+  /// Dart 的 HttpClient 会额外带一个默认 User-Agent，豆瓣图床看到
+  /// 重复/不匹配的 UA 会直接 403/418。
   Future<void> _fetchNetwork(String url) async {
-    final Uint8List? cached = _fileCache[url];
+    final String key = url.trim();
+    final Uint8List? cached = _fileCache.get(key);
     if (cached != null) {
       if (mounted) setState(() => _bytes = cached);
       return;
     }
+    final Uint8List? bytes = await _fetchNetworkBytes(key);
+    if (!mounted || key != _src) return;
+    if (bytes == null) {
+      _enterDesign();
+      return;
+    }
+    setState(() => _bytes = bytes);
+  }
+
+  /// 同一张图的在飞请求只发一次（预取和卡片同时要同一张时共用）。
+  static final Map<String, Future<Uint8List?>> _netInflight =
+      <String, Future<Uint8List?>>{};
+
+  static Future<Uint8List?> _fetchNetworkBytes(String url) {
+    final Future<Uint8List?>? pending = _netInflight[url];
+    if (pending != null) return pending;
+    final Future<Uint8List?> load = _doFetchNetworkBytes(url).whenComplete(() {
+      _netInflight.remove(url);
+    });
+    _netInflight[url] = load;
+    return load;
+  }
+
+  static Future<Uint8List?> _doFetchNetworkBytes(String url) async {
     try {
-      final HttpClient client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 10)
-        ..userAgent =
-            'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+      final HttpClient client = _httpClient();
       final HttpClientRequest req = await client.getUrl(Uri.parse(url));
       final Map<String, String>? extra = _imageHeaders(url);
       extra?.forEach(req.headers.set);
       final HttpClientResponse res =
           await req.close().timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) {
-        client.close(force: true);
-        if (mounted) _enterDesign();
-        return;
+        res.drain<void>();
+        return null;
       }
       final BytesBuilder builder = BytesBuilder(copy: false);
       await for (final List<int> chunk in res) {
         builder.add(chunk);
       }
-      client.close(force: true);
       final Uint8List bytes = builder.takeBytes();
-      if (bytes.isEmpty) {
-        if (mounted) _enterDesign();
-        return;
-      }
-      _fileCache[url] = bytes;
-      if (mounted) setState(() => _bytes = bytes);
+      if (bytes.isEmpty) return null;
+      _fileCache.put(url, bytes);
+      return bytes;
     } catch (_) {
-      if (mounted) _enterDesign();
+      return null;
     }
   }
 
@@ -384,6 +475,56 @@ class _CoverImageState extends State<CoverImage> {
       hash = (hash * 31 + code) & 0x7fffffff;
     }
     return palettes[hash % palettes.length];
+  }
+}
+
+/// 封面内存缓存：LRU + 字节预算。
+///
+/// 之前是无上限 `Map`，滑长列表时每张网络封面都驻留内存，
+/// 是推荐页内存与掉帧的主要来源。现在两张上限一起卡：
+/// 条数超过 [maxItems] 或累计字节超过 [maxBytes] 就淘汰最久没访问的。
+class _CoverCache {
+  _CoverCache({required this.maxItems, required this.maxBytes});
+
+  final int maxItems;
+  final int maxBytes;
+  final LinkedHashMap<String, Uint8List> _map = LinkedHashMap<String, Uint8List>();
+  int _bytes = 0;
+  Uint8List? get(String key) {
+    // 取一下就算一次访问：LinkedHashMap 里挪到末尾（最近使用）。
+    final Uint8List? value = _map[key];
+    if (value != null) {
+      _map.remove(key);
+      _map[key] = value;
+    }
+    return value;
+  }
+
+  void put(String key, Uint8List bytes) {
+    final Uint8List? previous = _map.remove(key);
+    if (previous != null) _bytes -= previous.length;
+    _map[key] = bytes;
+    _bytes += bytes.length;
+    _evict();
+  }
+
+  int get length => _map.length;
+
+  int get cachedBytes => _bytes;
+
+  void clear() {
+    _map.clear();
+    _bytes = 0;
+  }
+
+  void _evict() {
+    // LinkedHashMap 第一个元素就是最久没访问的。
+    while (_map.length > maxItems || (_bytes > maxBytes && _map.isNotEmpty)) {
+      final String oldest = _map.keys.first;
+      final Uint8List? old = _map.remove(oldest);
+      if (old == null) break;
+      _bytes -= old.length;
+    }
   }
 }
 

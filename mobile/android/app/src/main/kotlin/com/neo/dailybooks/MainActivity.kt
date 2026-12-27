@@ -1,7 +1,10 @@
 package com.neo.dailybooks
 
 import android.Manifest
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import androidx.core.app.ActivityCompat
@@ -10,12 +13,26 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
+/// 电量通道名：Dart 侧 `MethodChannel("dailybooks/battery")` 调 `level` 取电量百分比。
+const val BATTERY_CHANNEL = "dailybooks/battery"
+
 /// 使用 audio_service 的 Activity，听书时由前台服务显示系统媒体通知。
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // 服务拿不到引擎引用，这里存一份，供通知栏按钮回调 Dart。
         FlutterEngineBridge.attach(flutterEngine)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            BATTERY_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "level" -> {
+                    result.success(batteryLevel())
+                }
+                else -> result.notImplemented()
+            }
+        }
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "dailybooks/notifications",
@@ -27,10 +44,13 @@ class MainActivity : FlutterActivity() {
                     // Dart 侧把播放状态（1 = 播放中，0 = 已暂停）一并传过来，
                     // 服务据此把通知上的「暂停 / 播放」按钮显示成对的状态。
                     val playing = call.argument<String>("playing").orEmpty()
+                    // 段落级进度（当前段序号 / 该段所在章的段落总数），锁屏进度条用。
+                    val progress = (call.argument<Int>("progress") ?: 0).toLong()
+                    val total = (call.argument<Int>("total") ?: 0).toLong()
                     if (call.method == "start") {
-                        TtsForegroundService.start(this, title, text, playing)
+                        TtsForegroundService.start(this, title, text, playing, progress, total)
                     } else {
-                        TtsForegroundService.update(this, title, text, playing)
+                        TtsForegroundService.update(this, title, text, playing, progress, total)
                     }
                     result.success(true)
                 }
@@ -46,6 +66,25 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         super.onDestroy()
         FlutterEngineBridge.detach()
+    }
+
+    /**
+     * 读一次系统电量，返回 0.0–1.0。
+     *
+     * 不加任何第三方依赖：Android 的电量一直挂在系统广播 `ACTION_BATTERY_CHANGED` 上，
+     * `registerReceiver(null, ...)` 取静态值即可，不需要真的注册接收器。
+     * 取不到时返回 null，Dart 侧按「不显示电量」处理。
+     */
+    private fun batteryLevel(): Double? {
+        return try {
+            val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                ?: return null
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level < 0 || scale <= 0) null else level.toDouble() / scale.toDouble()
+        } catch (e: Exception) {
+            null
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

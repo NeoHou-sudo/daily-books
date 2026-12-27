@@ -33,6 +33,54 @@ import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../theme/app_theme.dart';
+import 'reader_theme.dart';
+import 'toc_sheet.dart';
+
+/// 排版透传参数：`setTypography` 一次性把这些值推进 WebView（不重建页面）。
+///
+/// [alignment] 是 `'left'` / `'justify'`；[fontFamily] 为空表示沿用 EPUB 自带字体。
+class EpubTypography {
+  const EpubTypography({
+    required this.fontSize,
+    required this.lineHeight,
+    this.paragraphSpacing = 0,
+    this.fontWeight = ReaderFontWeight.normal,
+    this.alignment = ReaderAlign.left,
+    this.firstLineIndent = 0,
+    this.fontFamily = '',
+    this.paddingLeft = 0,
+    this.paddingRight = 0,
+    this.paddingTop = 0,
+    this.paddingBottom = 0,
+  });
+
+  final double fontSize;
+  final double lineHeight;
+  final double paragraphSpacing;
+  final ReaderFontWeight fontWeight;
+  final ReaderAlign alignment;
+  final int firstLineIndent;
+  final String fontFamily;
+  final double paddingLeft;
+  final double paddingRight;
+  final double paddingTop;
+  final double paddingBottom;
+
+  /// 转成传给 JS 的 JSON 对象字面量。
+  Map<String, Object?> toJson() => <String, Object?>{
+        'fontSize': fontSize,
+        'lineHeight': lineHeight,
+        'paragraphSpacing': paragraphSpacing,
+        'fontWeight': fontWeight.id,
+        'alignment': alignment.id,
+        'firstLineIndent': firstLineIndent,
+        'fontFamily': fontFamily,
+        'paddingLeft': paddingLeft,
+        'paddingRight': paddingRight,
+        'paddingTop': paddingTop,
+        'paddingBottom': paddingBottom,
+      };
+}
 
 /// 阅读器回传的位置信息（EPUB 用 [locator] 存 CFI；PDF 用 [page] / [totalPages]）。
 class ReaderLocation {
@@ -92,6 +140,44 @@ List<ReaderSearchHit> parseSearchHits(String raw) {
     final String snippet = '${item['snippet'] ?? ''}'.trim();
     if (snippet.isEmpty) continue;
     out.add(ReaderSearchHit(index: index, snippet: snippet));
+  }
+  return out;
+}
+
+/// 解析 EPUB 目录（`window.Reader.getToc` 返回的 JSON 数组）成 [TocEntry] 列表。
+///
+/// 纯函数便于单测；坏输入一律返回空列表，不抛异常。
+/// 每条形如 `{"index": 0, "title": "第一章", "cfi": "epubcfi(...)"}`。
+List<TocEntry> parseTocEntries(String raw) {
+  final String text = raw.trim();
+  if (!text.startsWith('[')) return const <TocEntry>[];
+  Object? decoded;
+  try {
+    decoded = jsonDecode(text);
+  } catch (_) {
+    return const <TocEntry>[];
+  }
+  if (decoded is! List) return const <TocEntry>[];
+  final List<TocEntry> out = <TocEntry>[];
+  int fallback = 0;
+  for (final Object? item in decoded) {
+    if (item is! Map) continue;
+    final String title = '${item['title'] ?? ''}'.trim();
+    if (title.isEmpty) continue;
+    final Object? indexRaw = item['index'];
+    final int index = indexRaw is int
+        ? indexRaw
+        : (indexRaw is num
+            ? indexRaw.toInt()
+            : (indexRaw is String ? (int.tryParse(indexRaw) ?? fallback) : fallback));
+    final bool volume = item['volume'] == true || item['subitems'] is List;
+    out.add(TocEntry(
+      index: index >= 0 ? index : fallback,
+      title: title,
+      volume: volume,
+      pageIndex: index,
+    ));
+    fallback = index + 1;
   }
   return out;
 }
@@ -269,17 +355,51 @@ class EpubReaderViewState extends State<EpubReaderView> {
     await _runJs('window.Reader && window.Reader.prev && window.Reader.prev()');
   }
 
+  /// 按方向翻一页（`1` = 下一页，`-1` = 上一页）：翻页按钮与滑动都走这里。
+  Future<void> turnPage(int delta) async {
+    if (delta >= 0) {
+      await nextPage();
+    } else {
+      await prevPage();
+    }
+  }
+
   /// 跳到指定 CFI。
   Future<void> goToCfi(String cfi) async {
     await _runJs('window.Reader && window.Reader.goTo && window.Reader.goTo(${jsonEncode(cfi)})');
   }
 
-  /// 动态调整 EPUB 正文字号 / 行高（不重新加载文档）。
-  Future<void> setTypography(double fontSize, double lineHeight) async {
+  /// 动态调整 EPUB 排版（字号 / 行距 + 字体族 / 页边距 / 段距 / 对齐 / 首行缩进 / 字重），
+  /// 设置变更时即时调用，**不重建整个 WebView**。
+  Future<void> setTypography(EpubTypography typography) async {
+    await _runJs(
+      'window.Reader && window.Reader.setTypography && '
+      'window.Reader.setTypography(${jsonEncode(typography.toJson())})',
+    );
+  }
+
+  /// 旧签名保留：只改字号与行高。
+  Future<void> setTypographySimple(double fontSize, double lineHeight) async {
     await _runJs(
       'window.Reader && window.Reader.setTypography && '
       'window.Reader.setTypography($fontSize, $lineHeight)',
     );
+  }
+
+  /// EPUB 目录：用 `book.locations` / spine（epub.js 的 `book.navigation.toc`）生成。
+  /// 取不到时返回空列表（界面显示「目录为空」）。
+  Future<List<TocEntry>> loadTocEntries() async {
+    final WebViewController? web = _controller;
+    if (web == null) return const <TocEntry>[];
+    try {
+      final Object? raw = await web.runJavaScriptReturningResult(
+        'JSON.stringify(window.Reader && window.Reader.getToc ? window.Reader.getToc() : [])',
+      );
+      final String text = raw is String ? raw : (raw == null ? '' : '$raw');
+      return parseTocEntries(text);
+    } catch (_) {
+      return const <TocEntry>[];
+    }
   }
 
   /// 取当前展示章节的纯文本（听书 / 书内搜索用）；取不到时返回空串。
@@ -319,6 +439,27 @@ class EpubReaderViewState extends State<EpubReaderView> {
       await web.runJavaScript(script);
     } catch (_) {
       // 页面还没 ready 时忽略，不影响用户继续操作。
+    }
+  }
+
+  /// 听书高亮：在当前节里找 [text] 对应的文字，给它包一层强调色。
+  ///
+  /// 找不到（跨页 / 跨节 / 渲染还没跟上）时降级为整节强调，并返回 false
+  /// 让调用方提示一次；[accentColorHex] 是强调色（`#RRGGBB`）。
+  /// 暂停 / 停止 / 手动翻页时传 [text] 为空串即可清除高亮。
+  Future<bool> highlightParagraph(String text, {String accentColorHex = '#1A5FB4'}) async {
+    final WebViewController? web = _controller;
+    if (web == null) return false;
+    final String keyword = text.trim();
+    final String script = keyword.isEmpty
+        ? 'window.Reader && window.Reader.clearHighlight && window.Reader.clearHighlight();'
+        : 'window.Reader && window.Reader.highlightParagraph && '
+            'window.Reader.highlightParagraph(${jsonEncode(keyword)}, ${jsonEncode(accentColorHex)})';
+    try {
+      final Object? raw = await web.runJavaScriptReturningResult(script);
+      return raw is bool ? raw : (raw is String ? raw == 'true' : false);
+    } catch (_) {
+      return false;
     }
   }
 
@@ -545,6 +686,27 @@ const String _epubTemplate = r'''<!DOCTYPE html>
       send({ type: 'progress', cfi: currentCfi, percent: percent, page: page, totalPages: total });
     }
 
+    // 清除当前节里的听书高亮：还原强调色（回到主题前景色）。
+    function clearHighlights() {
+      if (!rendition) return;
+      var contents = rendition.getContents();
+      if (!contents || !contents.length) return;
+      var doc = contents[0].document;
+      var body = doc && doc.body;
+      if (!body) return;
+      var marks = body.querySelectorAll('[data-tts-mark]');
+      for (var i = 0; i < marks.length; i++) {
+        var el = marks[i];
+        var parent = el.parentNode;
+        if (!parent) continue;
+        // 把 span 拆开还原成原文本节点，避免残留嵌套。
+        while (el.firstChild) parent.insertBefore(el.firstChild, el);
+        parent.removeChild(el);
+      }
+      body.removeAttribute('data-tts-highlight');
+      body.style.color = '';
+    }
+
     book.ready.then(function () {
       try { spineLength = (book.spine && book.spine.length) ? book.spine.length : 0; } catch (e) {}
       rendition = book.renderTo('viewer', {
@@ -581,15 +743,58 @@ const String _epubTemplate = r'''<!DOCTYPE html>
         next: function () { return rendition ? rendition.next() : null; },
         prev: function () { return rendition ? rendition.prev() : null; },
         goTo: function (cfi) { return rendition ? rendition.display(cfi) : null; },
-        setTypography: function (fs, lh) {
+        setTypography: function (cfg) {
           try {
-            if (rendition) {
-              rendition.themes.fontSize(fs + 'px');
-              rendition.themes.override('line-height', String(lh));
+            if (!rendition) return;
+            // 兼容两种调用：老的 (fontSize, lineHeight) 与新的对象参数。
+            var c = (cfg && typeof cfg === 'object') ? cfg : { fontSize: cfg, lineHeight: arguments[1] };
+            if (typeof c.fontSize === 'number') rendition.themes.fontSize(c.fontSize + 'px');
+            if (c.lineHeight) rendition.themes.override('line-height', String(c.lineHeight));
+            if (c.fontFamily) rendition.themes.override('font-family', c.fontFamily, true);
+            if (c.fontWeight === 1) rendition.themes.override('font-weight', '700');
+            else if (c.fontWeight === 2) rendition.themes.override('font-weight', '300');
+            else rendition.themes.override('font-weight', '400');
+            if (c.alignment) rendition.themes.override('text-align', c.alignment);
+            if (typeof c.paragraphSpacing === 'number') {
+              rendition.themes.override('margin-bottom', c.paragraphSpacing + 'px');
+            }
+            if (typeof c.firstLineIndent === 'number') {
+              rendition.themes.override('text-indent', c.firstLineIndent + 'em', true);
+            }
+            if (typeof c.paddingLeft === 'number' || typeof c.paddingRight === 'number' ||
+                typeof c.paddingTop === 'number' || typeof c.paddingBottom === 'number') {
+              rendition.themes.override(
+                'padding',
+                (c.paddingTop || 0) + 'px ' + (c.paddingRight || 0) + 'px ' +
+                  (c.paddingBottom || 0) + 'px ' + (c.paddingLeft || 0) + 'px'
+              );
             }
           } catch (e) {}
         },
         getCfi: function () { return currentCfi; },
+        // EPUB 目录：用 book.navigation.toc（基于 spine / locations 生成），失败时按 spine 兜底。
+        getToc: function () {
+          var out = [];
+          try {
+            var nav = book.navigation && book.navigation.toc ? book.navigation.toc : [];
+            var i = 0;
+            function walk(list) {
+              for (var k = 0; k < (list || []).length; k++) {
+                var it = list[k];
+                if (!it) continue;
+                var title = String(it.label || it.title || '').trim();
+                if (title) out.push({ index: i, title: title, cfi: String(it.href || it.target || '') });
+                i++;
+                if (it.subitems && it.subitems.length) walk(it.subitems);
+              }
+            }
+            walk(nav);
+          } catch (e) {}
+          if (!out.length && spineLength > 0) {
+            for (var s = 0; s < spineLength; s++) out.push({ index: s, title: '第 ' + (s + 1) + ' 节' });
+          }
+          return out;
+        },
         // 取当前展示章节的纯文本（听书 / 书内搜索用）。
         getText: function () {
           try {
@@ -600,6 +805,80 @@ const String _epubTemplate = r'''<!DOCTYPE html>
             if (!doc || !doc.body) return '';
             return String(doc.body.innerText || doc.body.textContent || '');
           } catch (e) { return ''; }
+        },
+        // 听书高亮：在当前节里找关键词对应的文字，包一层强调色；
+        // 找不到时降级为整节强调并返回 false（调用方提示一次）。
+        highlightParagraph: function (text, accent) {
+          try {
+            if (!rendition) return false;
+            var color = accent || '#1A5FB4';
+            // 先清掉上一次的高亮（照开源阅读：换段时先清除旧高亮）。
+            clearHighlights();
+            var contents = rendition.getContents();
+            if (!contents || !contents.length) return false;
+            var doc = contents[0].document;
+            var body = doc && doc.body;
+            if (!body) return false;
+            var needle = String(text).replace(/\s+/g, '').trim();
+            if (!needle) return false;
+            var walker = doc.createTreeWalker(body, NodeFilter.SHOW_TEXT, null);
+            var node = null;
+            var found = null;
+            while ((node = walker.nextNode())) {
+              var raw = String(node.nodeValue || '');
+              if (!raw) continue;
+              var compact = raw.replace(/\s+/g, '');
+              if (compact.indexOf(needle) >= 0) { found = node; break; }
+            }
+            if (!found) {
+              // 降级：整节强调（跨页 / 跨节定位失败时至少有个提示）。
+              try {
+                body.setAttribute('data-tts-highlight', color);
+                body.style.color = color;
+              } catch (e) {}
+              return false;
+            }
+            // 在文本节点上找 needle 的位置（按压缩后的下标映射回原文）。
+            var rawValue = String(found.nodeValue || '');
+            var compact = rawValue.replace(/\s+/g, '');
+            var idx = compact.indexOf(needle);
+            var range = doc.createRange();
+            // 用压缩下标逐字符映射回原文下标。
+            var mappedStart = 0, mappedEnd = 0, walked = 0;
+            for (var p = 0; p < rawValue.length && walked < compact.length; p++) {
+              var ch = rawValue.charAt(p);
+              if (!/\s/.test(ch)) {
+                if (walked === idx) mappedStart = p;
+                if (walked === idx + needle.length) mappedEnd = p;
+                walked++;
+              }
+            }
+            if (mappedEnd === 0) mappedEnd = mappedStart + needle.length;
+            range.setStart(found, mappedStart);
+            range.setEnd(found, mappedEnd);
+            var mark = doc.createElement('span');
+            mark.setAttribute('style', 'color:' + color);
+            mark.setAttribute('data-tts-mark', '1');
+            range.surroundContents(mark);
+            return true;
+          } catch (e) {
+            // surroundContents 在跨元素边界会抛错：降级为整节强调。
+            try {
+              if (rendition) {
+                var c = rendition.getContents();
+                if (c && c.length && c[0].document && c[0].document.body) {
+                  c[0].document.body.style.color = accent || '#1A5FB4';
+                }
+              }
+            } catch (e2) {}
+            return false;
+          }
+        },
+        // 清除听书高亮（暂停 / 停止 / 手动翻页时调用）。
+        clearHighlight: function () {
+          try {
+            clearHighlights();
+          } catch (e) {}
         },
         // 在当前章节里找关键词，返回 [{index, snippet}]，最多 20 条。
         searchText: function (keyword) {
@@ -720,6 +999,15 @@ class PdfReaderViewState extends State<PdfReaderView> {
     await _runJs('window.Reader && window.Reader.goTo && window.Reader.goTo($page)');
   }
 
+  /// 按方向翻一页（`1` = 下一页，`-1` = 上一页）。
+  Future<void> turnPage(int delta) async {
+    if (delta >= 0) {
+      await nextPage();
+    } else {
+      await prevPage();
+    }
+  }
+
   /// 取当前页的纯文本（听书 / 书内搜索用）；取不到时返回空串。
   ///
   /// PDF 的文本要走 worker 异步解析，所以 JS 侧把结果存进 `window.__pdfTextResult`
@@ -780,6 +1068,40 @@ class PdfReaderViewState extends State<PdfReaderView> {
     try {
       await web.runJavaScript(script);
     } catch (_) {}
+  }
+
+  /// 听书高亮：在当前页里找 [text] 对应的文字，给它包一层强调色。
+  ///
+  /// 页文本要异步解析，所以结果是异步写进 `window.__pdfHighlightResult`，
+  /// Dart 侧轮询读取（与 [currentText] 同一套取结果方式）。
+  /// 找不到（跨页 / 渲染还没跟上）时降级为整页强调并返回 false；
+  /// 暂停 / 停止 / 手动翻页时传空串即可清除高亮。
+  Future<bool> highlightParagraph(String text, {String accentColorHex = '#1A5FB4'}) async {
+    final WebViewController? web = _controller;
+    if (web == null) return false;
+    final String keyword = text.trim();
+    if (keyword.isEmpty) {
+      await _runJs(
+        'window.Reader && window.Reader.clearHighlight && window.Reader.clearHighlight();',
+      );
+      return true;
+    }
+    try {
+      await web.runJavaScript('window.__pdfHighlightResult = null');
+      await web.runJavaScript(
+        'window.Reader && window.Reader.highlightParagraph ? '
+        'window.Reader.highlightParagraph(${jsonEncode(keyword)}, ${jsonEncode(accentColorHex)}) : null',
+      );
+      for (int i = 0; i < 10; i++) {
+        final Object? raw = await web.runJavaScriptReturningResult('window.__pdfHighlightResult');
+        if (raw is bool) return raw;
+        if (raw is String && (raw == 'true' || raw == 'false')) return raw == 'true';
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {
+      // WebView 还没就绪 / 脚本出错：返回 false 由调用方提示一次。
+    }
+    return false;
   }
 
   Future<void> _prepare() async {
@@ -945,11 +1267,23 @@ const String _pdfTemplate = r'''<!DOCTYPE html>
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: __BG__; overflow: hidden; }
   #viewer {
+    position: relative;
     width: 100vw; height: 100vh;
     display: flex; align-items: center; justify-content: center;
     background: __BG__;
   }
   #page { display: block; background: #fff; box-shadow: 0 1px 8px rgba(0, 0, 0, 0.16); }
+  /* 听书高亮层：PDF 用 canvas 渲染，没有文本节点，
+     所以把正在读的那一行用同样字体叠画在页面上方（只叠文字，不画底色）。 */
+  #ttsLayer {
+    position: absolute; left: 0; top: 0; width: 0; height: 0;
+    pointer-events: none; z-index: 5; display: none;
+    overflow: visible;
+  }
+  #ttsLayer span {
+    position: absolute; display: inline-block;
+    white-space: nowrap; font-family: sans-serif;
+  }
   #msg {
     position: fixed; left: 0; right: 0; top: 42%;
     padding: 0 24px; text-align: center;
@@ -959,7 +1293,7 @@ const String _pdfTemplate = r'''<!DOCTYPE html>
 </head>
 <body>
 <div id="msg">正在打开 PDF…</div>
-<div id="viewer"><canvas id="page"></canvas></div>
+<div id="viewer"><canvas id="page"></canvas><div id="ttsLayer"></div></div>
 <script type="module">
 function fail(err) {
   var msg = (err && (err.message || err)) ? String(err.message || err) : '未知错误';
@@ -1057,6 +1391,101 @@ window.onunhandledrejection = function (ev) {
     prev: function () { if (pdf) renderPage(currentPage - 1); },
     goTo: function (page) { if (pdf) renderPage(page); },
     getPage: function () { return currentPage; },
+    // 听书高亮：在当前页里找关键词，用 overlay 层把它叠画成强调色。
+    // 页文本要异步取，结果异步写进 window.__pdfHighlightResult（与 getText 同一套）。
+    highlightParagraph: function (text, accent) {
+      if (!pdf || !text) { window.__pdfHighlightResult = false; return false; }
+      var color = accent || '#1A5FB4';
+      pdf.getPage(currentPage).then(function (page) {
+        return page.getTextContent();
+      }).then(function (content) {
+        var canvas = document.getElementById('page');
+        var ctx = canvas && canvas.getContext ? canvas.getContext('2d') : null;
+        var layer = document.getElementById('ttsLayer');
+        if (!layer) { window.__pdfHighlightResult = false; return; }
+        // 先清空上一次的高亮。
+        while (layer.firstChild) layer.removeChild(layer.firstChild);
+        layer.style.display = 'none';
+        var items = content.items || [];
+        // 把页面坐标换算成屏幕像素：canvas 的 CSS 尺寸 / base 尺寸。
+        var vp = page.getViewport({ scale: 1 });
+        var scaleX = canvas ? (canvas.clientWidth / vp.width) : 1;
+        var scaleY = canvas ? (canvas.clientHeight / vp.height) : 1;
+        var vw = layer.parentNode ? layer.parentNode.clientWidth : 0;
+        var vh = layer.parentNode ? layer.parentNode.clientHeight : 0;
+        var canvasLeft = canvas ? canvas.offsetLeft : 0;
+        var canvasTop = canvas ? canvas.offsetTop : 0;
+        // 用 items 逐个拼出「压缩后的整页文本」与每个字符的屏幕位置。
+        var chars = [];
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i];
+          if (!it || typeof it.str !== 'string') continue;
+          var t = it.transform || [1, 0, 0, 1, 0, 0];
+          var fontSize = Math.abs(t[3] || t[0] || 12);
+          var x = t[4] * scaleX + canvasLeft;
+          var y = (t[5] + fontSize * 0.86) * scaleY + canvasTop;
+          var w = (it.width || 0) * scaleX;
+          var step = w / Math.max(1, it.str.length);
+          for (var k = 0; k < it.str.length; k++) {
+            var ch = it.str.charAt(k);
+            if (/^\s*$/.test(ch)) continue;
+            chars.push({ ch: ch, x: x + step * k, y: y, fs: fontSize * scaleY });
+          }
+        }
+        var needle = String(text).replace(/\s+/g, '');
+        if (!needle) { window.__pdfHighlightResult = false; return; }
+        var compact = '';
+        for (var c = 0; c < chars.length; c++) compact += chars[c].ch;
+        var idx = compact.indexOf(needle);
+        if (idx < 0) {
+          // 降级：整页强调（跨页 / 定位失败时给一次提示）。
+          layer.innerHTML = '';
+          var whole = document.createElement('div');
+          whole.setAttribute('style', 'position:absolute;left:' + canvasLeft + 'px;top:' + canvasTop +
+            'px;color:' + color + ';font:600 ' + (14 * scaleY) + 'px sans-serif;opacity:0.55;');
+          whole.textContent = needle.slice(0, 24) + (needle.length > 24 ? '…' : '');
+          layer.appendChild(whole);
+          layer.style.display = 'block';
+          window.__pdfHighlightResult = false;
+          return;
+        }
+        // 把命中的连续字符按「屏幕 y 相近」分组成一行，逐行画一个 span。
+        var groups = [];
+        var cur = null;
+        for (var m = idx; m < idx + needle.length && m < chars.length; m++) {
+          var cl = chars[m];
+          if (!cur || Math.abs(cl.y - cur.y) > cl.fs * 0.6) {
+            cur = { x0: cl.x, x1: cl.x, y: cl.y, fs: cl.fs, text: '' };
+            groups.push(cur);
+          }
+          cur.text += cl.ch;
+          cur.x1 = Math.max(cur.x1, cl.x + cl.fs);
+          cur.x0 = Math.min(cur.x0, cl.x);
+        }
+        for (var g = 0; g < groups.length; g++) {
+          var grp = groups[g];
+          var span = document.createElement('span');
+          span.setAttribute('style', 'left:' + grp.x0 + 'px;top:' + (grp.y - grp.fs * 1.16) +
+            'px;color:' + color + ';font:700 ' + grp.fs + 'px sans-serif;');
+          span.textContent = grp.text;
+          layer.appendChild(span);
+        }
+        layer.style.display = 'block';
+        window.__pdfHighlightResult = true;
+      }).catch(function () {
+        window.__pdfHighlightResult = false;
+      });
+      return false;
+    },
+    // 清除听书高亮（暂停 / 停止 / 手动翻页时调用）。
+    clearHighlight: function () {
+      var layer = document.getElementById('ttsLayer');
+      if (layer) {
+        while (layer.firstChild) layer.removeChild(layer.firstChild);
+        layer.style.display = 'none';
+      }
+      window.__pdfHighlightResult = true;
+    },
     // 取当前页的纯文本（听书 / 书内搜索用）。
     getText: function () {
       if (!pdf) { window.__pdfTextResult = ''; return ''; }

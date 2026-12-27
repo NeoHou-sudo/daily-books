@@ -6,8 +6,72 @@
 /// 由本文件负责读写。
 library;
 
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel, MissingPluginException;
 import 'package:shared_preferences/shared_preferences.dart';
+
+/// 电量通道的原生方法名。
+const String batteryChannelName = 'dailybooks/battery';
+
+/// 读一次系统电量（0.0–1.0）。
+///
+/// 走原生 `MethodChannel("dailybooks/battery")`（`MainActivity` 里实现），
+/// 不新增第三方依赖；取不到（非 Android / 通道未就绪）返回 `null`，
+/// 界面按「不显示电量」处理。
+Future<double?> readBatteryLevel() async {
+  try {
+    final MethodChannel channel = MethodChannel(batteryChannelName);
+    final Object? raw = await channel.invokeMethod<double>('level');
+    if (raw is num) {
+      final double value = raw.toDouble();
+      if (!value.isFinite) return null;
+      return value.clamp(0.0, 1.0).toDouble();
+    }
+  } on MissingPluginException {
+    // 桌面 / 模拟器里没有原生实现：不显示电量即可。
+  } catch (_) {
+    // 通道未注册或调用失败：同样静默降级。
+  }
+  return null;
+}
+
+/// 把页眉 / 页脚某一栏的内容算成显示文本。
+///
+/// [now] 供「时间」栏用（传 `null` 表示尚未取到时间）；
+/// [battery] 供「电量」栏用（`null` 时该栏显示为空，不硬编造数字）。
+String headerFieldText(
+  ReaderHeaderField field, {
+  String chapter = '',
+  String title = '',
+  DateTime? now,
+  double? battery,
+  int page = 0,
+  int totalPages = 0,
+  double percent = 0,
+}) {
+  switch (field) {
+    case ReaderHeaderField.none:
+      return '';
+    case ReaderHeaderField.chapter:
+      return chapter.trim();
+    case ReaderHeaderField.title:
+      return title.trim();
+    case ReaderHeaderField.time:
+      if (now == null) return '';
+      String two(int v) => v.toString().padLeft(2, '0');
+      return '${two(now.hour)}:${two(now.minute)}';
+    case ReaderHeaderField.battery:
+      if (battery == null) return '';
+      return '${(battery * 100).round()}%';
+    case ReaderHeaderField.page:
+      if (totalPages <= 0) return page > 0 ? '$page' : '';
+      return '$page/$totalPages';
+    case ReaderHeaderField.progress:
+      return '${(percent.clamp(0.0, 1.0) * 100).round()}%';
+  }
+}
 
 /// 阅读界面配色：正文背景、菜单底色、分割线、正文色、次要文字色。
 ///
@@ -212,10 +276,30 @@ ReaderFont readerFontById(String? id) {
   return readerFonts.first;
 }
 
+/// 正文字重：0 = 正常，1 = 粗体，2 = 细体。
+enum ReaderFontWeight {
+  normal(0, '正常'),
+  bold(1, '粗体'),
+  light(2, '细体');
+
+  const ReaderFontWeight(this.id, this.label);
+
+  final int id;
+  final String label;
+
+  static ReaderFontWeight byId(int? id) {
+    for (final ReaderFontWeight weight in ReaderFontWeight.values) {
+      if (weight.id == id) return weight;
+    }
+    return ReaderFontWeight.normal;
+  }
+}
+
 /// 翻页方式。
 enum ReaderPageTurn {
   cover('cover', '覆盖'),
   swipe('swipe', '滑动'),
+  simulation('simulation', '仿真'),
   none('none', '无动画'),
   scroll('scroll', '上下滚动'),
   fade('fade', '淡入淡出');
@@ -266,6 +350,183 @@ enum ReaderTapMode {
       if (mode.id == id) return mode;
     }
     return ReaderTapMode.page;
+  }
+}
+
+// ------------------------------------------------------------------ 页眉 / 页脚
+
+/// 页眉 / 页脚某一栏能显示的内容。
+enum ReaderHeaderField {
+  none('none', '无'),
+  chapter('chapter', '章节名'),
+  title('title', '书名'),
+  time('time', '时间'),
+  battery('battery', '电量'),
+  page('page', '页码'),
+  progress('progress', '全书进度');
+
+  const ReaderHeaderField(this.id, this.label);
+
+  final String id;
+  final String label;
+
+  static ReaderHeaderField byId(String? id) {
+    for (final ReaderHeaderField field in ReaderHeaderField.values) {
+      if (field.id == id) return field;
+    }
+    return ReaderHeaderField.none;
+  }
+}
+
+/// 页眉 / 页脚的一条配置：左 / 中 / 右三栏，可整体开关。
+class ReaderHeaderConfig {
+  const ReaderHeaderConfig({
+    this.enabled = true,
+    this.left = ReaderHeaderField.chapter,
+    this.middle = ReaderHeaderField.none,
+    this.right = ReaderHeaderField.time,
+  });
+
+  final bool enabled;
+  final ReaderHeaderField left;
+  final ReaderHeaderField middle;
+  final ReaderHeaderField right;
+
+  /// 这一条是否有内容要显示。
+  bool get visible =>
+      enabled &&
+      (left != ReaderHeaderField.none ||
+          middle != ReaderHeaderField.none ||
+          right != ReaderHeaderField.none);
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'enabled': enabled,
+        'left': left.id,
+        'middle': middle.id,
+        'right': right.id,
+      };
+
+  String encode() => jsonEncode(toJson());
+
+  static ReaderHeaderConfig? decode(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return ReaderHeaderConfig(
+        enabled: decoded['enabled'] != false,
+        left: ReaderHeaderField.byId('${decoded['left'] ?? ''}'),
+        middle: ReaderHeaderField.byId('${decoded['middle'] ?? ''}'),
+        right: ReaderHeaderField.byId('${decoded['right'] ?? ''}'),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  ReaderHeaderConfig copyWith({
+    bool? enabled,
+    ReaderHeaderField? left,
+    ReaderHeaderField? middle,
+    ReaderHeaderField? right,
+  }) {
+    return ReaderHeaderConfig(
+      enabled: enabled ?? this.enabled,
+      left: left ?? this.left,
+      middle: middle ?? this.middle,
+      right: right ?? this.right,
+    );
+  }
+}
+
+// ------------------------------------------------------------------ 九宫格点击区域
+
+/// 阅读正文一次点击要执行的动作。
+enum ReaderClickAction {
+  none('none', '不响应'),
+  menu('menu', '菜单'),
+  next('next', '下一页'),
+  prev('prev', '上一页'),
+  chapterNext('chapterNext', '下一章'),
+  chapterPrev('chapterPrev', '上一章'),
+  ttsPrev('ttsPrev', '朗读上一段'),
+  ttsNext('ttsNext', '朗读下一段'),
+  bookmark('bookmark', '加书签'),
+  toc('toc', '目录'),
+  search('search', '全文搜索'),
+  ttsToggle('ttsToggle', '朗读暂停继续');
+
+  const ReaderClickAction(this.id, this.label);
+
+  final String id;
+  final String label;
+
+  static ReaderClickAction byId(String? id) {
+    for (final ReaderClickAction action in ReaderClickAction.values) {
+      if (action.id == id) return action;
+    }
+    return ReaderClickAction.none;
+  }
+}
+
+/// 九宫格点击区域（3×3，索引 0–8：第一行 → 第三行，每行左 → 右）。
+class ReaderClickActions {
+  const ReaderClickActions(this.cells);
+
+  final List<ReaderClickAction> cells;
+
+  static const int cellCount = 9;
+
+  /// 默认动作表（左列上一页 / 右列下一页 / 中中菜单）。
+  static const ReaderClickActions defaultClickActions = ReaderClickActions(<ReaderClickAction>[
+    ReaderClickAction.prev,
+    ReaderClickAction.menu,
+    ReaderClickAction.next,
+    ReaderClickAction.prev,
+    ReaderClickAction.menu,
+    ReaderClickAction.next,
+    ReaderClickAction.prev,
+    ReaderClickAction.menu,
+    ReaderClickAction.next,
+  ]);
+
+  ReaderClickAction cellAt(int index) {
+    if (index < 0 || index >= cellCount) return ReaderClickAction.none;
+    return cells[index];
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cells': <String>[for (final ReaderClickAction a in cells) a.id],
+      };
+
+  String encode() => jsonEncode(toJson());
+
+  static ReaderClickActions? decode(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final Object? cellsRaw = decoded['cells'];
+      if (cellsRaw is! List) return null;
+      final List<ReaderClickAction> cells = <ReaderClickAction>[];
+      for (int i = 0; i < cellCount; i++) {
+        cells.add(ReaderClickAction.byId(i < cellsRaw.length ? '${cellsRaw[i]}' : ''));
+      }
+      return ensureMenuCell(ReaderClickActions(cells));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 规则：九格里必须有一格是「菜单」，否则把中中格强制恢复成菜单。
+  static ReaderClickActions ensureMenuCell(ReaderClickActions actions) {
+    if (actions.cells.any((ReaderClickAction a) => a == ReaderClickAction.menu)) {
+      return actions;
+    }
+    return ReaderClickActions(<ReaderClickAction>[
+      for (int i = 0; i < cellCount; i++)
+        (i == 4 ? ReaderClickAction.menu : actions.cells[i]),
+    ]);
   }
 }
 
@@ -337,6 +598,15 @@ class ReaderConfig {
     this.orientation = ReaderOrientation.auto,
     this.immersive = true,
     this.volumeKey = true,
+    this.pageAnimSpeed = defaultPageAnimSpeed,
+    this.fontWeight = ReaderFontWeight.normal,
+    this.header = const ReaderHeaderConfig(),
+    this.footer = const ReaderHeaderConfig(
+      enabled: true,
+      left: ReaderHeaderField.time,
+      right: ReaderHeaderField.page,
+    ),
+    this.clickActions = ReaderClickActions.defaultClickActions,
   });
 
   ReaderPageTurn pageTurn;
@@ -361,12 +631,30 @@ class ReaderConfig {
   bool immersive;
   bool volumeKey;
 
+  /// 翻页动画时长（毫秒，150–600）。
+  double pageAnimSpeed;
+
+  /// 正文字重（正常 / 粗体 / 细体）。
+  ReaderFontWeight fontWeight;
+
+  /// 页眉配置。
+  ReaderHeaderConfig header;
+
+  /// 页脚配置。
+  ReaderHeaderConfig footer;
+
+  /// 九宫格点击区域动作。
+  ReaderClickActions clickActions;
+
   static const double minFontSize = 12;
   static const double maxFontSize = 32;
   static const double minLineHeight = 1.2;
   static const double maxLineHeight = 3.0;
   static const double minAutoSpeed = 0.5;
   static const double maxAutoSpeed = 60;
+  static const double minPageAnimSpeed = 150;
+  static const double maxPageAnimSpeed = 600;
+  static const double defaultPageAnimSpeed = 300;
 
   /// 由 Rust 引擎侧设置（`settings.get` 返回的 `reader_*`）初始化，
   /// 保持与旧阅读页一致：主题 / 字号 / 行距沿用引擎键。
@@ -409,6 +697,23 @@ class ReaderConfig {
     config.orientation = ReaderOrientation.byId(prefs.getString(kOrientation));
     config.immersive = prefs.getBool(kImmersive) ?? true;
     config.volumeKey = prefs.getBool(kVolumeKey) ?? true;
+    config.pageAnimSpeed = clampD(
+        _prefsGetDouble(prefs, kPageAnimSpeed, config.pageAnimSpeed),
+        minPageAnimSpeed,
+        maxPageAnimSpeed);
+    config.fontWeight =
+        ReaderFontWeight.byId(prefs.getInt(kFontWeight) ?? ReaderFontWeight.normal.id);
+    config.header =
+        ReaderHeaderConfig.decode(prefs.getString(kHeader)) ?? const ReaderHeaderConfig();
+    config.footer = ReaderHeaderConfig.decode(prefs.getString(kFooter)) ??
+        const ReaderHeaderConfig(
+          enabled: true,
+          left: ReaderHeaderField.time,
+          right: ReaderHeaderField.page,
+        );
+    config.clickActions =
+        ReaderClickActions.decode(prefs.getString(kClickActions)) ??
+            ReaderClickActions.defaultClickActions;
     return config;
   }
 
@@ -441,6 +746,11 @@ class ReaderConfig {
       kOrientation: orientation.id,
       kImmersive: immersive,
       kVolumeKey: volumeKey,
+      kPageAnimSpeed: pageAnimSpeed,
+      kFontWeight: fontWeight.id,
+      kHeader: header.encode(),
+      kFooter: footer.encode(),
+      kClickActions: clickActions.encode(),
     };
     for (final MapEntry<String, Object?> entry in pending.entries) {
       final Object? value = entry.value;
@@ -461,6 +771,17 @@ class ReaderConfig {
 
   /// 自定义背景色是否启用。
   bool get useCustomBackground => customBg.isNotEmpty;
+
+  /// 页眉里是否显示了「时间」栏（时间每秒刷新的重绘只在需要时才做）。
+  bool get headerUsesTime => _headerUsesTime(header);
+
+  /// 页脚里是否显示了「时间」栏。
+  bool get footerUsesTime => _headerUsesTime(footer);
+
+  static bool _headerUsesTime(ReaderHeaderConfig config) =>
+      config.left == ReaderHeaderField.time ||
+          config.middle == ReaderHeaderField.time ||
+          config.right == ReaderHeaderField.time;
 }
 
 /// `SharedPreferences` 键名（`reader_*`，与引擎侧 `settings.reader_*` 区分）。
@@ -486,6 +807,11 @@ abstract final class ReaderPrefsKeys {
   static const String kOrientation = 'reader_orientation';
   static const String kImmersive = 'reader_immersive';
   static const String kVolumeKey = 'reader_volume_key';
+  static const String kPageAnimSpeed = 'reader_page_anim_speed';
+  static const String kFontWeight = 'reader_font_weight';
+  static const String kHeader = 'reader_header';
+  static const String kFooter = 'reader_footer';
+  static const String kClickActions = 'reader_click_actions';
 }
 
 // 供 [ReaderConfig.fromPrefs] 直接引用键名。
@@ -510,6 +836,11 @@ const String kAutoSpeed = ReaderPrefsKeys.kAutoSpeed;
 const String kOrientation = ReaderPrefsKeys.kOrientation;
 const String kImmersive = ReaderPrefsKeys.kImmersive;
 const String kVolumeKey = ReaderPrefsKeys.kVolumeKey;
+const String kPageAnimSpeed = ReaderPrefsKeys.kPageAnimSpeed;
+const String kFontWeight = ReaderPrefsKeys.kFontWeight;
+const String kHeader = ReaderPrefsKeys.kHeader;
+const String kFooter = ReaderPrefsKeys.kFooter;
+const String kClickActions = ReaderPrefsKeys.kClickActions;
 
 String _stringOf(Object? raw) {
   if (raw == null) return '';

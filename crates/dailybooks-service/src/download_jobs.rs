@@ -211,6 +211,11 @@ fn run(job: DownloadJob) {
                     created_at: 0.0,
                 },
             );
+            // 下载成功 = 用户主动挑过这本书（AC2）：同一次任务里同一本只写一次。
+            // 幂等：feedback 按 core_key UPSERT，已点「不喜欢」的不覆盖。
+            if item.ok {
+                let _ = dailybooks_core::taste::record_like_titles(conn, &[item.title.clone()]);
+            }
         }
         out.push(json!({
             "ok": item.ok,

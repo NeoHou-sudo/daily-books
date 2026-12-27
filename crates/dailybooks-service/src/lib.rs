@@ -7,6 +7,7 @@
 
 mod covers;
 mod download_jobs;
+mod douban_enrich;
 mod feed;
 mod handlers_backup;
 mod handlers_bookshelf;

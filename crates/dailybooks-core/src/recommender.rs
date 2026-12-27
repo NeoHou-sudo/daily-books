@@ -1236,8 +1236,23 @@ pub fn adjusted_score(item: &Candidate, day: &str, history: &HashMap<String, Vec
 
 // ------------------------------------------------------------------ 配额（按偏好家族）
 
-/// 每个偏好家族的有效权重 = 书库口味占比 × 用户反馈偏置。
+/// 每个偏好家族的有效权重 = 默认权重 × (0.5 + 1.5 × 书库该家族占比) × 用户反馈偏置。
+///
+/// 书库是用户自己挑过的书，占比就是最强的口味信号：书库全是男频时男频权重翻倍，
+/// 书库里完全没有的家族只保留一半（不至于完全消失，探索位仍能从那里补）。
+/// 书库为空时 `library_share` 返回空表，所有家族退回默认权重（与老行为一致）。
 pub fn family_weights(bias: &HashMap<String, f64>) -> BTreeMap<String, f64> {
+    library_family_weights(bias, &HashMap::new())
+}
+
+/// 同 [`family_weights`]，但按书库实际占比调权。
+///
+/// `library_share` 是家族 → 该家族在书库里的占比（0~1），通常由
+/// [`library_family_share`] 生成；空表时等于默认权重。
+pub fn library_family_weights(
+    bias: &HashMap<String, f64>,
+    library_share: &HashMap<String, f64>,
+) -> BTreeMap<String, f64> {
     let mut weights: BTreeMap<String, f64> = BTreeMap::new();
     for &(family, base) in INTEREST_WEIGHTS {
         if base <= 0.0 {
@@ -1245,9 +1260,42 @@ pub fn family_weights(bias: &HashMap<String, f64>) -> BTreeMap<String, f64> {
         }
         let raw = bias.get(family).copied().unwrap_or(1.0);
         let factor = if raw == 0.0 { 1.0 } else { raw };
-        weights.insert(family.to_string(), base * factor);
+        // 书库占比只在该家族真的出现在书库里时才生效：
+        // 没出现过 → 不动（书库为空时保持老行为）；
+        // 出现在书库里 → (0.5 + 1.5 × 占比)，满格 2 倍、完全没有只留一半。
+        let share = library_share.get(family).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let multiplier = if share > 0.0 { 0.5 + 1.5 * share } else { 1.0 };
+        weights.insert(family.to_string(), base * multiplier * factor);
     }
     weights
+}
+
+/// 书库里每个偏好家族的占比（`family -> count / total`）。
+///
+/// 分类认不出的书（「其他」）不算进任何家族，避免它们稀释真正有信号的家族。
+pub fn library_family_share(library: &[BookSeed]) -> HashMap<String, f64> {
+    let mut counts: HashMap<String, f64> = HashMap::new();
+    let mut total = 0usize;
+    for row in library {
+        if row.title.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        let category = taxonomy::primary_category(&taxonomy::category_title(&row.title));
+        let family = taxonomy::family_of(&category);
+        if family == "other" {
+            continue;
+        }
+        *counts.entry(family).or_insert(0.0) += 1.0;
+    }
+    if total == 0 {
+        return HashMap::new();
+    }
+    let total = total as f64;
+    counts
+        .into_iter()
+        .map(|(family, count)| (family, count / total))
+        .collect()
 }
 
 fn allocate_by_weights(
@@ -1953,7 +2001,10 @@ pub fn build_with_pool(
     let owned = owned_keys(&library, &downloads);
     let excluded = feedback::disliked_keys(conn)?;
     let bias = feedback::family_bias(conn)?;
-    let weights = family_weights(&bias);
+    // 书库 + 下载记录都是用户主动挑过的书，一起当口味来源。
+    let mut library_all = library.clone();
+    library_all.extend(downloads.iter().filter(|row| !row.title.trim().is_empty()).cloned());
+    let weights = library_family_weights(&bias, &library_family_share(&library_all));
 
     let (zrec, zhot) = build_online_candidates(
         &library,
@@ -2039,9 +2090,9 @@ pub fn build_with_pool(
         item.composite = taste::composite_score(&candidate_ratings(item, &douban_pool));
     }
 
-    // 口味建模：标签 + Thompson 采样打分。
+    // 口味建模：标签 + Thompson 采样打分。书库与下载记录一起算先验。
     let taste_map = taste::load_taste(conn)?;
-    let prior = taste::library_prior(&library);
+    let prior = taste::library_prior(&library_all);
     annotate(&mut personalized, &taste_map, &prior, &format!("{day}|p"));
     annotate(&mut douban, &taste_map, &prior, &format!("{day}|d"));
 
@@ -2510,6 +2561,7 @@ mod tests {
 
     #[test]
     fn family_weights_scale_with_bias() {
+        // 书库为空（不传书库占比）：默认权重 × 反馈偏置
         let base = family_weights(&empty_bias());
         approx(base["webnovel"], 0.46);
         approx(base["literature"], 0.11);
@@ -2522,6 +2574,75 @@ mod tests {
         approx(biased["webnovel"], base["webnovel"] * 1.5);
         approx(biased["literature"], base["literature"] * 0.5);
         approx(biased["history"], base["history"]);
+
+        // 书库占比不参与（空表）时，与老行为逐家族完全一致
+        assert_eq!(
+            library_family_weights(&bias, &HashMap::new()),
+            family_weights(&bias)
+        );
+    }
+
+    #[test]
+    fn empty_library_falls_back_to_default_weights() {
+        // 书库为空：与写死默认值完全一致（老行为不回归）
+        let empty = library_family_share(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(
+            library_family_weights(&empty_bias(), &empty),
+            family_weights(&empty_bias())
+        );
+        // 没有任何书库信息时，所有家族退回默认权重
+        let blanks = vec![BookSeed::default(), BookSeed::default()];
+        assert_eq!(
+            library_family_weights(&empty_bias(), &library_family_share(&blanks)),
+            family_weights(&empty_bias())
+        );
+    }
+
+    #[test]
+    fn library_share_scales_family_weights() {
+        // 书库 20 本全男频 + 20 本诗歌：男频权重翻倍，文学（诗歌）同样抬到 2 倍。
+        let library: Vec<BookSeed> = (0..20)
+            .map(|i| BookSeed {
+                title: format!("神墓{i}"),
+                author: "辰东".into(),
+            })
+            .chain((0..20).map(|i| BookSeed {
+                title: format!("飞鸟集{i}"),
+                author: "泰戈尔".into(),
+            }))
+            .collect();
+        let share = library_family_share(&library);
+        assert!((share["webnovel"] - 0.5).abs() < 1e-12, "share={share:?}");
+        assert!((share["literature"] - 0.5).abs() < 1e-12, "share={share:?}");
+
+        let weights = library_family_weights(&empty_bias(), &share);
+        approx(weights["webnovel"], 0.46 * (0.5 + 1.5 * 0.5));
+        approx(weights["literature"], 0.11 * (0.5 + 1.5 * 0.5));
+        // 书库里没出现的家族权重不动（保持默认，不因为书库小就被压掉）
+        approx(weights["scifi"], 0.04);
+        assert!(
+            weights.values().sum::<f64>() > 0.0,
+            "权重表不能为空"
+        );
+    }
+
+    #[test]
+    fn library_family_share_ignores_unknown_categories() {
+        // 「其他」不算进任何家族，不稀释有信号的家族
+        let library = vec![
+            BookSeed {
+                title: "神墓".into(),
+                author: String::new(),
+            },
+            BookSeed {
+                title: "某个完全不认识的标题".into(),
+                author: String::new(),
+            },
+        ];
+        let share = library_family_share(&library);
+        assert_eq!(share.len(), 1);
+        assert!((share["webnovel"] - 0.5).abs() < 1e-12, "share={share:?}");
     }
 
     #[test]
@@ -3989,6 +4110,59 @@ mod tests {
         assert_eq!(titles.len(), oversized.len());
     }
 
+    // ------------------------------------------------------------------ v3.4 AC1：书库口味 → 推荐口味
+
+    /// 书库 20 本男频 + 20 本诗歌：公开候选按口味排序后，男频必须占多数。
+    #[test]
+    fn recommendation_follows_male_orbweb_library_over_poetry() {
+        let conn = memory_conn();
+        let book = |title: &str, author: &str| json!({"title": title, "author": author});
+        let library: Vec<Value> = (0..20)
+            .map(|i| book(&format!("神墓{i}"), "辰东"))
+            .chain((0..20).map(|i| book(&format!("凡人修仙传{i}"), "忘语")))
+            .collect();
+        // 候选池：男频（「玄幻」白名单，男频网文）+ 诗歌（「文学」白名单，诗歌散文）。
+        // 白名单按分类严格匹配，两组互不串味。
+        let hot = |title: &str| {
+            json!({"title": title, "author": "作者", "language": "chinese", "rating": 5.0})
+        };
+        let male: Vec<Value> = (0..9)
+            .map(|i| hot(&format!("玄幻剑道{i}")))
+            .chain([hot("大奉打更人"), hot("完美世界"), hot("诡秘之主")])
+            .collect();
+        let poems: Vec<Value> = (0..9).map(|i| hot(&format!("诗歌精选{i}"))).collect();
+        let mut queries: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        queries.insert("玄幻".to_string(), male);
+        queries.insert("文学".to_string(), poems);
+        let snap = Snapshot {
+            zlib_hot_queries: queries,
+            ..Default::default()
+        };
+        catalog::import_snapshot(&conn, &library, &[], Some(&snap)).unwrap();
+
+        let (books, _) = build_with_pool(&conn, &test_opts(20, 0.0, "2026-01-10")).unwrap();
+        assert!(
+            books.len() >= 10,
+            "男频书库应能推出至少 10 本候选，实际 {} 本",
+            books.len()
+        );
+        // 候选不足 20 本时按实际给；判据是男频必须压倒诗歌。
+        let top: &[Book] = &books;
+        let web = top.iter().filter(|b| b.family == "webnovel").count();
+        let literature = top.iter().filter(|b| b.family == "literature").count();
+        assert!(
+            web >= 12 || web * 4 >= top.len() * 3,
+            "男频应占多数（前 {} 本）：webnovel={web}, literature={literature}, \
+             families={:?}",
+            top.len(),
+            top.iter().map(|b| (&b.family, b.title.as_str())).collect::<Vec<_>>()
+        );
+        assert!(
+            web > literature,
+            "书库全是男频时男频必须压过诗歌：webnovel={web}, literature={literature}"
+        );
+    }
+
     #[test]
     fn build_candidates_empty_library_returns_empty() {
         let conn = memory_conn();
@@ -4438,6 +4612,8 @@ mod tests {
     #[test]
     fn build_with_pool_uses_search_cache_for_gaps_without_network() {
         let conn = seeded_conn();
+        // 男频家族只有 4 本（都已在热门榜单里），配额远多于供给 → 产生缺口，
+        // 缺口搜索去读缓存，命中「无限流新书」后应补进候选池。
         search_cache_put(
             &conn,
             "无限流",
@@ -4449,7 +4625,7 @@ mod tests {
                 "language": "chinese"
             })],
         );
-        let o = test_opts(10, 0.0, "2026-01-10");
+        let o = test_opts(20, 0.0, "2026-01-10");
         let (books, pool) = build_with_pool(&conn, &o).unwrap();
         let all_keys: HashSet<&str> = books
             .iter()
@@ -4458,9 +4634,10 @@ mod tests {
             .collect();
         assert!(
             all_keys.contains("无限流新书"),
-            "缺口搜索命中缓存的书应进入候选池"
+            "缺口搜索命中缓存的书应进入候选池（实际 {} 本）：{all_keys:?}",
+            books.len()
         );
-        assert!(books.len() + pool.len() <= 18);
+        assert!(books.len() + pool.len() <= 30);
     }
 
     #[test]

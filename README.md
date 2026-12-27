@@ -5,6 +5,12 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
+**v3.4.0（2026-12-27）**：推荐按你的书库口味出书（书库和下载都自动算「喜欢」）；页面最顶部下拉、右上角按钮都能换一批，
+滑到离底部约一屏半自动预载下一批；书库与下载记录的书有真封皮；卡片评分豆瓣优先（标来源），后台限速补齐豆瓣评分；
+阅读页新增「仿真」翻页与翻页速度、页眉页脚、九宫格点击区域，在线书翻章有过渡，EPUB / PDF 排版设置即时生效；
+听书按段落朗读整章、当前段换强调色、底部播放器面板（上一段 / 下一段 / 倍速 / 定时）；推荐页额度旁加搜索框；
+移除「隐藏 18+」开关与词表。
+
 **v3.3.0（2026-12-26）**：推荐页不再空白（自动同步 Z-Library 公开推荐 / 个人书库 / 下载历史，登录后换成「为你推荐」）；
 新增授权与隐私开关、18+ 与 CBZ 过滤、豆瓣简介与高赞短评；下载后台化并加反爬诱饵页检测与换入口重试；
 阅读与听书补齐书内搜索、EPUB / PDF 听书、音色 / 引擎、定时关闭、锁屏控制、换源、自定义字体。
@@ -29,6 +35,43 @@
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.4.0 新增（2026-12-27）：推荐按口味 + 换一批 + 真翻页 + 听书高亮
+
+- **推荐按口味**：分类词表补上「神墓 / 遮天 / 吞噬星空」这类男频网文，并单独分出「诗歌散文」；
+  书库和下载成功的书自动记为「喜欢」，口味标签同步更新；推荐页每一段都按口味排序，段落顺序固定。
+- **换一批**：页面最顶部下拉（空态、加载中、同步中也能拉）或点右上角刷新，都会换一批新书，与上一批重合不超过三分之一。
+- **预载与流畅**：滑到离底部约一屏半自动取下一批并预热封面；两列懒加载；封面缓存上限 120 张。
+- **封皮与豆瓣评分**：书库 / 下载记录的书也有 Z-Library 真封皮；卡片优先显示豆瓣评分（标「豆瓣」），没有才显示 zlib 评分（标「zlib」）；
+  详情页显示豆瓣评分与评分人数；后台限速补齐（每本间隔 1.5 秒，失败的书 30 分钟后再试）。
+- **搜索框**：额度条旁边直接搜 Z-Library，结果卡片带「下载」按钮。
+- **阅读页**：新增「仿真」翻页（纸页折角）与翻页速度（150–600 毫秒）；在线书翻章有过渡并预取下一章；
+  EPUB / PDF 翻页有过渡、排版设置即时生效；页眉页脚左中右三栏（章节名 / 时间 / 电量 / 页码 / 进度 / 书名）；九宫格点击区域；
+  「上下翻页」不再禁掉横向滑动；自动阅读等动画播完再翻。
+- **听书**：按段落读整章，正在读的段落文字换强调色；底部播放器面板（上一段 / 下一段 / 倍速 0.5–2.0 / 定时关闭 / 音色与引擎）；
+  点正文任意段从该段开始读；朗读到别的页自动翻页；读完自动接下一章；锁屏与通知栏照旧可用。
+- **移除成人过滤**：设置里不再有「隐藏 18+ 内容」和「查看词表」；「隐藏 CBZ 漫画」保留。
+
+验收记录：[`docs/ship/2026-12-27-feed-reader-fixes-evidence/`](docs/ship/2026-12-27-feed-reader-fixes-evidence/)
+（需要登录 Z-Library 账号的路径与中文语音播放在模拟器上没有实机验证，明细见该目录 README）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/01-feed-home.png" width="230"><br>推荐页：搜索框 + 豆瓣评分标识</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/03-shuffle-after.png" width="230"><br>点刷新后换了一批</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/04-pulldown.png" width="230"><br>页面最顶部下拉换一批</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/12-simulation-fold.png" width="230"><br>「仿真」翻页中间帧：纸页折起</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/09-settings-pageturn.png" width="230"><br>翻页方式 6 种 + 动画时长</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/10-settings-header-footer.png" width="230"><br>页眉页脚三栏 + 九宫格</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/14-tts-highlight.png" width="230"><br>听书：正在读的段落换强调色 + 播放面板</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/16-detail-douban.png" width="230"><br>详情页：豆瓣评分与评分人数</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/06-search-need-login.png" width="230"><br>推荐页搜索框（未登录提示）</td>
+  </tr>
+</table>
 
 ## v3.3.0 新增（2026-12-26）：推荐页不再空白 + 阅读听书对齐多看 / 开源阅读
 

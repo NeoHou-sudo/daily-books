@@ -18,6 +18,8 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn new_service() -> (AppService, tempfile::TempDir) {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 测试不联网：豆瓣评分后台补齐线程看到这个开关会直接跳过。
+    std::env::set_var("DAILY_BOOKS_NO_NET", "1");
     let dir = tempfile::tempdir().expect("创建临时数据目录失败");
     let svc = AppService::new(Some(dir.path().to_path_buf())).expect("初始化 AppService 失败");
     (svc, dir)
@@ -121,9 +123,10 @@ fn settings_defaults_include_privacy_keys() {
     assert_eq!(s["zlib_allow_library"], true);
     assert_eq!(s["zlib_allow_downloads"], true);
     assert_eq!(s["zlib_record_search"], false);
-    assert_eq!(s["zlib_hide_adult"], true);
     assert_eq!(s["zlib_hide_cbz"], false);
     assert_eq!(s["zlib_sync_done"], false);
+    // v3.4 AC10：成人过滤开关已从设置里移除。
+    assert!(s.get("zlib_hide_adult").is_none());
 
     let updated = call(
         &svc,
@@ -131,7 +134,8 @@ fn settings_defaults_include_privacy_keys() {
         json!({"zlib_hide_adult": false, "zlib_record_search": true}),
     );
     assert_eq!(updated["ok"], true);
-    assert_eq!(updated["settings"]["zlib_hide_adult"], false);
+    // 已移除的键被丢弃，不再写进设置。
+    assert!(updated["settings"].get("zlib_hide_adult").is_none());
     assert_eq!(updated["settings"]["zlib_record_search"], true);
 }
 
@@ -236,7 +240,7 @@ fn logout_clears_zlib_derived_data_and_keeps_shelf() {
 }
 
 #[test]
-fn search_filters_adult_and_cbz_and_records_keyword() {
+fn search_filters_cbz_only_and_records_keyword() {
     let server = MockServer::start(|req| {
         if req.url().starts_with("/s/") {
             respond_html(
@@ -264,14 +268,23 @@ fn search_filters_adult_and_cbz_and_records_keyword() {
     call(
         &svc,
         "settings.update",
-        json!({"zlib_hide_adult": true, "zlib_hide_cbz": true, "zlib_record_search": true}),
+        json!({"zlib_hide_cbz": true, "zlib_record_search": true}),
     );
 
     let res = call(&svc, "zlib.search", json!({"keyword": "测试"}));
     assert_eq!(res["ok"], true, "{res}");
-    assert_eq!(res["cards"].as_array().unwrap().len(), 1);
-    assert_eq!(res["cards"][0]["title"], "正常书");
-    assert_eq!(res["hidden"], 3);
+    // v3.4 AC10：成人标题不再被过滤，只剩 CBZ 漫画被隐藏。
+    assert_eq!(res["cards"].as_array().unwrap().len(), 3);
+    let titles: Vec<String> = res["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(titles.contains(&"正常书".to_string()), "{titles:?}");
+    assert!(titles.contains(&"某本（略）".to_string()), "{titles:?}");
+    assert!(titles.contains(&"Erotic Tales".to_string()), "{titles:?}");
+    assert_eq!(res["hidden"], 1);
 
     let conn = db_conn(&dir);
     assert_eq!(
@@ -293,12 +306,8 @@ fn search_filters_adult_and_cbz_and_records_keyword() {
         vec!["测试".to_string()]
     );
 
-    // 关掉过滤后，成人 / CBZ 书重新出现
-    call(
-        &svc,
-        "settings.update",
-        json!({"zlib_hide_adult": false, "zlib_hide_cbz": false}),
-    );
+    // 关掉 CBZ 过滤后，漫画重新出现
+    call(&svc, "settings.update", json!({"zlib_hide_cbz": false}));
     let res3 = call(&svc, "zlib.search", json!({"keyword": "测试"}));
     assert_eq!(res3["cards"].as_array().unwrap().len(), 4);
     assert_eq!(res3["hidden"], 0);

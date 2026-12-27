@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/download_wait.dart';
 import '../widgets/feed_card.dart' show FeedItem, feedTextOf;
 
 /// 书籍详情页：推荐理由 + 豆瓣简介/出版信息 + 当当价格 + 从 Z-Library 下载。
@@ -176,6 +177,15 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       if (res['ok'] != true) return;
       final String summary = '${res['summary'] ?? ''}'.trim();
       if (summary.isNotEmpty) _summary = summary;
+      // 引擎缓存里的豆瓣评分与评分人数（v3.4：`books.detail` 的 douban.rating /
+      // douban.votes），拿不到时仍可用页面抓取的结果。
+      final Object? rawDouban = res['douban'];
+      if (rawDouban is Map) {
+        final Map<String, dynamic> douban = Map<String, dynamic>.from(rawDouban);
+        _engineDoubanRating = _numOf(douban['rating']);
+        final double? votes = _numOf(douban['votes']);
+        if (votes != null && votes > 0) _engineDoubanVotes = votes.toInt();
+      }
       final Object? raw = res['reviews'];
       if (raw is List) {
         _reviews = raw
@@ -187,6 +197,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       // 引擎没有 books.detail 或调用失败：只用页面抓取的内容。
     }
   }
+
+  /// 引擎缓存里的豆瓣评分（10 分制）与评分人数（`books.detail` 的 douban.rating / douban.votes）。
+  double? _engineDoubanRating;
+  int _engineDoubanVotes = 0;
+
+  static double? _numOf(Object? raw) => raw is num ? raw.toDouble() : null;
 
   static String _stripTags(String html) => stripBookHtml(html);
 
@@ -251,10 +267,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       final Map<String, dynamic>? first = await _waitDownload(bridge, jobId, picked);
       if (!mounted) return;
       if (first == null) return;
-      if (first['ok'] != true) {
-        setState(() => _downloadMsg = '下载失败：${first['error'] ?? '下载失败'}');
-        return;
-      }
       final String file = '${first['file'] ?? ''}';
       final String ext = '${first['ext'] ?? ''}';
       setState(() => _downloadMsg = '下载完成，正在加入书架…');
@@ -282,37 +294,31 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     }
   }
 
-  /// 等后台下载任务结束（每 0.7 秒问一次，最多等 10 分钟）。
-  /// 返回第一条下载结果；出错时已经把原因写进 `_downloadMsg` 并返回 null。
+  /// 等后台下载任务结束（公共实现见 [waitDownload]：每 0.7 秒问一次，
+  /// 最多 10 分钟）。返回第一条下载结果；出错时原因已写进 `_downloadMsg` 并返回 null。
   Future<Map<String, dynamic>?> _waitDownload(
     NativeBridge bridge,
     String jobId,
     String title,
   ) async {
-    final DateTime started = DateTime.now();
-    final DateTime deadline = started.add(const Duration(minutes: 10));
-    while (mounted && DateTime.now().isBefore(deadline)) {
-      final Map<String, dynamic> res =
-          await bridge.call('download.status', <String, dynamic>{'job_id': jobId});
-      if (!mounted) return null;
-      if (res['ok'] != true) {
-        setState(() => _downloadMsg = '下载失败：${res['error'] ?? '未知错误'}');
-        return null;
-      }
-      if (res['state'] == 'done') {
-        final List<dynamic> results =
-            res['results'] is List ? res['results'] as List : <dynamic>[];
-        if (results.isEmpty || results.first is! Map) {
-          setState(() => _downloadMsg = '下载失败：没有返回下载结果');
-          return null;
-        }
-        return Map<String, dynamic>.from(results.first as Map);
-      }
-      final int secs = DateTime.now().difference(started).inSeconds;
-      setState(() => _downloadMsg = '正在下载《$title》…（已用 $secs 秒）');
-      await Future<void>.delayed(const Duration(milliseconds: 700));
+    final DownloadPoll poll = await waitDownload(
+      bridge,
+      jobId: jobId,
+      title: title,
+      onTick: (String message) {
+        if (mounted) setState(() => _downloadMsg = message);
+      },
+      isCancelled: () => !mounted,
+    );
+    if (!mounted) return null;
+    if (poll.state == 'done' && poll.ok) {
+      return poll.result;
     }
-    if (mounted) setState(() => _downloadMsg = '下载超时，请稍后在 Z-Library 页面查看');
+    setState(() {
+      _downloadMsg = poll.state == 'timeout'
+          ? '下载超时，请稍后在 Z-Library 页面查看'
+          : '下载失败：${poll.error ?? '下载失败'}';
+    });
     return null;
   }
 
@@ -356,8 +362,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final String isbn = feedTextOf(_douban['isbn']);
     final String ddPrice = feedTextOf(_dangdang['price']);
     final String ddUrl = feedTextOf(_dangdang['url']);
-    final double? rating = item.rating ??
+    // 三个评分口径分开显示（都标来源）：
+    // 豆瓣 10 分制（引擎缓存 douban.rating 优先，其次页面抓到的 v:average）；
+    // 评分人数 douban.votes；zlib 5 分制（recommendation 接口原始 rating）。
+    final double? doubanRating = _engineDoubanRating ??
         (_douban['rating'] is num ? (_douban['rating'] as num).toDouble() : null);
+    final int doubanVotes = _engineDoubanVotes;
+    final double? zlibRating = _numOf(item.raw['rating']) ?? _numOf(item.raw['composite']);
     return Scaffold(
       backgroundColor: kPaper,
       appBar: AppBar(title: const Text('书籍详情')),
@@ -398,8 +409,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                       spacing: 6,
                       runSpacing: 6,
                       children: <Widget>[
-                        if (rating != null && rating > 0)
-                          _chip('豆瓣 ${rating.toStringAsFixed(1)}'),
+                        if (doubanRating != null && doubanRating > 0) ...<Widget>[
+                          _chip('豆瓣 ${doubanRating.toStringAsFixed(1)}'),
+                          if (doubanVotes > 0) _chip('$doubanVotes 人评价'),
+                        ],
+                        if (zlibRating != null && zlibRating > 0)
+                          _chip('zlib ${zlibRating.toStringAsFixed(1)}'),
                         if (item.category.isNotEmpty) _chip(item.category),
                         if (pubdate.isNotEmpty) _chip(pubdate),
                       ],

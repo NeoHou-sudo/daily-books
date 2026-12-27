@@ -333,6 +333,13 @@ pub(crate) fn run(job: &SyncJob) -> Result<(), String> {
         failed.push(format!("保存数据：{e}"));
     }
 
+    // 书库与下载历史里的书都是用户主动挑过的（Q1：书库也算强偏好），
+    // 批量写成「喜欢」，让推荐真正跟着书库走。幂等：重复同步不会重复计数。
+    let liked = titles_from_snapshot(&library, &downloads);
+    if !liked.is_empty() {
+        let _ = dailybooks_core::taste::record_like_titles(&conn, &liked);
+    }
+
     // 6) 登录后：用本地算法生成今日书单（推荐页「为你推荐」）
     if job.logged_in {
         job.state.set_step("正在生成今日推荐…", 92);
@@ -371,6 +378,10 @@ pub(crate) fn run(job: &SyncJob) -> Result<(), String> {
     if job.logged_in && ok {
         spawn_enrich_content(job.db_path.clone());
     }
+    // 9) 补齐豆瓣评分（独立线程，限速 1.5 秒/本；单飞）。
+    if ok {
+        crate::douban_enrich::spawn(job.db_path.clone());
+    }
     Ok(())
 }
 
@@ -379,6 +390,24 @@ fn sync_error_text(err: &NetError) -> String {
         NetError::NotLoggedIn => "登录已失效，请重新登录".to_string(),
         other => other.to_string(),
     }
+}
+
+/// 从快照条目里取书名（去重、去空白），供批量写「喜欢」用。
+fn titles_from_snapshot(library: &[Value], downloads: &[Value]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for item in library.iter().chain(downloads.iter()) {
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+        if title.trim().is_empty() {
+            continue;
+        }
+        let key = core_key(title);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push(title.trim().to_string());
+    }
+    out
 }
 
 /// 入口地址过期时重新探测一次；换到新地址就重建客户端（保留账号）。
@@ -451,7 +480,8 @@ fn build_options(job: &SyncJob) -> recommender::BuildOptions {
         zlib_base,
         douban_pool,
         searcher: None,
-        hide_adult: setting_bool(&job.settings, "zlib_hide_adult", true),
+        // v3.4 AC10：成人词表过滤已移除，构建选项固定为不过滤。
+        hide_adult: false,
     }
 }
 
