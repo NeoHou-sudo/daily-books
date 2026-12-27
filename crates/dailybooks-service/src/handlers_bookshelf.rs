@@ -92,6 +92,11 @@ fn count_file_words(path: &str) -> Result<i64, String> {
         }
         "epub" => dailybooks_core::epub::count_words(&bytes)
             .map_err(|e| format!("统计 EPUB 字数失败：{e}")),
+        // v3.7：MOBI / AZW3 先转成 EPUB 再数字数（转不了就当 0，不拦导入）。
+        "mobi" | "azw3" | "azw" | "prc" => Ok(dailybooks_core::mobi_convert::mobi_to_epub(&bytes)
+            .ok()
+            .and_then(|c| dailybooks_core::epub::count_words(&c.epub).ok())
+            .unwrap_or(0)),
         "pdf" => Ok(0),
         _ => Ok(0),
     }
@@ -323,14 +328,14 @@ fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, Str
     let raw_path = require_str(params, "path", "请提供本地文件路径 path")?;
     let path = validate_file(&raw_path, "请提供本地文件路径 path")?;
     let ext = file_ext(&path);
-    if !["epub", "pdf", "txt"].contains(&ext.as_str()) {
+    if !["epub", "pdf", "txt", "mobi", "azw3", "azw", "prc"].contains(&ext.as_str()) {
         let shown = if ext.is_empty() {
             "未知".to_string()
         } else {
             ext.clone()
         };
         return Err(format!(
-            "仅支持 epub / pdf / txt 文件，收到：{shown}"
+            "仅支持 epub / pdf / txt / mobi / azw3 文件，收到：{shown}"
         ));
     }
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
@@ -360,6 +365,19 @@ fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, Str
                     author = meta_author;
                 }
                 epub_cover = meta.cover;
+            }
+        }
+    }
+    // MOBI / AZW3：书名 / 作者以书里自带的为准（文件名往往是一串乱码）。
+    if matches!(ext.as_str(), "mobi" | "azw3" | "azw" | "prc") {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(converted) = dailybooks_core::mobi_convert::mobi_to_epub(&bytes) {
+                if param_title.is_none() && !converted.title.trim().is_empty() {
+                    title = converted.title;
+                }
+                if author.trim().is_empty() && !converted.author.trim().is_empty() {
+                    author = converted.author;
+                }
             }
         }
     }
@@ -461,6 +479,26 @@ fn reader_read_file(params: &Value) -> Result<Value, String> {
                 "base64": base64,
             }))
         }
+        // v3.7：MOBI / AZW3 现场转成 EPUB 再交给阅读页（epub.js 排版照常）。
+        // `prc` 是 MOBI 的另一个后缀（安卓文件选择器有时会把它当扩展名）。
+        "mobi" | "azw3" | "azw" | "prc" => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+            let converted = dailybooks_core::mobi_convert::mobi_to_epub(&bytes)?;
+            let base64 =
+                base64::engine::general_purpose::STANDARD.encode(&converted.epub);
+            let shown_title = if title.trim().is_empty() {
+                converted.title
+            } else {
+                title
+            };
+            Ok(json!({
+                "ok": true,
+                "format": "epub",
+                "title": shown_title,
+                "author": converted.author,
+                "base64": base64,
+            }))
+        }
         _ => {
             let shown = if ext.is_empty() {
                 "未知".to_string()
@@ -468,7 +506,7 @@ fn reader_read_file(params: &Value) -> Result<Value, String> {
                 ext
             };
             Err(format!(
-                "不支持的文件格式：{shown}（仅支持 epub / pdf / txt）"
+                "不支持的文件格式：{shown}（支持 epub / pdf / txt / mobi / azw3）"
             ))
         }
     }

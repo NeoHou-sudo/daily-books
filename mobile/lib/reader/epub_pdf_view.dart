@@ -116,11 +116,26 @@ class ReaderSearchHit {
   final String snippet;
 }
 
+/// WebView 在安卓上把字符串结果按 JSON 编码返回（带首尾引号），这里统一拆开。
+///
+/// 例：页面返回 `[{"index":0}]`，安卓侧拿到的是 `"[{\"index\":0}]"`；
+/// 拆一次才能按 JSON 解析。拆不开时原样返回。
+String unwrapJsStringResult(String raw) {
+  final String text = raw.trim();
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    try {
+      final Object? decoded = jsonDecode(text);
+      if (decoded is String) return decoded.trim();
+    } catch (_) {}
+  }
+  return text;
+}
+
 /// 解析 `window.Reader.searchText` 返回的 JSON 数组成 [ReaderSearchHit] 列表。
 ///
 /// 抽成纯函数便于单测；坏输入一律返回空列表，不抛异常。
 List<ReaderSearchHit> parseSearchHits(String raw) {
-  final String text = raw.trim();
+  final String text = unwrapJsStringResult(raw);
   if (!text.startsWith('[')) return const <ReaderSearchHit>[];
   Object? decoded;
   try {
@@ -148,9 +163,10 @@ List<ReaderSearchHit> parseSearchHits(String raw) {
 /// 解析 EPUB 目录（`window.Reader.getToc` 返回的 JSON 数组）成 [TocEntry] 列表。
 ///
 /// 纯函数便于单测；坏输入一律返回空列表，不抛异常。
-/// 每条形如 `{"index": 0, "title": "第一章", "cfi": "epubcfi(...)"}`。
+/// 每条形如 `{"index": 0, "title": "第一章", "cfi": "chap1.xhtml"}`；
+/// `cfi` 实际是 epub.js 的章节地址（href），存进 [TocEntry.locator] 供点击跳转。
 List<TocEntry> parseTocEntries(String raw) {
-  final String text = raw.trim();
+  final String text = unwrapJsStringResult(raw);
   if (!text.startsWith('[')) return const <TocEntry>[];
   Object? decoded;
   try {
@@ -177,6 +193,7 @@ List<TocEntry> parseTocEntries(String raw) {
       title: title,
       volume: volume,
       pageIndex: index,
+      locator: '${item['cfi'] ?? ''}'.trim(),
     ));
     fallback = index + 1;
   }
@@ -252,6 +269,16 @@ int _toInt(Object? value) {
   return 0;
 }
 
+/// `#RRGGBB` 转 [Color]；格式不对时返回 [fallback]。
+Color _colorFromHex(String hex, Color fallback) {
+  final String h = hex.replaceAll('#', '').trim();
+  if (h.length == 6) {
+    final int? v = int.tryParse(h, radix: 16);
+    if (v != null) return Color(0xFF000000 | v);
+  }
+  return fallback;
+}
+
 Object? _tryJsonDecode(String text) {
   try {
     return jsonDecode(text);
@@ -267,6 +294,18 @@ Object? _tryJsonDecode(String text) {
 String _classicWorkerSource(String moduleSource) {
   return moduleSource.replaceFirst(RegExp(r'\s*export\s*\{[^}]*\}\s*;?\s*$'), '');
 }
+
+/// 旧版 WebView（Chrome < 119）连 Worker 里也没有 `Promise.withResolvers`，pdf.js 4.x 的
+/// worker 一启动就会调用它。这里给 worker 源码前面补一份等价实现（页面侧另有一份）。
+const String _workerPromisePolyfill = '''
+if (typeof Promise.withResolvers !== 'function') {
+  Promise.withResolvers = function () {
+    var resolve, reject;
+    var promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+    return { promise: promise, resolve: resolve, reject: reject };
+  };
+}
+''';
 
 /// 把字符串写成可安全嵌入 HTML `<script>` 的 JS 字面量（转义 `<` 与行分隔符）。
 String _jsString(String value) {
@@ -325,6 +364,17 @@ Future<void> sendEpubReplaceRules(
   required Future<void> Function(String script) runJs,
 }) {
   return runJs(epubSetReplaceRulesScript(rulesJson, bookKey: bookKey));
+}
+
+/// 生成「让 EPUB / PDF 页面切换配色（背景色 + 文字色）」的 JS 脚本。
+///
+/// 页面还没 ready（`window.Reader` 还没挂上）时先把颜色存进 `window.__pendingColors`，
+/// 等页面准备好后再补发。抽成纯函数便于单测。
+String webSetColorsScript(String backgroundHex, String foregroundHex) {
+  return '(function (bg, fg) {'
+      ' if (window.Reader && window.Reader.setColors) { window.Reader.setColors(bg, fg); }'
+      ' else { window.__pendingColors = [bg, fg]; }'
+      '})(${jsonEncode(backgroundHex)}, ${jsonEncode(foregroundHex)})';
 }
 
 // ------------------------------------------------------------------ EPUB
@@ -410,7 +460,31 @@ class EpubReaderViewState extends State<EpubReaderView> {
         _error = '';
       });
       _prepare();
+    } else if (oldWidget.backgroundColorHex != widget.backgroundColorHex ||
+        oldWidget.foregroundColorHex != widget.foregroundColorHex) {
+      // 主题切换（含跟随系统变深色）：不重建 WebView，直接把新配色推进页面。
+      setColors(
+        backgroundColorHex: widget.backgroundColorHex,
+        foregroundColorHex: widget.foregroundColorHex,
+      );
     }
+  }
+
+  /// 切换页面配色（背景色 + 文字色）：正文、链接、图片底色一并跟随，
+  /// 避免深色主题下书里自带的深色文字看不清。
+  Future<void> setColors({
+    required String backgroundColorHex,
+    required String foregroundColorHex,
+  }) async {
+    await _runJs(webSetColorsScript(backgroundColorHex, foregroundColorHex));
+  }
+
+  /// 按整本百分比跳到某个位置（进度条拖动用）。
+  Future<void> goToPercent(double percent) async {
+    final double clamped = percent.clamp(0.0, 1.0).toDouble();
+    await _runJs(
+      'window.Reader && window.Reader.goToPercent && window.Reader.goToPercent($clamped)',
+    );
   }
 
   /// 下发文字替换规则（[rulesJson] 与 `replace_rules.dart` 的导出格式一致）。
@@ -491,7 +565,8 @@ class EpubReaderViewState extends State<EpubReaderView> {
       final Object? result = await web.runJavaScriptReturningResult(
         'window.Reader && window.Reader.getText ? window.Reader.getText() : ""',
       );
-      return result is String ? result : (result == null ? '' : '$result');
+      final String raw = result is String ? result : (result == null ? '' : '$result');
+      return unwrapJsStringResult(raw);
     } catch (_) {
       return '';
     }
@@ -646,7 +721,7 @@ class EpubReaderViewState extends State<EpubReaderView> {
         if (_loading || _error.isNotEmpty)
           Positioned.fill(
             child: Container(
-              color: kPaper,
+              color: _colorFromHex(widget.backgroundColorHex, kPaper),
               alignment: Alignment.center,
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: _loading
@@ -655,7 +730,13 @@ class EpubReaderViewState extends State<EpubReaderView> {
                       children: <Widget>[
                         CircularProgressIndicator(color: kPrimary),
                         SizedBox(height: 12),
-                        Text('正在打开 EPUB…', style: TextStyle(fontSize: 13, color: kMuted)),
+                        Text(
+                          '正在打开 EPUB…',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: _colorFromHex(widget.foregroundColorHex, kMuted).withOpacity(0.7),
+                          ),
+                        ),
                       ],
                     )
                   : Column(
@@ -747,6 +828,28 @@ const String _epubTemplate = r'''<!DOCTYPE html>
     var currentCfi = '';
     var locationsReady = false;
     var spineLength = 0;
+
+    // ------------------------------------------------------------ 配色（深色主题自适应）
+    // 当前配色；深色主题下把书里自带的深色文字统一覆盖，否则黑底深字看不清。
+    var themeBg = '__BG__';
+    var themeFg = '__FG__';
+    function applyColorsToDocument(doc, bg, fg) {
+      try {
+        if (!doc || !doc.documentElement) return;
+        var el = doc.getElementById('db-theme-style');
+        if (!el) {
+          el = doc.createElement('style');
+          el.id = 'db-theme-style';
+          (doc.head || doc.documentElement).appendChild(el);
+        }
+        // 听书高亮的 span 单独放行，不然会被这里的 !important 压掉。
+        el.textContent =
+          'html, body { background-color: ' + bg + ' !important; color: ' + fg + ' !important; }' +
+          ' body *:not([data-tts-mark]) { color: ' + fg + ' !important; background-color: transparent !important; }' +
+          ' a:not([data-tts-mark]) { color: ' + fg + ' !important; }';
+        if (doc.body) doc.body.style.backgroundColor = bg;
+      } catch (e) {}
+    }
 
     // ------------------------------------------------------------ 文字替换（v3.6 AC10）
     // 规则 JSON 与 replace_rules.dart 的导出一致：{ enabled, rules: [...] }。
@@ -878,6 +981,13 @@ const String _epubTemplate = r'''<!DOCTYPE html>
     }
 
     book.ready.then(function () {
+      // 等图片 / 字体等资源替换成可访问地址后再渲染第一节：否则首屏图片（封面最常见）
+      // 会按相对路径去找、直接裂图，翻到下一节才正常。
+      var prep = Promise.resolve();
+      try {
+        if (book.replacements && book.archived) prep = book.replacements().catch(function () {});
+      } catch (e) {}
+      return prep.then(function () {
       try { spineLength = (book.spine && book.spine.length) ? book.spine.length : 0; } catch (e) {}
       rendition = book.renderTo('viewer', {
         width: '100%',
@@ -894,11 +1004,12 @@ const String _epubTemplate = r'''<!DOCTYPE html>
       rendition.on('relocated', function (location) {
         emitProgress(location);
       });
-      // 每个 section 渲染前做文字替换（epub.js 的内容钩子）。
+      // 每个 section 渲染前做文字替换与配色覆盖（epub.js 的内容钩子）。
       try {
         rendition.hooks.content.register(function (contents) {
           if (!contents || !contents.document) return;
           applyReplaceToDocument(contents.document);
+          applyColorsToDocument(contents.document, themeBg, themeFg);
         });
       } catch (e) {}
       var first = initialCfi ? rendition.display(initialCfi) : rendition.display();
@@ -920,6 +1031,44 @@ const String _epubTemplate = r'''<!DOCTYPE html>
         next: function () { return rendition ? rendition.next() : null; },
         prev: function () { return rendition ? rendition.prev() : null; },
         goTo: function (cfi) { return rendition ? rendition.display(cfi) : null; },
+        // 切换配色（背景色 + 文字色）：已加载的节立即改，之后加载的节在 content 钩子里改。
+        setColors: function (bg, fg) {
+          try {
+            if (typeof bg === 'string' && bg) themeBg = bg;
+            if (typeof fg === 'string' && fg) themeFg = fg;
+            document.documentElement.style.backgroundColor = themeBg;
+            document.body.style.backgroundColor = themeBg;
+            if (rendition) {
+              try {
+                rendition.themes.override('color', themeFg, true);
+                rendition.themes.override('background', themeBg, true);
+              } catch (e) {}
+              var contents = rendition.getContents();
+              if (contents && contents.length) {
+                for (var i = 0; i < contents.length; i++) {
+                  var doc = contents[i] && contents[i].document;
+                  if (doc) applyColorsToDocument(doc, themeBg, themeFg);
+                }
+              }
+            }
+          } catch (e) {}
+        },
+        // 按整本百分比跳转（进度条拖动用）：有定位表按定位表算 CFI，没有就按 spine 估算。
+        goToPercent: function (p) {
+          try {
+            if (!rendition) return null;
+            var clamped = Math.max(0, Math.min(1, Number(p) || 0));
+            if (book.locations && book.locations.length && book.locations.length() > 0) {
+              var cfi = book.locations.cfiFromPercentage(clamped);
+              if (cfi) return rendition.display(cfi);
+            }
+            if (spineLength > 0) {
+              var idx = Math.min(spineLength - 1, Math.floor(clamped * spineLength));
+              return rendition.display(idx);
+            }
+          } catch (e) {}
+          return null;
+        },
         setTypography: function (cfg) {
           try {
             if (!rendition) return;
@@ -1104,12 +1253,20 @@ const String _epubTemplate = r'''<!DOCTYPE html>
         } catch (e) {}
         window.__pendingReplaceRules = null;
       }
+      // 页面准备好之前就下发的配色（setColors 早于 ready）：这里补发。
+      if (window.__pendingColors) {
+        try {
+          window.Reader.setColors(window.__pendingColors[0], window.__pendingColors[1]);
+        } catch (e) {}
+        window.__pendingColors = null;
+      }
       // 点击左右两侧 25% 区域翻页（保持中间可选中文字）。
       document.addEventListener('click', function (ev) {
         var w = window.innerWidth || 0;
         if (!w || !rendition) return;
         if (ev.clientX < w * 0.25) { rendition.prev(); }
         else if (ev.clientX > w * 0.75) { rendition.next(); }
+      });
       });
     }).catch(fail);
   } catch (e) {
@@ -1184,7 +1341,37 @@ class PdfReaderViewState extends State<PdfReaderView> {
         _error = '';
       });
       _prepare();
+    } else if (oldWidget.backgroundColorHex != widget.backgroundColorHex ||
+        oldWidget.foregroundColorHex != widget.foregroundColorHex) {
+      // 主题切换（含跟随系统变深色）：不重建 WebView，直接把新配色推进页面。
+      setColors(
+        backgroundColorHex: widget.backgroundColorHex,
+        foregroundColorHex: widget.foregroundColorHex,
+      );
     }
+  }
+
+  /// 切换页面配色：深色主题下把白底页面反色（黑底白字），浅色主题还原。
+  Future<void> setColors({
+    required String backgroundColorHex,
+    required String foregroundColorHex,
+  }) async {
+    await _runJs(webSetColorsScript(backgroundColorHex, foregroundColorHex));
+  }
+
+  /// 按整本百分比跳到某页（进度条拖动用）。
+  Future<void> goToPercent(double percent) async {
+    final double clamped = percent.clamp(0.0, 1.0).toDouble();
+    await _runJs(
+      'window.Reader && window.Reader.goToPercent && window.Reader.goToPercent($clamped)',
+    );
+  }
+
+  /// 开关「重排」：把 PDF 每页的文字重新排成可上下滚动的正文（v3.7）。
+  Future<void> setReflow(bool on) async {
+    await _runJs(
+      'window.Reader && window.Reader.setReflow && window.Reader.setReflow(${on ? 'true' : 'false'})',
+    );
   }
 
   /// 下一页。
@@ -1240,7 +1427,7 @@ class PdfReaderViewState extends State<PdfReaderView> {
         );
         if (result is String) {
           return await applyReplaceRulesToText(
-            result,
+            unwrapJsStringResult(result),
             _replaceRulesJson,
             bookKey: _replaceBookKey,
           );
@@ -1406,8 +1593,11 @@ class PdfReaderViewState extends State<PdfReaderView> {
         .replaceAll('__BG__', widget.backgroundColorHex)
         .replaceAll('__FG__', widget.foregroundColorHex)
         .replaceAll('__PDF_SRC__', _jsString(pdfSource))
-        .replaceAll('__WORKER_SRC__', _jsString(_classicWorkerSource(workerSource)))
-        .replaceAll('__WORKER_MODULE_SRC__', _jsString(workerSource))
+        .replaceAll(
+          '__WORKER_SRC__',
+          _jsString('$_workerPromisePolyfill\n${_classicWorkerSource(workerSource)}'),
+        )
+        .replaceAll('__WORKER_MODULE_SRC__', _jsString('$_workerPromisePolyfill\n$workerSource'))
         .replaceAll('__B64__', _jsString(base64))
         .replaceAll('__INITIAL_PAGE__', '${widget.initialPage < 1 ? 1 : widget.initialPage}');
   }
@@ -1422,7 +1612,7 @@ class PdfReaderViewState extends State<PdfReaderView> {
         if (_loading || _error.isNotEmpty)
           Positioned.fill(
             child: Container(
-              color: const Color(0xFFF4EFE4),
+              color: _colorFromHex(widget.backgroundColorHex, const Color(0xFFF4EFE4)),
               alignment: Alignment.center,
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: _error.isEmpty
@@ -1431,7 +1621,13 @@ class PdfReaderViewState extends State<PdfReaderView> {
                       children: <Widget>[
                         CircularProgressIndicator(color: kPrimary),
                         SizedBox(height: 12),
-                        Text('正在打开 PDF…', style: TextStyle(fontSize: 13, color: kMuted)),
+                        Text(
+                          '正在打开 PDF…',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: _colorFromHex(widget.foregroundColorHex, kMuted).withOpacity(0.7),
+                          ),
+                        ),
                       ],
                     )
                   : Column(
@@ -1479,6 +1675,8 @@ const String _pdfTemplate = r'''<!DOCTYPE html>
     background: __BG__;
   }
   #page { display: block; background: #fff; box-shadow: 0 1px 8px rgba(0, 0, 0, 0.16); }
+  /* 深色主题：PDF 页面是白底黑字，整体反色成黑底白字，夜里才看得清。 */
+  #page.dark { filter: invert(1) hue-rotate(180deg); }
   /* 听书高亮层：PDF 用 canvas 渲染，没有文本节点，
      所以把正在读的那一行用同样字体叠画在页面上方（只叠文字，不画底色）。 */
   #ttsLayer {
@@ -1495,12 +1693,32 @@ const String _pdfTemplate = r'''<!DOCTYPE html>
     padding: 0 24px; text-align: center;
     color: __FG__; font: 14px/1.6 sans-serif; white-space: pre-wrap;
   }
+  /* 重排（v3.7）：把每页文字按段落重新排成可上下滚动的正文。 */
+  #reflow {
+    position: absolute; left: 0; top: 0; right: 0; bottom: 0;
+    display: none; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 18px 20px 48px 20px; box-sizing: border-box;
+    background: __BG__; color: __FG__;
+    font-size: 18px; line-height: 1.85; word-wrap: break-word;
+    font-family: serif;
+  }
+  #reflow p { margin: 0 0 0.7em 0; text-indent: 2em; }
 </style>
 </head>
 <body>
 <div id="msg">正在打开 PDF…</div>
 <div id="viewer"><canvas id="page"></canvas><div id="ttsLayer"></div></div>
+<div id="reflow"><div id="reflowText"></div></div>
 <script type="module">
+// 旧版 WebView（Chrome < 119）没有 Promise.withResolvers，pdf.js 4.x 一打开就会报
+// 「Promise.withResolvers is not a function」。这里补一个等价实现，保证老手机也能打开 PDF。
+if (typeof Promise.withResolvers !== 'function') {
+  Promise.withResolvers = function () {
+    var resolve, reject;
+    var promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+    return { promise: promise, resolve: resolve, reject: reject };
+  };
+}
 function fail(err) {
   var msg = (err && (err.message || err)) ? String(err.message || err) : '未知错误';
   var el = document.getElementById('msg');
@@ -1548,6 +1766,195 @@ window.onunhandledrejection = function (ev) {
   var rendering = false;
   var pendingPage = null;
 
+  // ------------------------------------------------------------ 配色（深色主题自适应）
+  var themeBg = '__BG__';
+  var themeFg = '__FG__';
+  function isDarkColor(hex) {
+    try {
+      var h = String(hex || '').replace('#', '');
+      if (h.length === 3) {
+        h = h.charAt(0) + h.charAt(0) + h.charAt(1) + h.charAt(1) + h.charAt(2) + h.charAt(2);
+      }
+      var r = parseInt(h.substr(0, 2), 16) / 255;
+      var g = parseInt(h.substr(2, 2), 16) / 255;
+      var b = parseInt(h.substr(4, 2), 16) / 255;
+      return (0.299 * r + 0.587 * g + 0.114 * b) < 0.4;
+    } catch (e) { return false; }
+  }
+  function applyColors(bg, fg) {
+    try {
+      if (typeof bg === 'string' && bg) themeBg = bg;
+      if (typeof fg === 'string' && fg) themeFg = fg;
+      document.documentElement.style.background = themeBg;
+      document.body.style.background = themeBg;
+      var viewer = document.getElementById('viewer');
+      if (viewer) viewer.style.background = themeBg;
+      var msg = document.getElementById('msg');
+      if (msg) msg.style.color = themeFg;
+      var page = document.getElementById('page');
+      if (page) {
+        if (isDarkColor(themeBg)) page.classList.add('dark');
+        else page.classList.remove('dark');
+      }
+      var reflow = document.getElementById('reflow');
+      if (reflow) { reflow.style.background = themeBg; reflow.style.color = themeFg; }
+    } catch (e) {}
+  }
+  applyColors(themeBg, themeFg);
+
+  // ------------------------------------------------------------ 重排（v3.7）
+  // 把 PDF 每页的文字按行提取出来、拼成段落，再像 TXT 一样按屏重排、上下滚动。
+  var reflowMode = false;
+  var reflowPages = {};
+  var reflowBuilt = 0;
+  var reflowBuilding = false;
+
+  function appendSpace(a, b) {
+    if (!a || !b) return '';
+    var last = a.charAt(a.length - 1);
+    var first = b.charAt(0);
+    return /[A-Za-z0-9,.;:!?)]/.test(last) && /[A-Za-z0-9(]/.test(first) ? ' ' : '';
+  }
+
+  async function extractPageParagraphs(pageNumber) {
+    if (reflowPages[pageNumber]) return reflowPages[pageNumber];
+    var page = await pdf.getPage(pageNumber);
+    var content = await page.getTextContent();
+    var items = content.items || [];
+    var lines = [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it || typeof it.str !== 'string' || !it.str.trim()) continue;
+      var t = it.transform || [1, 0, 0, 1, 0, 0];
+      var x = t[4], y = t[5];
+      var size = Math.abs(t[3] || t[0] || 12);
+      var w = it.width || 0;
+      var line = null;
+      for (var k = lines.length - 1; k >= 0; k--) {
+        if (Math.abs(lines[k].y - y) <= size * 0.5) { line = lines[k]; break; }
+      }
+      if (!line) { line = { y: y, x0: x, x1: x + w, size: size, parts: [] }; lines.push(line); }
+      line.parts.push({ x: x, str: it.str });
+      line.x0 = Math.min(line.x0, x);
+      line.x1 = Math.max(line.x1, x + w);
+    }
+    lines.sort(function (a, b) { return b.y - a.y || a.x0 - b.x0; });
+    var left = Infinity, right = -Infinity;
+    for (var m = 0; m < lines.length; m++) {
+      left = Math.min(left, lines[m].x0);
+      right = Math.max(right, lines[m].x1);
+    }
+    var paras = [];
+    var cur = '';
+    var prev = null;
+    for (var n = 0; n < lines.length; n++) {
+      var ln = lines[n];
+      ln.parts.sort(function (a, b) { return a.x - b.x; });
+      var text = '';
+      for (var p = 0; p < ln.parts.length; p++) {
+        if (p > 0) text += appendSpace(text, ln.parts[p].str);
+        text += ln.parts[p].str;
+      }
+      text = text.replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      // 段首缩进、或上一行没排满 → 新起一段。
+      var indented = ln.x0 > left + ln.size * 1.2;
+      var prevShort = prev && prev.x1 < right - ln.size * 3;
+      if (!cur || indented || prevShort) {
+        if (cur) paras.push(cur);
+        cur = text;
+      } else {
+        cur += appendSpace(cur, text) + text;
+      }
+      prev = ln;
+    }
+    if (cur) paras.push(cur);
+    reflowPages[pageNumber] = paras;
+    return paras;
+  }
+
+  async function ensureReflowThrough(pageNumber) {
+    if (!pdf) return;
+    var target = Math.min(Math.max(1, pageNumber | 0), totalPages);
+    while (reflowBuilt < target) {
+      var next = reflowBuilt + 1;
+      var paras = await extractPageParagraphs(next);
+      var box = document.getElementById('reflowText');
+      if (!box) return;
+      var pageEl = document.createElement('div');
+      pageEl.setAttribute('data-page', String(next));
+      for (var i = 0; i < paras.length; i++) {
+        var p = document.createElement('p');
+        p.textContent = paras[i];
+        pageEl.appendChild(p);
+      }
+      box.appendChild(pageEl);
+      reflowBuilt = next;
+      await new Promise(function (r) { setTimeout(r, 0); });
+    }
+  }
+
+  function scrollToReflowPage(pageNumber, smooth) {
+    var box = document.getElementById('reflow');
+    var el = box ? box.querySelector('[data-page="' + pageNumber + '"]') : null;
+    if (!box || !el) return;
+    var top = el.offsetTop;
+    try { box.scrollTo({ top: top, behavior: smooth ? 'smooth' : 'auto' }); }
+    catch (e) { box.scrollTop = top; }
+  }
+
+  function onReflowScroll() {
+    if (!reflowMode) return;
+    var box = document.getElementById('reflow');
+    if (!box) return;
+    var top = box.scrollTop + 8;
+    var pages = box.querySelectorAll('[data-page]');
+    var current = currentPage;
+    for (var i = 0; i < pages.length; i++) {
+      if (pages[i].offsetTop <= top) {
+        current = parseInt(pages[i].getAttribute('data-page'), 10) || current;
+      }
+    }
+    // 快滚到底了：接着往后拼页。
+    if (box.scrollTop + box.clientHeight >= box.scrollHeight - 400 &&
+        reflowBuilt < totalPages && !reflowBuilding) {
+      reflowBuilding = true;
+      ensureReflowThrough(reflowBuilt + 1).then(function () { reflowBuilding = false; },
+        function () { reflowBuilding = false; });
+    }
+    if (current !== currentPage) {
+      currentPage = current;
+      emitProgress();
+    }
+  }
+
+  function reflowTurn(delta) {
+    var box = document.getElementById('reflow');
+    if (!box) return;
+    var el = box.querySelector('[data-page="' + currentPage + '"]');
+    if (delta > 0 && el && el.offsetTop + el.offsetHeight > box.scrollTop + box.clientHeight + 4) {
+      // 本页还没到底：先在本页里往下滚。
+      try { box.scrollBy({ top: Math.floor(box.clientHeight * 0.88), behavior: 'smooth' }); }
+      catch (e) { box.scrollTop += Math.floor(box.clientHeight * 0.88); }
+      return;
+    }
+    if (delta < 0 && el && box.scrollTop > el.offsetTop + 4) {
+      try { box.scrollBy({ top: -Math.floor(box.clientHeight * 0.88), behavior: 'smooth' }); }
+      catch (e) { box.scrollTop -= Math.floor(box.clientHeight * 0.88); }
+      return;
+    }
+    var target = Math.min(Math.max(1, currentPage + delta), totalPages);
+    if (target === currentPage) return;
+    ensureReflowThrough(target).then(function () {
+      currentPage = target;
+      scrollToReflowPage(target, true);
+      emitProgress();
+    }).catch(function () {});
+  }
+
+  var reflowBox = document.getElementById('reflow');
+  if (reflowBox) reflowBox.addEventListener('scroll', onReflowScroll, { passive: true });
+
   function emitProgress() {
     send({
       type: 'progress',
@@ -1593,10 +2000,52 @@ window.onunhandledrejection = function (ev) {
   }
 
   window.Reader = {
-    next: function () { if (pdf) renderPage(currentPage + 1); },
-    prev: function () { if (pdf) renderPage(currentPage - 1); },
-    goTo: function (page) { if (pdf) renderPage(page); },
+    next: function () { if (reflowMode) reflowTurn(1); else if (pdf) renderPage(currentPage + 1); },
+    prev: function () { if (reflowMode) reflowTurn(-1); else if (pdf) renderPage(currentPage - 1); },
+    goTo: function (page) {
+      if (reflowMode) {
+        var target = Math.min(Math.max(1, page | 0), totalPages);
+        ensureReflowThrough(target).then(function () {
+          currentPage = target;
+          scrollToReflowPage(target, false);
+          emitProgress();
+        }).catch(function () {});
+        return;
+      }
+      if (pdf) renderPage(page);
+    },
     getPage: function () { return currentPage; },
+    // 切换配色（深色主题下白底页面反色）。
+    setColors: function (bg, fg) { applyColors(bg, fg); },
+    // 开关重排：打开后把每页文字重新排成可上下滚动的正文。
+    setReflow: function (on) {
+      var box = document.getElementById('reflow');
+      var viewer = document.getElementById('viewer');
+      if (!box || !pdf) return false;
+      reflowMode = !!on;
+      if (reflowMode) {
+        if (viewer) viewer.style.display = 'none';
+        box.style.display = 'block';
+        box.style.background = themeBg;
+        box.style.color = themeFg;
+        ensureReflowThrough(currentPage).then(function () {
+          scrollToReflowPage(currentPage, false);
+        }).catch(function () {});
+      } else {
+        box.style.display = 'none';
+        if (viewer) viewer.style.display = 'flex';
+        renderPage(currentPage);
+      }
+      return true;
+    },
+    isReflow: function () { return reflowMode; },
+    // 按整本百分比跳页（进度条拖动用）。
+    goToPercent: function (p) {
+      if (!pdf || totalPages <= 0) return;
+      var clamped = Math.max(0, Math.min(1, Number(p) || 0));
+      var target = Math.round(clamped * totalPages);
+      renderPage(target < 1 ? 1 : target);
+    },
     // 听书高亮：在当前页里找关键词，用 overlay 层把它叠画成强调色。
     // 页文本要异步取，结果异步写进 window.__pdfHighlightResult（与 getText 同一套）。
     highlightParagraph: function (text, accent) {
@@ -1828,6 +2277,10 @@ window.onunhandledrejection = function (ev) {
     totalPages = pdf.numPages || 0;
     currentPage = Math.min(Math.max(1, INITIAL_PAGE), Math.max(1, totalPages));
     hideMsg();
+    if (window.__pendingColors) {
+      try { applyColors(window.__pendingColors[0], window.__pendingColors[1]); } catch (e) {}
+      window.__pendingColors = null;
+    }
     send({ type: 'ready', page: currentPage, totalPages: totalPages });
     await renderPage(currentPage);
     window.addEventListener('resize', function () { renderPage(currentPage); });

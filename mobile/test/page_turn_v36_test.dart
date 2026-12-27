@@ -535,22 +535,22 @@ void main() {
     });
 
     test('设置面板按格式置灰不可选的翻页方式', () {
-      // EPUB / PDF 只跟「无动画 / 滑动 / 淡入淡出」。
-      const Set<ReaderPageTurn> webOnly = <ReaderPageTurn>{
-        ReaderPageTurn.none,
-        ReaderPageTurn.swipe,
-        ReaderPageTurn.fade,
-      };
-      final Set<ReaderPageTurn> disabled = ReaderPageTurn.values
-          .where((ReaderPageTurn t) => !webOnly.contains(t))
-          .toSet();
-      expect(disabled.contains(ReaderPageTurn.cover), isTrue);
-      expect(disabled.contains(ReaderPageTurn.simulation), isTrue);
+      // v3.7：EPUB / PDF 只置灰「上下滚动」，覆盖 / 滑动 / 仿真 / 无动画 / 淡入淡出 都能选。
+      const Set<ReaderPageTurn> disabled = <ReaderPageTurn>{ReaderPageTurn.scroll};
       expect(disabled.contains(ReaderPageTurn.scroll), isTrue);
-      expect(disabled.contains(ReaderPageTurn.none), isFalse);
+      for (final ReaderPageTurn turn in <ReaderPageTurn>[
+        ReaderPageTurn.cover,
+        ReaderPageTurn.simulation,
+        ReaderPageTurn.swipe,
+        ReaderPageTurn.none,
+        ReaderPageTurn.fade,
+      ]) {
+        expect(disabled.contains(turn), isFalse);
+      }
     });
 
-    testWidgets('设置面板对 EPUB 置灰三项并给一行说明', (WidgetTester tester) async {
+    testWidgets('设置面板对 EPUB 只置灰「上下滚动」并给一行说明', (WidgetTester tester) async {
+      ReaderConfig? picked;
       await tester.pumpWidget(MaterialApp(
         home: Builder(builder: (BuildContext ctx) {
           return Scaffold(
@@ -560,12 +560,14 @@ void main() {
               child: Align(
                 alignment: Alignment.topCenter,
                 child: TextButton(
-                  onPressed: () => showReaderSettingsSheet(
-                    ctx,
-                    config: ReaderConfig()..pageTurn = ReaderPageTurn.cover,
-                    palette: readerPaletteById('warm'),
-                    bookFormat: 'epub',
-                  ),
+                  onPressed: () async {
+                    picked = await showReaderSettingsSheet(
+                      ctx,
+                      config: ReaderConfig()..pageTurn = ReaderPageTurn.cover,
+                      palette: readerPaletteById('warm'),
+                      bookFormat: 'epub',
+                    );
+                  },
                   child: const Text('open'),
                 ),
               ),
@@ -575,13 +577,18 @@ void main() {
       ));
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('网页排版'), findsOneWidget,
+      expect(find.textContaining('上下滚动暂不支持'), findsOneWidget,
           reason: '置灰时给一行中文说明');
-      // 置灰项点下去不生效：当前仍是「覆盖」。
-      await tester.tap(find.text('仿真'), warnIfMissed: false);
+      // v3.7：EPUB 选「仿真」要生效（以前置灰，用户选了仿真实际却滑走）。
+      await tester.ensureVisible(find.text('仿真'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('网页排版'), findsOneWidget);
+      await tester.tap(find.text('仿真'));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('保存'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(picked?.pageTurn, ReaderPageTurn.simulation);
     });
 
     testWidgets('TXT / 在线书六种方式全可选（不置灰）', (WidgetTester tester) async {

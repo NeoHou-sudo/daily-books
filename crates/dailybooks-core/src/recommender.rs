@@ -718,6 +718,17 @@ pub fn build_search_candidates(
     out
 }
 
+/// 书名里括号中的类型标签：`万有引力[无限流]` → `无限流`，`左右班子(官场小说)` → `官场小说`。
+fn bracket_type_tags(title: &str) -> Vec<String> {
+    static BRACKET_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[（(\[【]([^）)\]】]{1,20})[）)\]】]").unwrap());
+    BRACKET_RE
+        .captures_iter(title)
+        .filter_map(|cap| cap.get(1).map(|m| m.as_str().trim().to_string()))
+        .filter(|tag| !tag.is_empty())
+        .collect()
+}
+
 fn card_to_candidate(
     card: &Value,
     keyword: &str,
@@ -761,7 +772,18 @@ fn card_to_candidate(
     if key.is_empty() || excluded.contains(&key) || known_keys.contains(&key) {
         return None;
     }
-    let cat = taxonomy::primary_category(&taxonomy::category_title(&raw_title));
+    let mut cat = taxonomy::primary_category(&taxonomy::category_title(&raw_title));
+    // 主标题看不出类型时（例如「万有引力[无限流]」「左右班子(官场小说)」这种
+    // 类型写在括号里的 Z-搜索标题），再看括号里的类型标签；仍看不出就丢掉。
+    if cat == "其他" {
+        for tag in bracket_type_tags(&raw_title) {
+            let by_tag = taxonomy::primary_category(&tag);
+            if by_tag != "其他" {
+                cat = by_tag;
+                break;
+            }
+        }
+    }
     let family = taxonomy::family_of(&cat);
     if cat == "其他" || family == "other" {
         return None;
@@ -2202,15 +2224,51 @@ pub fn build_with_pool(
         &feedback_counts,
     );
 
-    // 候选池：所有候选按最终分排序，书单里的书排除在外。
+    // 候选池：书单里的书排除在外。按和书单同一套口味权重分家族取（每家族 3 倍配额），
+    // 取不满的再按总分补齐——否则豆瓣高分书会把池子占满，「换一批」换出来的还是豆瓣榜。
     let chosen_keys: HashSet<String> = chosen.iter().map(|item| item.key.clone()).collect();
-    let mut pool_source: Vec<&Candidate> = personalized.iter().chain(douban.iter()).collect();
-    pool_source.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let pool: Vec<&Candidate> = pool_source
-        .into_iter()
+    let pool_cap = want * POOL_FACTOR;
+    let mut pool_source: Vec<&Candidate> = personalized
+        .iter()
+        .chain(douban.iter())
         .filter(|item| !chosen_keys.contains(&item.key))
-        .take(want * POOL_FACTOR)
         .collect();
+    pool_source.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut pool: Vec<&Candidate> = Vec::with_capacity(pool_cap);
+    let mut used_keys: HashSet<String> = HashSet::new();
+    let pool_quota = allocate_family_quota(
+        pool_cap as i64,
+        Some(&weights),
+        &bias,
+        explore,
+        &feedback_counts,
+    );
+    let mut families: Vec<&String> = pool_quota.keys().collect();
+    families.sort_by(|a, b| family_rank(a).cmp(&family_rank(b)).then_with(|| a.cmp(b)));
+    for family in families {
+        let limit = pool_quota.get(family).copied().unwrap_or(0);
+        if limit <= 0 {
+            continue;
+        }
+        let mut taken = 0i64;
+        for item in &pool_source {
+            if pool.len() >= pool_cap || taken >= limit {
+                break;
+            }
+            if cand_family(item) == family.as_str() && used_keys.insert(item.key.clone()) {
+                pool.push(*item);
+                taken += 1;
+            }
+        }
+    }
+    for item in &pool_source {
+        if pool.len() >= pool_cap {
+            break;
+        }
+        if used_keys.insert(item.key.clone()) {
+            pool.push(*item);
+        }
+    }
 
     let base_storage = {
         let trimmed = opts.zlib_base.trim().to_string();
@@ -3833,6 +3891,38 @@ mod tests {
         assert!(known.contains("沙丘"));
         assert!(!known.contains("三体"));
         assert!(!known.contains("白夜行"));
+    }
+
+    #[test]
+    fn build_search_candidates_uses_bracket_type_tag() {
+        // v3.7：主标题分不出类型、但括号里写着类型的 Z-搜索标题，按类型标签归类，
+        // 不再整批丢掉（否则「为你推荐」里 Z-搜索的书只剩个位数）。
+        let conn = memory_conn();
+        let searcher = |_: &str| -> Vec<Value> {
+            vec![
+                json!({"title": "万有引力[无限流]", "author": "骑鲸南去", "rating": 5.0, "language": "chinese"}),
+                json!({"title": "左右班子(官场小说)（和人民的名义一样好看）", "author": "林可行", "rating": 5.0, "language": "chinese"}),
+                json!({"title": "无名", "author": "", "rating": 5.0, "language": "chinese"}),
+            ]
+        };
+        let searcher_ref: &dyn Fn(&str) -> Vec<Value> = &searcher;
+        let mut known = HashSet::new();
+        let out = build_search_candidates(
+            &conn,
+            &["无限流".to_string()],
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut known,
+            "2026-01-01",
+            true,
+            Some(searcher_ref),
+            true,
+        );
+        let titles: Vec<&str> = out.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["万有引力[无限流]", "左右班子"]);
+        assert_eq!(out[0].family, "webnovel");
+        assert_eq!(out[1].category, "男频网文");
+        assert!(!known.contains("无名"));
     }
 
     #[test]

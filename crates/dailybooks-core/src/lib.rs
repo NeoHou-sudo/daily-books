@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod config;
 pub mod epub;
 pub mod feedback;
+pub mod mobi_convert;
 pub mod model;
 pub mod ratings;
 pub mod recommender;

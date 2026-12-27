@@ -689,7 +689,7 @@ class BookshelfScreenState extends State<BookshelfScreen> {
     try {
       const XTypeGroup group = XTypeGroup(
         label: '电子书',
-        extensions: <String>['txt', 'epub', 'pdf'],
+        extensions: <String>['txt', 'epub', 'pdf', 'mobi', 'azw3', 'azw', 'prc'],
       );
       final XFile? file = await openFile(acceptedTypeGroups: <XTypeGroup>[group]);
       if (file == null || !mounted) return;

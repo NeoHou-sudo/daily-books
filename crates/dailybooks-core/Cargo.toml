@@ -17,3 +17,4 @@ urlencoding.workspace = true
 sha2.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
+mobi.workspace = true

@@ -92,6 +92,10 @@ class _HomeShellState extends State<HomeShell> {
     if (index == 0) {
       _shelfKey.currentState?.refresh();
     }
+    // 每次切到推荐页刷新一次剩余额度（搜索页就在推荐页顶部）。
+    if (index == 1) {
+      _feedKey.currentState?.refreshQuota();
+    }
   }
 
   @override

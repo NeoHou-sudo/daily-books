@@ -12,6 +12,7 @@ class TocEntry {
     required this.title,
     this.volume = false,
     this.pageIndex = -1,
+    this.locator = '',
   });
 
   /// 章节序号（TXT 分章 / 在线目录一致，从 0 开始）。
@@ -24,6 +25,9 @@ class TocEntry {
 
   /// 跳转所需页码（TXT 分页后传入；-1 表示按章节跳转）。
   final int pageIndex;
+
+  /// EPUB 目录项的跳转地址（epub.js 的 href / CFI）；其它格式为空串。
+  final String locator;
 }
 
 /// 打开目录弹层。[current] 为当前章节序号，[onSelect] 返回用户选中的章节序号。

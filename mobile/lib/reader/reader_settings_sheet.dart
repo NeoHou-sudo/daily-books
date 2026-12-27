@@ -408,16 +408,12 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
     );
   }
 
-  /// 翻页方式：TXT 与在线书六种全可选；EPUB / PDF 只跟「无动画 / 滑动 / 淡入淡出」，
-  /// 其余三项置灰并给一行说明（网页排版由 epub.js / PDF 渲染，无法折角或整页滚动）。
+  /// 翻页方式：TXT 与在线书六种全可选；EPUB / PDF 除「上下滚动」外都能选
+  /// （覆盖 / 滑动 / 仿真 / 无动画 / 淡入淡出），上下滚动置灰并给一行说明。
   Widget _pageTurnSegment() {
     final bool webBook = widget.bookFormat == 'epub' || widget.bookFormat == 'pdf';
     final Set<ReaderPageTurn> disabled = webBook
-        ? <ReaderPageTurn>{
-            ReaderPageTurn.cover,
-            ReaderPageTurn.simulation,
-            ReaderPageTurn.scroll,
-          }
+        ? <ReaderPageTurn>{ReaderPageTurn.scroll}
         : const <ReaderPageTurn>{};
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -438,7 +434,7 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text(
-              'EPUB / PDF 由网页排版，只支持无动画、滑动、淡入淡出。',
+              'EPUB / PDF 支持覆盖、滑动、仿真、无动画、淡入淡出；上下滚动暂不支持。',
               style: TextStyle(fontSize: 11, color: _muted, height: 1.4),
             ),
           ),
@@ -448,12 +444,41 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
 
   Widget _paletteRow() {
     final List<Widget> swatches = <Widget>[];
+    // 第一项「跟随系统」：手机深色主题用夜间黑，浅色主题用米黄。
+    swatches.add(Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: GestureDetector(
+        onTap: () {
+          _c.followSystem = true;
+          setState(() {});
+        },
+        child: Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: _c.followSystem ? _ink : _surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: _c.followSystem ? _ink : _line,
+              width: _c.followSystem ? 2 : 1,
+            ),
+          ),
+          child: Text(
+            '跟随系统',
+            style: TextStyle(fontSize: 12, color: _c.followSystem ? _surface : _ink),
+          ),
+        ),
+      ),
+    ));
     for (final ReaderPalette palette in readerPalettes) {
-      final bool selected = palette.id == _c.paletteId && _c.customBg.isEmpty;
+      final bool selected =
+          !_c.followSystem && palette.id == _c.paletteId && _c.customBg.isEmpty;
       swatches.add(Padding(
         padding: const EdgeInsets.only(right: 8),
         child: GestureDetector(
           onTap: () {
+            _c.followSystem = false;
             _c.customBg = '';
             _c.customFg = '';
             _c.paletteId = palette.id;
@@ -486,6 +511,7 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
     }
     swatches.add(GestureDetector(
       onTap: () {
+        _c.followSystem = false;
         _c.customBg = _hexOf(_palette.background);
         setState(() {});
       },

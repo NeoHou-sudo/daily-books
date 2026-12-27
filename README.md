@@ -5,7 +5,12 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
-**v3.6.0（2026-12-27，含 v3.5 推荐页改造）**：推荐按你的书库口味出书，首屏是男频网文；推荐页分成六个栏目
+**v3.7.0（2026-12-27）**：EPUB / PDF 翻页动画按设置真的动（仿真 = 3D 翻页，滑动 = 两页一起动，覆盖 = 新页盖上来）；
+阅读页背景默认跟随手机深浅色，深色下文字看得清、PDF 反色；EPUB 封面 / 目录 / 进度条修好；
+MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐页搜索框占满、额度变右侧悬浮条并在进入时联网刷新；
+推荐池按家族配比，类型写在括号里的书也能归类。
+
+**v3.6.0（含 v3.5 推荐页改造）**：推荐按你的书库口味出书，首屏是男频网文；推荐页分成六个栏目
 （为你推荐 / Z-Library 推荐 / 豆瓣榜单 / 全本 / 书库 / 下载记录），每栏可单独刷新；「我的 → 线上书库」实时显示 Z-Library
 个人书库并按标签、格式分类；点「加入书架」即后台下载，额度立刻减一，下载的书带真封皮；搜索框摆正；
 翻页动效真的区分开（覆盖 / 滑动 / 仿真 / 无动画 / 淡入淡出）；阅读页支持文字替换（全部书籍生效 / 仅本书生效）。
@@ -40,6 +45,39 @@
 <p align="center">
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
+
+## v3.7.0 新增（2026-12-27）：阅读器动画与深色自适应 + EPUB 修复 + MOBI/AZW3 + PDF 重排 + 推荐更准
+
+- **翻页动画跟随设置**：EPUB / PDF 以前选什么都只是滑一下。现在覆盖 / 滑动 / 仿真（3D 翻页）/ 无动画 / 淡入淡出都按设置动，设置页只置灰「上下滚动」。
+- **深色自适应**：背景默认跟随手机深浅色；运行中换背景色正文立刻跟着变；深色下书里自带的深色字被覆盖成浅色；PDF 反色。
+- **EPUB 封面 / 目录 / 进度条**：首屏封面不再裂图；目录能显示、能跳；进度条能拖。
+- **MOBI / AZW3**：导入和阅读放开 `.mobi` / `.azw3` / `.azw` / `.prc`；MOBI 6 和「MOBI 6 + KF8 双格式」打开时现场转成 EPUB；KF8 专用或 DRM 文件给中文原因。
+- **PDF 重排**：底栏「重排」按钮，把文字按段落重排成可上下滚动的正文，再点一次回到原版式。
+- **线上书库直接下载**：详情弹窗里的「下载」按钮，点了在 App 里下载并加入书架。
+- **推荐页**：搜索框占满整行；剩余额度变右侧悬浮浮条；进入推荐页 / 搜索时联网刷新额度；候选池按家族配比，括号里的类型标签也能归类。
+- **对标开源阅读**：查了官方和主流分支（`HapeLee/legado-with-MD3`，7958★）的功能清单，按清单逐项补齐；代码全部自己写，没有复制对方代码或素材。
+  详见 [`docs/ship/2026-12-27-legado-fork-research.md`](docs/ship/2026-12-27-legado-fork-research.md)。
+
+验收记录：[`docs/ship/2026-12-27-v37-evidence/`](docs/ship/2026-12-27-v37-evidence/)
+（简繁转换没做；KF8 专用 AZW3 没实测；扫描版 PDF 重排为空；只在一台模拟器上验过，明细见该目录 README）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/02-epub-cover.jpg" width="230"><br>深色下 EPUB 首屏：真封皮 + 黑底浅字</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/04-epub-toc.jpg" width="230"><br>EPUB 目录能显示</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/anim-simulation.jpg" width="230"><br>仿真翻页：页面侧立再展开</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/26-pdf-reflow.jpg" width="230"><br>PDF 重排：按段落滚动</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/37-mobi-open.jpg" width="230"><br>MOBI 打开成功</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/32-download-done.jpg" width="230"><br>线上书库直接下载并入书架</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/39-feed-search-quota.jpg" width="230"><br>搜索框占满 + 右侧悬浮额度条</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/42-feed-new-pool.jpg" width="230"><br>重新生成后的推荐书单</td>
+    <td align="center"><img src="docs/ship/2026-12-27-v37-evidence/shots/43-feed-quota-refreshed.jpg" width="230"><br>额度联网刷新：0 本变红</td>
+  </tr>
+</table>
 
 ## v3.6.0 新增（2026-12-27）：推荐像你 + 书库实时 + 下载后台化 + 翻页与文字替换
 

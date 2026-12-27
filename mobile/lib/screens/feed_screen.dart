@@ -121,7 +121,7 @@ class FeedScreen extends StatefulWidget {
   State<FeedScreen> createState() => FeedScreenState();
 }
 
-class FeedScreenState extends State<FeedScreen> {
+class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   /// 每批本数（后端上限 30）。24 让一批就够 1.5 屏以上，
   /// 翻页次数减半，也才够「预载阈值 ≈ 1.5 屏」在第一批内就触到。
   static const int _pageSize = 24;
@@ -224,13 +224,26 @@ class FeedScreenState extends State<FeedScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_onScroll);
     _loadShelvedTitles();
     _resetAndStart();
   }
 
+  /// 回到前台（或重新打开 App）时刷新一次额度。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _loadQuota();
+  }
+
+  /// 切到推荐页 / 打开 App 时由外层调用：刷新一次剩余额度。
+  void refreshQuota() {
+    _loadQuota();
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposed = true;
     _warmingRetry?.cancel();
     if (_polling) _stopSyncPolling();
@@ -347,19 +360,35 @@ class FeedScreenState extends State<FeedScreen> {
     _legacyRightHeight = 0;
   }
 
-  /// 今日下载额度（列表顶部那一行）：未登录 / 取不到时不显示。
+  /// 今日下载额度（右侧浮条）：未登录 / 取不到时不显示。
+  ///
+  /// v3.7 AC3：先读本地缓存秒出，再联网刷新一次（`zlib.quota`），
+  /// 刷新失败就保留缓存值，不影响推荐列表。
   Future<void> _loadQuota() async {
     final NativeBridge? bridge = _bridge;
     if (bridge == null) return;
     try {
       final Map<String, dynamic> res = await bridge.call('zlib.status');
-      if (!mounted) return;
-      final Object? quota = res['ok'] == true ? res['quota'] : null;
-      setState(() {
-        _quota = quota is Map ? Map<String, dynamic>.from(quota) : <String, dynamic>{};
-      });
+      if (mounted) {
+        final Object? quota = res['ok'] == true ? res['quota'] : null;
+        if (quota is Map) {
+          setState(() {
+            _quota = Map<String, dynamic>.from(quota);
+          });
+        }
+      }
     } catch (_) {
-      // 额度取不到不影响推荐列表。
+      // 缓存读不到不影响推荐列表。
+    }
+    try {
+      final Map<String, dynamic> res = await bridge.call('zlib.quota');
+      if (mounted && res['ok'] == true && res['remaining'] is num) {
+        setState(() {
+          _quota = Map<String, dynamic>.from(res);
+        });
+      }
+    } catch (_) {
+      // 没网 / 没登录：沿用缓存值。
     }
   }
 
@@ -992,18 +1021,40 @@ class FeedScreenState extends State<FeedScreen> {
     }
     if (_hasNoCards) {
       // 搜索面板出现时，空态改成顶部一行文案，避免撑爆剩余高度。
+      final Widget? quotaBar = _quotaFloatingBar();
       return Column(
         children: <Widget>[
           _searchBar(),
-          Expanded(child: _showSearchSheet ? _emptyHeadline() : _emptyState()),
+          Expanded(
+            child: Stack(
+              children: <Widget>[
+                Positioned.fill(
+                  child: _showSearchSheet ? _emptyHeadline() : _emptyState(),
+                ),
+                if (quotaBar != null)
+                  Positioned(right: 0, top: 0, child: quotaBar),
+              ],
+            ),
+          ),
           if (_showSearchSheet) _searchSheet(),
         ],
       );
     }
+    final Widget? quotaBar = _quotaFloatingBar();
     return Column(
       children: <Widget>[
         _searchBar(),
-        Expanded(child: _columnMode ? _columnScroll() : _waterfallScroll()),
+        Expanded(
+          child: Stack(
+            children: <Widget>[
+              Positioned.fill(
+                child: _columnMode ? _columnScroll() : _waterfallScroll(),
+              ),
+              if (quotaBar != null)
+                Positioned(right: 0, top: 0, child: quotaBar),
+            ],
+          ),
+        ),
         if (_showSearchSheet) _searchSheet(),
       ],
     );
@@ -1136,7 +1187,6 @@ class FeedScreenState extends State<FeedScreen> {
   /// 框体高度由内容决定（不写死 44）：文字垂直居中、提示与输入同号，
   /// 右侧按钮固定 36×36，窄屏也不会溢出框外。
   Widget _searchBar() {
-    final Widget? quota = _quotaBarInline();
     final Widget searchBox = Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
@@ -1190,39 +1240,65 @@ class FeedScreenState extends State<FeedScreen> {
         ],
       ),
     );
+    // 搜索框占满整行；剩余额度改成悬浮在右侧的浮条（见 [_quotaFloatingBar]）。
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-      child: Row(
-        children: <Widget>[
-          Expanded(child: searchBox),
-          if (quota != null) ...<Widget>[
-            const SizedBox(width: 8),
-            SizedBox(width: 150, child: quota),
-          ],
-        ],
-      ),
+      child: searchBox,
     );
   }
 
-  /// 搜索框里的额度小条（未登录时额度条不显示，搜索框仍在）。
-  Widget? _quotaBarInline() {
+  /// 剩余额度浮条：悬浮在内容区右侧，不占搜索框宽度；点一下重新读一次额度。
+  Widget? _quotaFloatingBar() {
     if (_quota.isEmpty) return null;
     final Object? remaining = _quota['remaining'];
     if (remaining is! num) return null;
     final int left = remaining.toInt();
-    final Color color = left == 0 ? kDanger : (left <= 2 ? kWarning : kMuted);
-    return Container(
-      alignment: Alignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: kCard,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: kLine),
-      ),
-      child: Text(
-        '今天还剩 $left 本',
-        style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w600),
-        textAlign: TextAlign.center,
+    final Color color = left == 0 ? kDanger : (left <= 2 ? kWarning : kInk);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const Key('feed-quota-floating'),
+          borderRadius: const BorderRadius.only(
+            topLeft: Radius.circular(14),
+            bottomLeft: Radius.circular(14),
+          ),
+          onTap: _loadQuota,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(10, 7, 12, 7),
+            decoration: BoxDecoration(
+              color: kCard.withOpacity(0.94),
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(14),
+                bottomLeft: Radius.circular(14),
+              ),
+              border: Border.all(color: kLine),
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.08),
+                  blurRadius: 8,
+                  offset: const Offset(-1, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.download_rounded, size: 14, color: color),
+                const SizedBox(width: 4),
+                Text(
+                  '还剩 $left 本',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: color,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1240,6 +1316,9 @@ class FeedScreenState extends State<FeedScreen> {
       _snack('请先登录 Z-Library，再在推荐页搜索下载');
       return;
     }
+    // 每次进入搜索页（发搜索）先刷新一次额度。
+    await _loadQuota();
+    if (!mounted) return;
     setState(() {
       _searching = true;
       _searchDone = false;

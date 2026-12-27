@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../api/api_client.dart';
 import '../api/gateway.dart';
@@ -8,6 +7,7 @@ import '../api/models.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/book_card.dart';
+import '../widgets/download_wait.dart';
 import '../widgets/tag_chip.dart';
 
 /// 线上书库目录：横向标签筛选 + 搜索 + 下拉刷新 + 分页。
@@ -318,66 +318,153 @@ class _CatalogScreenState extends State<CatalogScreen> {
   }
 
   Future<void> _showDetail(CatalogBook book) async {
+    final NativeBridge? bridge = widget.bridge;
+    final bool canDownload = bridge != null && bridge.available;
+    String progress = '';
+    bool downloading = false;
     await showDialog<void>(
       context: context,
       builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          title: Text(book.title.isEmpty ? '未命名' : book.title),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                _detailRow('作者', book.author.isEmpty ? '佚名' : book.author),
-                if (book.category.isNotEmpty)
-                  _detailRow('分类', book.category),
-                if (book.year.isNotEmpty) _detailRow('年份', book.year),
-                if (book.publisher.isNotEmpty)
-                  _detailRow('出版社', book.publisher),
-                if (book.language.isNotEmpty)
-                  _detailRow('语言', book.language),
-                if (book.fileExt.isNotEmpty)
-                  _detailRow('格式', book.fileExt.toUpperCase()),
-                if (book.filesize.isNotEmpty)
-                  _detailRow('大小', book.filesize),
-                if (book.rating != null)
-                  _detailRow('评分', book.rating!.toStringAsFixed(1)),
+        return StatefulBuilder(
+          builder: (BuildContext ctx, StateSetter setLocal) {
+            return AlertDialog(
+              title: Text(book.title.isEmpty ? '未命名' : book.title),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    _detailRow('作者', book.author.isEmpty ? '佚名' : book.author),
+                    if (book.category.isNotEmpty)
+                      _detailRow('分类', book.category),
+                    if (book.year.isNotEmpty) _detailRow('年份', book.year),
+                    if (book.publisher.isNotEmpty)
+                      _detailRow('出版社', book.publisher),
+                    if (book.language.isNotEmpty)
+                      _detailRow('语言', book.language),
+                    if (book.fileExt.isNotEmpty)
+                      _detailRow('格式', book.fileExt.toUpperCase()),
+                    if (book.filesize.isNotEmpty)
+                      _detailRow('大小', book.filesize),
+                    if (book.rating != null)
+                      _detailRow('评分', book.rating!.toStringAsFixed(1)),
+                    if (progress.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          progress,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: kInk,
+                            height: 1.4,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('关闭'),
+                ),
                 if (book.zlibUrl.isNotEmpty)
-                  _detailRow('Z-Library', book.zlibUrl),
+                  TextButton(
+                    onPressed: () async {
+                      await Clipboard.setData(
+                        ClipboardData(text: book.zlibUrl),
+                      );
+                      if (!dialogContext.mounted) return;
+                      Navigator.of(dialogContext).pop();
+                      if (!mounted) return;
+                      _showSnack('链接已复制');
+                    },
+                    child: const Text('复制链接'),
+                  ),
+                if (canDownload)
+                  FilledButton(
+                    onPressed: downloading
+                        ? null
+                        : () async {
+                            final String title = book.title.trim();
+                            if (title.isEmpty) return;
+                            setLocal(() {
+                              downloading = true;
+                              progress = '正在下载《$title》…';
+                            });
+                            try {
+                              // 与推荐页搜索结果的「下载」走同一套：后台下载 + 成功后自动进书架。
+                              final Map<String, dynamic> res = await bridge.call(
+                                'download.run',
+                                <String, dynamic>{
+                                  'items': <Map<String, dynamic>>[
+                                    <String, dynamic>{
+                                      'title': title,
+                                      'author': book.author.trim(),
+                                      'cover': '',
+                                      'format': book.fileExt.trim(),
+                                    },
+                                  ],
+                                  'auto_shelve': true,
+                                  'status': 'want',
+                                },
+                              );
+                              if (!ctx.mounted) return;
+                              if (res['ok'] != true) {
+                                setLocal(() {
+                                  downloading = false;
+                                  progress = '下载失败：${res['error'] ?? '未知错误'}';
+                                });
+                                return;
+                              }
+                              final String jobId = '${res['job_id'] ?? ''}';
+                              if (jobId.isEmpty) {
+                                setLocal(() {
+                                  downloading = false;
+                                  progress = '下载失败：引擎没有返回下载任务号';
+                                });
+                                return;
+                              }
+                              final DownloadPoll poll = await waitDownload(
+                                bridge,
+                                jobId: jobId,
+                                title: title,
+                                onTick: (String message) {
+                                  if (ctx.mounted) setLocal(() => progress = message);
+                                },
+                                isCancelled: () => !ctx.mounted,
+                              );
+                              if (!ctx.mounted || poll.state == 'cancelled') return;
+                              if (poll.state == 'done' && poll.ok) {
+                                setLocal(() {
+                                  downloading = false;
+                                  progress = '已下载并加入书架：《$title》';
+                                });
+                                if (mounted) _showSnack('已下载并加入书架：$title');
+                              } else {
+                                final String why = poll.state == 'timeout'
+                                    ? '下载超时，可稍后在 Z-Library 页查看'
+                                    : '${poll.error ?? '下载失败'}';
+                                setLocal(() {
+                                  downloading = false;
+                                  progress = '下载失败：$why';
+                                });
+                              }
+                            } catch (e) {
+                              if (ctx.mounted) {
+                                setLocal(() {
+                                  downloading = false;
+                                  progress = '下载出错：$e';
+                                });
+                              }
+                            }
+                          },
+                    child: Text(downloading ? '下载中…' : '下载'),
+                  ),
               ],
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('关闭'),
-            ),
-            if (book.zlibUrl.isNotEmpty)
-              TextButton(
-                onPressed: () async {
-                  final Uri? uri = Uri.tryParse(book.zlibUrl);
-                  if (uri != null) {
-                    try {
-                      await launchUrl(uri, mode: LaunchMode.externalApplication);
-                    } catch (_) {}
-                  }
-                },
-                child: const Text('打开下载页'),
-              ),
-            if (book.zlibUrl.isNotEmpty)
-              TextButton(
-                onPressed: () async {
-                  await Clipboard.setData(
-                    ClipboardData(text: book.zlibUrl),
-                  );
-                  if (!dialogContext.mounted) return;
-                  Navigator.of(dialogContext).pop();
-                  if (!mounted) return;
-                  _showSnack('链接已复制');
-                },
-                child: const Text('复制链接'),
-              ),
-          ],
+            );
+          },
         );
       },
     );

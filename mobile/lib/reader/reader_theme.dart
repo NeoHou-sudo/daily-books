@@ -580,6 +580,7 @@ class ReaderConfig {
     this.pageTurn = ReaderPageTurn.cover,
     this.fontId = 'serif',
     this.paletteId = 'warm',
+    this.followSystem = true,
     this.fontSize = 18,
     this.lineHeight = 1.8,
     this.paragraphSpacing = 10,
@@ -612,6 +613,10 @@ class ReaderConfig {
   ReaderPageTurn pageTurn;
   String fontId;
   String paletteId;
+
+  /// 背景色跟随手机深浅色：手机是深色主题时自动用「夜间黑」，浅色主题时用「米黄」。
+  /// 用户在设置里手动选了某个背景色就关掉它（[paletteId] 生效）。
+  bool followSystem;
   double fontSize;
   double lineHeight;
   double paragraphSpacing;
@@ -674,6 +679,7 @@ class ReaderConfig {
     config.pageTurn = ReaderPageTurn.byId(prefs.getString(kPageTurn));
     config.fontId = prefs.getString(kFontId) ?? config.fontId;
     config.paletteId = prefs.getString(kPaletteId) ?? config.paletteId;
+    config.followSystem = prefs.getBool(kFollowSystem) ?? config.followSystem;
     config.fontSize = clampD(_prefsGetDouble(prefs, kFontSize, config.fontSize), minFontSize,
         maxFontSize);
     config.lineHeight = clampD(_prefsGetDouble(prefs, kLineHeight, config.lineHeight),
@@ -728,6 +734,7 @@ class ReaderConfig {
       kPageTurn: pageTurn.id,
       kFontId: fontId,
       kPaletteId: paletteId,
+      kFollowSystem: followSystem,
       kFontSize: fontSize,
       kLineHeight: lineHeight,
       kParagraphSpacing: paragraphSpacing,
@@ -789,6 +796,7 @@ abstract final class ReaderPrefsKeys {
   static const String kPageTurn = 'reader_page_turn';
   static const String kFontId = 'reader_font_id';
   static const String kPaletteId = 'reader_palette_id';
+  static const String kFollowSystem = 'reader_follow_system';
   static const String kFontSize = 'reader_font_size_pref';
   static const String kLineHeight = 'reader_line_height_pref';
   static const String kParagraphSpacing = 'reader_paragraph_spacing';
@@ -818,6 +826,7 @@ abstract final class ReaderPrefsKeys {
 const String kPageTurn = ReaderPrefsKeys.kPageTurn;
 const String kFontId = ReaderPrefsKeys.kFontId;
 const String kPaletteId = ReaderPrefsKeys.kPaletteId;
+const String kFollowSystem = ReaderPrefsKeys.kFollowSystem;
 const String kFontSize = ReaderPrefsKeys.kFontSize;
 const String kLineHeight = ReaderPrefsKeys.kLineHeight;
 const String kParagraphSpacing = ReaderPrefsKeys.kParagraphSpacing;

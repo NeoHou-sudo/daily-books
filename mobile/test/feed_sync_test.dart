@@ -1,5 +1,6 @@
 import 'package:daily_books/rust/native_bridge.dart';
 import 'package:daily_books/screens/feed_screen.dart';
+import 'package:daily_books/theme/app_theme.dart' show kWarning;
 import 'package:daily_books/widgets/feed_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/material.dart' show debugPrint;
@@ -13,6 +14,7 @@ class _FakeBridge extends NativeBridge {
   _FakeBridge({
     this.phase = 'today',
     this.quota,
+    this.freshQuota,
     this.syncAgeSecs,
     this.syncAttemptAgeSecs,
     this.syncing = false,
@@ -26,6 +28,8 @@ class _FakeBridge extends NativeBridge {
 
   final String phase;
   final Object? quota;
+  /// `zlib.quota`（联网刷新）返回的新额度；null 表示刷新失败。
+  final Map<String, dynamic>? freshQuota;
   final Object? syncAgeSecs;
   final Object? syncAttemptAgeSecs;
   final bool syncing;
@@ -50,6 +54,12 @@ class _FakeBridge extends NativeBridge {
         return <String, dynamic>{'ok': true, 'items': <Object?>[]};
       case 'zlib.status':
         return <String, dynamic>{'ok': true, 'configured': quota != null, 'quota': quota};
+      case 'zlib.quota':
+        final Map<String, dynamic>? fresh = freshQuota;
+        if (fresh == null) {
+          return <String, dynamic>{'ok': false, 'error': '没网'};
+        }
+        return <String, dynamic>{'ok': true, ...fresh};
       case 'zlib.sync_status':
         if (neverSynced) {
           return <String, dynamic>{'ok': false, 'error': '方法不存在'};
@@ -156,7 +166,7 @@ void main() {
     expect(find.text('按书库种子算的新书'), findsOneWidget);
   });
 
-  testWidgets('额度条：剩 2 本给提醒，剩 0 本用危险色', (WidgetTester tester) async {
+  testWidgets('额度浮条：剩 2 本给提醒，剩 0 本用危险色', (WidgetTester tester) async {
     final _FakeBridge two = _FakeBridge(
       syncAgeSecs: 10,
       syncAttemptAgeSecs: 10,
@@ -164,11 +174,13 @@ void main() {
     );
     await tester.pumpWidget(_app(FeedScreen(bridge: two)));
     await tester.pumpAndSettle();
-    expect(find.text('今天还剩 2 本'), findsOneWidget);
-
+    // v3.7：剩余额度改成悬浮在右侧的浮条，不再占搜索框旁边的一行。
+    expect(find.byKey(const Key('feed-quota-floating')), findsOneWidget);
+    expect(find.text('还剩 2 本'), findsOneWidget);
+    expect(tester.widget<Text>(find.text('还剩 2 本')).style!.color, kWarning);
   });
 
-  testWidgets('额度条：剩 0 本用危险色', (WidgetTester tester) async {
+  testWidgets('额度浮条：剩 0 本用危险色', (WidgetTester tester) async {
     final _FakeBridge none = _FakeBridge(
       syncAgeSecs: 10,
       syncAttemptAgeSecs: 10,
@@ -176,12 +188,34 @@ void main() {
     );
     await tester.pumpWidget(_app(FeedScreen(bridge: none)));
     await tester.pumpAndSettle();
-    expect(find.text('今天还剩 0 本'), findsOneWidget);
-    final Color used = tester
-        .widget<Text>(find.text('今天还剩 0 本'))
-        .style!
-        .color!;
+    expect(find.text('还剩 0 本'), findsOneWidget);
+    final Color used = tester.widget<Text>(find.text('还剩 0 本')).style!.color!;
     expect(used, const Color(0xFFB3261E));
+  });
+
+  testWidgets('进入推荐页会联网刷新额度，浮条显示刷新后的数字', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      quota: <String, dynamic>{'used': 6, 'limit': 10, 'remaining': 4},
+      freshQuota: <String, dynamic>{'used': 7, 'limit': 10, 'remaining': 3},
+    );
+    await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+    expect(bridge.calls, contains('zlib.quota'));
+    expect(find.text('还剩 3 本'), findsOneWidget);
+  });
+
+  testWidgets('联网刷新失败时保留本地缓存的额度', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      quota: <String, dynamic>{'used': 6, 'limit': 10, 'remaining': 4},
+    );
+    await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+    expect(bridge.calls, contains('zlib.quota'));
+    expect(find.text('还剩 4 本'), findsOneWidget);
   });
 
   testWidgets('空状态：按同步与否给不同文案与按钮', (WidgetTester tester) async {

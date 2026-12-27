@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.6.0"
+version = "3.7.0"
 edition = "2021"
 license = "MIT"
 authors = ["NeoHou"]
@@ -43,6 +43,7 @@ chardetng = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 tempfile = "3"
+mobi = "0.8"
 
 [profile.dev]
 debug = 0

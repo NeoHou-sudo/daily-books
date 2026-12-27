@@ -78,7 +78,8 @@ class ReaderScreen extends StatefulWidget {
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
 
-class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver {
+class _ReaderScreenState extends State<ReaderScreen>
+    with WidgetsBindingObserver, TickerProviderStateMixin {
   // ---------------------------------------------------------------- 模式 / 基础
 
   bool _isOnline = false;
@@ -270,15 +271,32 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       // 不能顺带把横向滑动翻页禁掉。
       _config.pageTurn.usesScroll;
 
+  /// 手机当前是否为深色主题（「跟随系统」用）。
+  bool get _systemDark =>
+      WidgetsBinding.instance.platformDispatcher.platformBrightness == Brightness.dark;
+
+  /// 实际生效的背景色：开了「跟随系统」时，深色手机用夜间黑、浅色手机用米黄。
+  String get _effectivePaletteId {
+    if (_config.followSystem) return _systemDark ? 'dark' : 'warm';
+    return _config.paletteId;
+  }
+
   ReaderPalette get _palette {
+    final String paletteId = _effectivePaletteId;
     if (_config.useCustomBackground) {
       final Color? custom = parseHexColor(_config.customBg);
       if (custom != null) {
-        final ReaderPalette base = readerPaletteById(_config.paletteId);
+        final ReaderPalette base = readerPaletteById(paletteId);
         return base.copyWithBackground(custom);
       }
     }
-    return readerPaletteById(_config.paletteId);
+    return readerPaletteById(paletteId);
+  }
+
+  /// 当前文字色（含自定义文字色）的 `#RRGGBB`，给 EPUB / PDF 网页用。
+  String get _foregroundHex {
+    final int value = _foreground.value & 0xFFFFFF;
+    return '#${value.toRadixString(16).padLeft(6, '0')}';
   }
 
   Color get _foreground {
@@ -384,6 +402,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_onScroll);
     _keyboardListener.add(_onKeyEvent);
+    _webTurnController = AnimationController(
+      vsync: this,
+      duration: _webTransitionDuration,
+    )..addListener(_onWebTurnTick);
     _clockNow = DateTime.now();
     // 听书状态（当前段 / 进度 / 定时剩余）变化时重绘正文（高亮跟着走）。
     // 直接监听 TtsService 的 notifyListeners，不再靠定时 setState。
@@ -425,6 +447,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _sleepTickTimer = null;
     _progressTimer?.cancel();
     _settingsTimer?.cancel();
+    _webTurnController?.dispose();
+    _webTurnController = null;
     TtsService.instance.setChapterHandlers(onNext: null, onPrev: null);
     _flushBeforeClose();
     unawaited(_endSession());
@@ -436,6 +460,16 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     }
     _pageFocusNodes.clear();
     super.dispose();
+  }
+
+  @override
+  /// 手机切换深浅色主题：开了「跟随系统」时阅读页立刻换配色。
+  @override
+  void didChangePlatformBrightness() {
+    if (_disposed || !_config.followSystem) return;
+    if (!mounted) return;
+    setState(() {});
+    _applySystemUi();
   }
 
   @override
@@ -665,6 +699,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _pendingAnchor = null;
     _epubLocation = null;
     _pdfLocation = null;
+    _pdfReflow = false;
     _error = '';
 
     if (_filePath.isEmpty) {
@@ -674,11 +709,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       });
       return;
     }
-    if (_format != 'txt' && _format != 'epub' && _format != 'pdf') {
+    if (!const <String>{'txt', 'epub', 'pdf', 'mobi', 'azw3', 'azw', 'prc'}.contains(_format)) {
       final String label = _format.isEmpty ? '未知' : '.$_format';
       setState(() {
         _loading = false;
-        _error = '暂不支持 $label 格式（当前支持 TXT / EPUB / PDF）。';
+        _error = '暂不支持 $label 格式（当前支持 TXT / EPUB / PDF / MOBI / AZW3）。';
       });
       return;
     }
@@ -1344,6 +1379,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         config.marginTop != _config.marginTop ||
         config.marginBottom != _config.marginBottom;
     _config = config;
+    _webTurnController?.duration = _webTransitionDuration;
     // 保持引擎侧的三项同步，避免设置页 / 其它入口读到旧值。
     _queueSettings(<String, dynamic>{
       'reader_theme': config.paletteId,
@@ -1402,10 +1438,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           overlays: SystemUiOverlay.values));
       SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
-        statusBarIconBrightness: _config.paletteId == 'dark' ||
-                _config.paletteId == 'pure_black'
-            ? Brightness.light
-            : Brightness.dark,
+        statusBarIconBrightness: _palette.isDark ? Brightness.light : Brightness.dark,
       ));
     }
   }
@@ -1440,6 +1473,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         pageTurn: _config.pageTurn,
         fontId: _config.fontId,
         paletteId: _config.paletteId,
+        followSystem: _config.followSystem,
         fontSize: _config.fontSize,
         lineHeight: _config.lineHeight,
         paragraphSpacing: _config.paragraphSpacing,
@@ -1537,6 +1571,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           title: await _applyRules(entry.title, isTitle: true),
           volume: entry.volume,
           pageIndex: entry.pageIndex,
+          locator: entry.locator,
         ));
       }
       if (!mounted) return;
@@ -1561,6 +1596,19 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (picked == null || !mounted) return;
     if (_isOnline) {
       await _goChapter(picked - _chapterIndex);
+    } else if (_isLocalEpub) {
+      // EPUB：按目录项的章节地址跳过去（v3.7）。
+      final EpubReaderViewState? state = _epubKey.currentState;
+      String locator = '';
+      for (final TocEntry entry in entries) {
+        if (entry.index == picked) {
+          locator = entry.locator;
+          break;
+        }
+      }
+      if (state != null && locator.isNotEmpty) {
+        unawaited(state.goToCfi(locator));
+      }
     } else if (_isLocalTxt) {
       final TxtPaginator? p = _paginator;
       if (p == null || p.pageCount == 0) return;
@@ -1774,6 +1822,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           _scrollController.animateTo((_pendingScrollPercent * max).clamp(0.0, max),
               duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
         });
+      }
+    } else if (_isLocalEpub) {
+      // EPUB：按整本百分比换算 CFI 跳转（定位表还没生成时按章节估算）。
+      final EpubReaderViewState? state = _epubKey.currentState;
+      if (state != null) {
+        unawaited(state.goToPercent(percent.clamp(0.0, 1.0).toDouble()));
+      }
+    } else if (_isLocalPdf) {
+      // PDF：按整本百分比换算页码跳转。
+      final PdfReaderViewState? state = _pdfKey.currentState;
+      if (state != null) {
+        unawaited(state.goToPercent(percent.clamp(0.0, 1.0).toDouble()));
       }
     }
     _scheduleProgress(_currentProgressParams());
@@ -2389,8 +2449,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (_disposed) return;
     if (mounted) setState(() {
       _epubLocation = loc;
-      // 网页翻页完成回调：过渡层到此结束。
-      _webTransitioning = false;
+      // 网页已经翻到新页（动画的结束由 _webTurn 自己收尾）。
       _pageTurnDone = true;
     });
     _scheduleProgress(_currentProgressParams());
@@ -2400,7 +2459,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (_disposed) return;
     if (mounted) setState(() {
       _pdfLocation = loc;
-      _webTransitioning = false;
       _pageTurnDone = true;
     });
     _scheduleProgress(_currentProgressParams());
@@ -3175,7 +3233,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 initialCfi: _epubInitialCfi,
                 onProgress: _onEpubProgress,
                 backgroundColorHex: _palette.hexBackground,
-                foregroundColorHex: _palette.hexForeground,
+                foregroundColorHex: _foregroundHex,
                 fontSize: _config.fontSize,
                 lineHeight: _config.lineHeight,
                 // 首屏就带上当前规则；规则变更走 setReplaceRules 下发，不重建 WebView。
@@ -3209,7 +3267,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 initialPage: _pdfInitialPage,
                 onProgress: _onPdfProgress,
                 backgroundColorHex: _palette.hexBackground,
-                foregroundColorHex: _palette.hexForeground,
+                foregroundColorHex: _foregroundHex,
               ),
             ),
           ),
@@ -3260,28 +3318,77 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     await state.setReplaceRules(_replaceRules.encodeJson(), bookKey: _replaceBookKey);
   }
 
-  /// EPUB / PDF 翻页（按钮与滑动都走这里）：先播过渡再触发翻页，
-  /// 网页翻页完成后由进度回调（[EpubReaderView] / [PdfReaderView] 的 `onProgress`）
-  /// 收尾，见 [_onEpubProgress] / [_onPdfProgress]。
+  /// EPUB / PDF 翻页（按钮与滑动都走这里）。动画按设置里的「翻页方式」播：
+  /// 无动画 = 立刻翻；淡入淡出 = 淡出 → 翻页 → 淡入；覆盖 = 新页从一侧盖上来；
+  /// 滑动 = 旧页滑走、新页从另一侧滑入；仿真 = 3D 翻页（旧页折过去、新页展开）。
   Future<void> _webNextPage() => _webTurn(1);
 
   Future<void> _webPrevPage() => _webTurn(-1);
 
   Future<void> _webTurn(int delta) async {
-    final Duration transition = _webTransitionDuration;
-    setState(() => _webTransitioning = true);
-    // 过渡层用 AnimatedOpacity / AnimatedSlide 按 _webTransitioning 驱动（见 _buildEpubReader）。
-    if (_isLocalEpub) {
-      unawaited(_epubKey.currentState?.turnPage(delta));
-    } else {
-      unawaited(_pdfKey.currentState?.turnPage(delta));
+    final ReaderPageTurn mode = _config.pageTurn;
+    final AnimationController? controller = _webTurnController;
+    if (mode == ReaderPageTurn.none ||
+        mode == ReaderPageTurn.scroll ||
+        controller == null ||
+        (_isLocalPdf && _pdfReflow)) {
+      // 无动画（或动画控制器没建好、PDF 重排时是滚动翻页）：直接翻。
+      _doWebTurn(delta);
+      return;
     }
-    // 网页翻页完成回调会再结束过渡；这里给一个兜底，避免回调没回来时一直卡住。
-    await Future<void>.delayed(transition);
-    if (mounted) setState(() => _webTransitioning = false);
+    if (controller.isAnimating) return;
+    _webTurnDelta = delta;
+    _webTurnMode = mode;
+    _webTurnSwapped = false;
+    _pageTurnDone = false;
+    setState(() => _webTransitioning = true);
+    try {
+      await controller.forward(from: 0).orCancel;
+    } catch (_) {
+      // 动画被打断（例如页面被关掉）：没翻过的话补翻一次。
+      if (!_webTurnSwapped) _doWebTurn(delta);
+    }
+    if (mounted) {
+      setState(() => _webTransitioning = false);
+    }
+  }
+
+  /// 真正让网页翻页（在动画中点调用，此时旧页已经转走 / 滑走）。
+  void _doWebTurn(int delta) {
+    if (_isLocalEpub) {
+      final EpubReaderViewState? state = _epubKey.currentState;
+      if (state != null) unawaited(state.turnPage(delta));
+    } else {
+      final PdfReaderViewState? state = _pdfKey.currentState;
+      if (state != null) unawaited(state.turnPage(delta));
+    }
+  }
+
+  void _onWebTurnTick() {
+    final AnimationController? controller = _webTurnController;
+    if (controller == null) return;
+    if (!_webTurnSwapped && controller.value >= 0.5) {
+      _webTurnSwapped = true;
+      _doWebTurn(_webTurnDelta);
+    }
+    if (mounted) setState(() {});
+  }
+
+  /// PDF「重排」是否打开（v3.7）：把每页文字重新排成可上下滚动的正文。
+  bool _pdfReflow = false;
+
+  void _togglePdfReflow() {
+    if (!_isLocalPdf) return;
+    setState(() => _pdfReflow = !_pdfReflow);
+    final PdfReaderViewState? state = _pdfKey.currentState;
+    if (state != null) unawaited(state.setReflow(_pdfReflow));
   }
 
   bool _webTransitioning = false;
+  AnimationController? _webTurnController;
+  int _webTurnDelta = 1;
+  bool _webTurnSwapped = false;
+  ReaderPageTurn _webTurnMode = ReaderPageTurn.cover;
 
   /// EPUB / PDF 的过渡时长：读设置里的「动画时长」，设置缺失时保留 200ms 兜底。
   Duration get _webTransitionDuration {
@@ -3290,21 +3397,109 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     return Duration(milliseconds: milliseconds);
   }
 
-  /// EPUB / PDF 的过渡层：翻页时先淡入 + 轻微滑动，
-  /// 翻页按钮与滑动都走这一层；网页翻页完成回调后再结束动画。
+  /// EPUB / PDF 的过渡层：按「翻页方式」给 WebView 套不同的动画。
+  ///
+  /// 动画分上下两半：上半程旧页离开，中点（t = 0.5）真正翻页，下半程新页进场。
   Widget _webTransitionLayer(Widget child) {
-    final bool active = _webTransitioning;
-    final Duration duration = _webTransitionDuration;
-    return AnimatedSlide(
-      duration: duration,
-      curve: Curves.easeOutCubic,
-      offset: active ? const Offset(0.16, 0) : Offset.zero,
-      child: AnimatedOpacity(
-        duration: duration,
-        curve: Curves.easeOut,
-        opacity: active ? 0.35 : 1.0,
-        child: child,
-      ),
+    final AnimationController? controller = _webTurnController;
+    if (controller == null || !_webTransitioning) return child;
+    return AnimatedBuilder(
+      animation: controller,
+      child: child,
+      builder: (BuildContext context, Widget? animatedChild) {
+        final Widget page = animatedChild ?? const SizedBox.shrink();
+        final double t = controller.value;
+        // 每半程的进度 0..1。
+        final double phase = t < 0.5 ? t * 2 : (t - 0.5) * 2;
+        // 往后翻：新页从右侧来；往前翻：新页从左侧来。
+        final double dir = _webTurnDelta >= 0 ? 1 : -1;
+        switch (_webTurnMode) {
+          case ReaderPageTurn.fade:
+            // 淡出 → 翻页 → 淡入。
+            final double opacity = t < 0.5 ? 1 - phase : phase;
+            return Opacity(opacity: opacity.clamp(0.0, 1.0), child: page);
+          case ReaderPageTurn.cover:
+            // 覆盖：上半程旧页不动，下半程新页从一侧盖上来（带一条投影）。
+            final double dx = t < 0.5
+                ? 0.0
+                : (1 - Curves.easeOutCubic.transform(phase)) * dir;
+            return ClipRect(child: _slidePage(page, dx, shadowSide: t >= 0.5 ? -dir.toInt() : 0));
+          case ReaderPageTurn.swipe:
+            // 滑动：上半程旧页滑走，下半程新页从另一侧滑入。
+            final double dx = t < 0.5
+                ? -Curves.easeInCubic.transform(phase) * dir
+                : (1 - Curves.easeOutCubic.transform(phase)) * dir;
+            return ClipRect(child: _slidePage(page, dx));
+          case ReaderPageTurn.simulation:
+          case ReaderPageTurn.scroll:
+            // 仿真：3D 翻页，绕书脊折过去再展开。
+            final double angle = (math.pi / 2) * (t < 0.5 ? phase : 1 - phase);
+            return _flipPage(page, angle: angle, forward: dir > 0);
+          case ReaderPageTurn.none:
+            return page;
+        }
+      },
+    );
+  }
+
+  /// 平移一页（[dx] 为屏幕宽度的倍数）；[shadowSide] 为 -1 时在左边缘加投影、1 时在右边缘。
+  Widget _slidePage(Widget page, double dx, {int shadowSide = 0}) {
+    final Widget moved = FractionalTranslation(
+      translation: Offset(dx, 0),
+      child: page,
+    );
+    if (shadowSide == 0) return moved;
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        moved,
+        Positioned(
+          left: shadowSide < 0 ? 0 : null,
+          right: shadowSide > 0 ? 0 : null,
+          top: 0,
+          bottom: 0,
+          width: 28,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: shadowSide < 0 ? Alignment.centerLeft : Alignment.centerRight,
+                  end: shadowSide < 0 ? Alignment.centerRight : Alignment.centerLeft,
+                  colors: <Color>[Colors.black.withOpacity(0.28), Colors.transparent],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 3D 翻页：绕书脊（往后翻是左边缘、往前翻是右边缘）折过去再展开，越接近侧立越暗。
+  Widget _flipPage(Widget page, {required double angle, required bool forward}) {
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double width = constraints.maxWidth.isFinite ? constraints.maxWidth : 1;
+        final double originX = forward ? 0 : width;
+        final double signed = forward ? -angle : angle;
+        final Matrix4 matrix = Matrix4.identity()
+          ..setEntry(3, 2, 0.0015)
+          ..translate(originX, 0.0)
+          ..rotateY(signed)
+          ..translate(-originX, 0.0);
+        final double shade = 0.3 * (angle / (math.pi / 2)).clamp(0.0, 1.0);
+        return ClipRect(
+          child: Transform(
+            alignment: Alignment.topLeft,
+            transform: matrix,
+            child: DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(color: Colors.black.withOpacity(shade)),
+              child: page,
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -3414,6 +3609,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final List<_ToolButton> tools = <_ToolButton>[
       _ToolButton(Icons.list_alt, '目录', _openToc),
       _ToolButton(Icons.track_changes, '进度', _openProgress),
+      if (_isLocalPdf)
+        _ToolButton(
+          _pdfReflow ? Icons.article : Icons.reorder,
+          '重排',
+          _togglePdfReflow,
+        ),
       _ToolButton(Icons.headphones, '听书', () => _openTtsPanel()),
       _ToolButton(
         Icons.nights_stay,
@@ -3421,6 +3622,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         () {
           final bool dark = _palette.isDark;
           unawaited(_applyConfig(_config
+            ..followSystem = false
             ..paletteId = dark ? 'warm' : 'dark'
             ..customBg = ''));
         },
