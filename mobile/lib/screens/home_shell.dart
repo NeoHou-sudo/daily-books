@@ -46,7 +46,11 @@ class _HomeShellState extends State<HomeShell> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (BuildContext context) =>
-            CatalogScreen(client: widget.client, onSessionLost: () {}),
+            CatalogScreen(
+              client: widget.client,
+              bridge: widget.bridge,
+              onSessionLost: () {},
+            ),
       ),
     );
   }

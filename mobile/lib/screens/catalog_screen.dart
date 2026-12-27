@@ -5,20 +5,37 @@ import 'package:url_launcher/url_launcher.dart';
 import '../api/api_client.dart';
 import '../api/gateway.dart';
 import '../api/models.dart';
+import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/book_card.dart';
 import '../widgets/tag_chip.dart';
 
-/// 线上书库目录：横向标签筛选 + 搜索 + 分页。
+/// 线上书库目录：横向标签筛选 + 搜索 + 下拉刷新 + 分页。
+///
+/// 数据优先来自 Rust 引擎同步来的真实 Z-Library 书库（`catalog.tags` /
+/// `catalog.search`）；进页面先显示上次同步的结果，再按同步状态后台刷新一次。
 class CatalogScreen extends StatefulWidget {
   const CatalogScreen({
     super.key,
     required this.client,
     required this.onSessionLost,
+    this.bridge,
   });
 
   final BooksGateway client;
   final VoidCallback onSessionLost;
+  final NativeBridge? bridge;
+
+  /// 空态文案：书库为空时提示先登录 Z-Library 再下拉刷新。
+  ///
+  /// 未登录（或引擎取不到 Z-Library 状态）时额外点明「先登录」这一步。
+  static String emptyHint({required bool loggedIn}) {
+    if (!loggedIn) {
+      return '还没有同步到你的 Z-Library 书库：请先在『我的 → Z-Library』登录，'
+          '然后下拉刷新。';
+    }
+    return '还没有匹配的书：请确认已在『我的 → Z-Library』登录，然后下拉刷新。';
+  }
 
   @override
   State<CatalogScreen> createState() => _CatalogScreenState();
@@ -27,6 +44,12 @@ class CatalogScreen extends StatefulWidget {
 class _CatalogScreenState extends State<CatalogScreen> {
   static const int _pageSize = 24;
   static const String _allTag = '全部';
+
+  /// 上次成功同步超过这个秒数（6 小时）就重新同步一次。
+  static const int _syncTtlSecs = 21600;
+
+  /// 轮询同步进度最多问几轮（每轮 1 秒），避免同步入口异常时一直转圈。
+  static const int _maxSyncRounds = 600;
 
   final TextEditingController _searchController = TextEditingController();
 
@@ -42,16 +65,26 @@ class _CatalogScreenState extends State<CatalogScreen> {
   bool _loading = true;
   String _error = '';
 
+  /// 正在刷新书库（同步进行中），顶部显示一行提示。
+  bool _refreshingLibrary = false;
+  int _seq = 0;
+
+  /// Z-Library 是否已登录（决定空态文案要不要先提示登录）。
+  bool _loggedIn = false;
+
   @override
   void initState() {
     super.initState();
     _loadTags();
     _loadFormats();
     _loadBooks();
+    _loadLoginState();
+    _ensureSynced(_seq);
   }
 
   @override
   void dispose() {
+    _seq++;
     _searchController.dispose();
     super.dispose();
   }
@@ -61,9 +94,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
     if (widget.client.isLocal) {
       final dynamic dynamicClient = widget.client;
       try {
-        final List<Map<String, dynamic>> raw = (dynamicClient.localFormats as List<dynamic>)
-            .map((dynamic e) => Map<String, dynamic>.from(e as Map))
-            .toList();
+        // 优先取 Rust 同步书库的格式（取不到时内部会回退本机引擎）。
+        final List<Map<String, dynamic>> raw =
+            await dynamicClient.catalogFormats();
         items.addAll(raw);
       } catch (_) {
         // 忽略：格式筛选拿不到不影响书单
@@ -150,6 +183,109 @@ class _CatalogScreenState extends State<CatalogScreen> {
       });
     }
   }
+
+  // ------------------------------------------------------------ 书库刷新（同步）
+
+  /// 读一次 Z-Library 登录状态，只影响空态文案，不影响书单。
+  Future<void> _loadLoginState() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null || !bridge.available) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call('zlib.status');
+      if (!mounted || res['ok'] != true) return;
+      setState(() => _loggedIn = res['configured'] == true);
+    } catch (_) {
+      // 忽略：状态取不到时按「已登录」处理，只显示通用提示。
+    }
+  }
+
+  /// 下拉刷新：重新拉标签 + 书，并顺带做一次同步状态检查。
+  Future<void> _refreshLibrary() async {
+    _seq++;
+    final int seq = _seq;
+    await _loadTags();
+    await _loadFormats();
+    await _loadBooks();
+    if (seq == _seq) await _ensureSynced(seq);
+  }
+
+  /// 进页面 / 下拉刷新时决定是否要重新同步一次 Z-Library 书库。
+  ///
+  /// 口径：正在同步中就直接跟着轮询；上次成功同步距今超过 6 小时、
+  /// 或从未同步成功，才发起一次 `zlib.sync`（trigger: 'catalog'）。
+  Future<void> _ensureSynced(int seq) async {    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null || !bridge.available) return;
+    Map<String, dynamic> status;
+    try {
+      status = await bridge.call('zlib.sync_status');
+    } catch (_) {
+      // 老引擎没有 sync_status：照旧只读本机已有数据。
+      return;
+    }
+    if (seq != _seq || !mounted) return;
+    if (status['ok'] != true) return;
+    if (status['syncing'] == true) {
+      await _pollSync(seq);
+      return;
+    }
+    final Object? age = status['age_secs'];
+    final bool neverSynced = status['sync_done'] != true &&
+        (age is! num || age.toDouble() <= 0);
+    final bool stale = age is! num || age.toDouble() > _syncTtlSecs;
+    if (!neverSynced && !stale) return;
+    Map<String, dynamic> sync;
+    try {
+      sync = await bridge.call(
+        'zlib.sync',
+        <String, dynamic>{'trigger': 'catalog', 'force': false},
+      );
+    } catch (_) {
+      // 同步入口不可用时不阻塞列表。
+      return;
+    }
+    if (seq != _seq || !mounted) return;
+    if (sync['ok'] != true || sync['already'] == true) return;
+    await _pollSync(seq);
+  }
+
+  /// 每秒问一次同步进度，顶部显示「正在刷新书库…」；结束后重新拉标签与书。
+  Future<void> _pollSync(int seq) async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) return;
+    setState(() => _refreshingLibrary = true);
+    int rounds = 0;
+    while (mounted && seq == _seq && rounds < _maxSyncRounds) {
+      Map<String, dynamic> status;
+      try {
+        status = await bridge.call('zlib.sync_status');
+      } catch (_) {
+        break;
+      }
+      rounds++;
+      if (!mounted || seq != _seq) return;
+      if (status['ok'] != true) return;
+      final bool syncing = status['syncing'] == true;
+      final Object? lastAt = status['last_at'];
+      final bool finished = !syncing &&
+          (status['sync_done'] == true ||
+              (lastAt is num && lastAt.toDouble() > 0));
+      if (finished) {
+        if (mounted) setState(() => _refreshingLibrary = false);
+        await _loadTags();
+        await _loadFormats();
+        await _loadBooks();
+        return;
+      }
+      try {
+        await Future<void>.delayed(const Duration(seconds: 1));
+      } catch (_) {
+        return;
+      }
+    }
+    if (mounted) setState(() => _refreshingLibrary = false);
+  }
+
+  String get _emptyHint => CatalogScreen.emptyHint(loggedIn: _loggedIn);
 
   void _selectTag(String tag) {
     if (_tag == tag) return;
@@ -293,12 +429,40 @@ class _CatalogScreenState extends State<CatalogScreen> {
       ),
       body: Column(
         children: <Widget>[
+          if (_refreshingLibrary) _buildSyncingBar(),
           _buildSearchBar(),
           _buildTagBar(),
           _buildFormatBar(),
           _buildCountBar(),
-          Expanded(child: _buildContent()),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _refreshLibrary,
+              child: _buildContent(),
+            ),
+          ),
           _buildPager(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSyncingBar() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      color: kPrimary.withValues(alpha: 0.12),
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 12,
+            height: 12,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '正在刷新书库…',
+            style: TextStyle(fontSize: 12, color: kInk),
+          ),
         ],
       ),
     );
@@ -441,7 +605,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           SizedBox(height: 12),
           Center(
             child: Text(
-              '没有匹配的书。可以先到后端导入线上书库快照，或换个关键词。',
+              _emptyHint,
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 13, color: kMuted, height: 1.6),
             ),
@@ -449,20 +613,17 @@ class _CatalogScreenState extends State<CatalogScreen> {
         ],
       );
     }
-    return RefreshIndicator(
-      onRefresh: _loadBooks,
-      child: ListView.builder(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-        itemCount: _books.length,
-        itemBuilder: (BuildContext context, int index) {
-          final CatalogBook book = _books[index];
-          return CatalogCard(
-            book: book,
-            onTap: () => _showDetail(book),
-          );
-        },
-      ),
+    return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+      itemCount: _books.length,
+      itemBuilder: (BuildContext context, int index) {
+        final CatalogBook book = _books[index];
+        return CatalogCard(
+          book: book,
+          onTap: () => _showDetail(book),
+        );
+      },
     );
   }
 
