@@ -9,6 +9,7 @@ import 'about_screen.dart';
 import 'data_screen.dart';
 import 'llm_screen.dart';
 import 'reader_prefs_screen.dart';
+import 'replace_rules_screen.dart';
 import 'zlib_screen.dart';
 
 /// 设置首页：一级目录（我的阅读 / 阅读体验 / 内容与账号 / 数据 / 关于 / 更新与支持）。
@@ -153,6 +154,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _openReaderPrefs() => _push(const ReaderPrefsPage());
 
+  void _openReplaceRules() => _push(const ReplaceRulesScreen());
+
   void _openZlib() =>
       _push(ZlibraryScreen(bridge: widget.bridge, onLoggedIn: widget.onLoggedIn));
 
@@ -174,7 +177,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         children: <Widget>[
           if (!_engineReady) _engineNote(),
           _group('我的阅读', <Widget>[_achievementsEntry()]),
-          _group('阅读体验', <Widget>[_readerEntry()]),
+          _group('阅读体验', <Widget>[_readerEntry(), _replaceRulesEntry()]),
           _group('内容与账号', <Widget>[
             _catalogEntry(),
             _zlibEntry(),
@@ -277,6 +280,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: '阅读体验',
         subtitle: '主题、字号、行距、字体与书架样式',
         onTap: _openReaderPrefs,
+      );
+
+  Widget _replaceRulesEntry() => _entry(
+        icon: Icons.text_fields,
+        title: '文字替换',
+        subtitle: '把书里的广告行、乱码符号替换掉',
+        onTap: _openReplaceRules,
       );
 
   Widget _catalogEntry() => _entry(
