@@ -184,7 +184,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('大模型'), findsOneWidget);
-    expect(find.textContaining('推荐理由会由大模型生成'), findsOneWidget);
+    // v3.5 起这句改成「配好并启用服务商后，生成书单时会在后台用大模型写推荐理由」。
+    expect(find.textContaining('生成书单时会在后台用大模型写推荐理由'), findsOneWidget);
     expect(find.textContaining('需要本机引擎'), findsOneWidget);
     expect(find.text('还没有配置大模型服务商'), findsOneWidget);
   });

@@ -17,6 +17,7 @@ class FeedCard extends StatefulWidget {
     this.rating,
     this.ratingSource = RatingSource.none,
     this.why = '',
+    this.whySource = 'template',
     this.cover = '',
     required this.aspect,
     this.sourceLabel = '',
@@ -35,6 +36,10 @@ class FeedCard extends StatefulWidget {
   final RatingSource ratingSource;
 
   final String why;
+
+  /// 推荐理由来源（`llm` 时卡片显示「AI 补充」小标记）。
+  final String whySource;
+
   final String cover;
 
   /// 宽 / 高（瀑布流错落比例）。
@@ -257,6 +262,11 @@ class _FeedCardState extends State<FeedCard> {
                   ],
                   if (widget.why.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 6),
+                    // 推荐理由是后台用大模型写的时，挂一个小标记（与桌面端口径一致）。
+                    if (widget.whySource == 'llm') ...<Widget>[
+                      _llmMark(),
+                      const SizedBox(height: 3),
+                    ],
                     Text(
                       widget.why,
                       maxLines: 2,
@@ -323,6 +333,22 @@ class _FeedCardState extends State<FeedCard> {
         iconSize: 20,
         color: active ? kPrimary : kMuted,
         icon: Icon(active ? Icons.check_circle_rounded : icon),
+      ),
+    );
+  }
+
+  /// 「AI 补充」小标记：推荐理由由大模型后台补写时显示。
+  Widget _llmMark() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: kPaper,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: kLine),
+      ),
+      child: Text(
+        'AI 补充',
+        style: TextStyle(fontSize: 9, color: kPrimary, fontWeight: FontWeight.w600),
       ),
     );
   }
@@ -467,6 +493,7 @@ class FeedItem {
     this.rating,
     this.ratingSource = RatingSource.none,
     this.why = '',
+    this.whySource = 'template',
     this.cover = '',
     this.aspect = 2 / 3,
     this.sourceLabel = '',
@@ -481,6 +508,10 @@ class FeedItem {
   final double? rating;
   final RatingSource ratingSource;
   final String why;
+
+  /// 推荐理由来源（`template` 模板文案 / `llm` 大模型补写）。
+  final String whySource;
+
   final String cover;
   final double aspect;
 
@@ -513,6 +544,7 @@ FeedItem feedItemFromJson(Map<String, dynamic> json, {NativeBridge? bridge}) {
     rating: rating.value,
     ratingSource: rating.source,
     why: feedTextOf(json['why'], fallback: feedTextOf(json['meta'])),
+    whySource: feedTextOf(json['why_source']),
     cover: feedTextOf(json['cover']),
     aspect: ratios[hash % ratios.length],
     sourceLabel: feedTextOf(json['source_label']),
