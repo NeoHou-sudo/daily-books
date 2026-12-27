@@ -43,6 +43,29 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   bool _downloading = false;
   String _downloadMsg = '';
 
+  /// 今日下载额度（`zlib.status` 的 quota）：取不到时不显示，下载完成后刷新。
+  Map<String, dynamic> _quota = const <String, dynamic>{};
+
+  int? get _quotaRemaining {
+    final Object? raw = _quota['remaining'];
+    return raw is num ? raw.toInt() : null;
+  }
+
+  Future<void> _loadQuota() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call('zlib.status');
+      if (!mounted || res['ok'] != true) return;
+      final Object? quota = res['quota'];
+      if (quota is Map) {
+        setState(() => _quota = Map<String, dynamic>.from(quota));
+      }
+    } catch (_) {
+      // 额度取不到不影响详情页。
+    }
+  }
+
   /// 引擎返回的完整简介（`books.detail` 的 `summary`），优先于页面抓取。
   String _summary = '';
   /// 引擎返回的豆瓣短评（`books.detail` 的 `reviews`）。
@@ -113,6 +136,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   void initState() {
     super.initState();
     _loadDetail();
+    _loadQuota();
   }
 
   Future<void> _loadDetail() async {
@@ -214,6 +238,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   // ---------------------------------------------------------------- 下载
 
+  /// 从 Z-Library 下载：一次 `bookshelf.add{download: true}` 入架并排队下载（AC6），
+  /// 再轮询 `job_id`；成功 / 失败由引擎结果决定，失败不进书架也不显示成功。
   Future<void> _downloadFromZlib() async {
     final NativeBridge? bridge = widget.bridge;
     if (bridge == null) {
@@ -232,94 +258,65 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         setState(() => _downloadMsg = '');
         return;
       }
-      setState(() => _downloadMsg = '正在搜索《$_title》…');
-      final Map<String, dynamic> search =
-          await bridge.call('zlib.search', <String, dynamic>{'keyword': _title});
-      if (search['ok'] != true) {
-        setState(() => _downloadMsg = '搜索失败：${search['error'] ?? '未知错误'}');
-        return;
+      final Object? quota = status['quota'];
+      if (quota is Map && mounted) {
+        setState(() => _quota = Map<String, dynamic>.from(quota));
       }
-      final List<dynamic> cards = search['cards'] is List ? search['cards'] as List : <dynamic>[];
-      if (cards.isEmpty) {
-        setState(() => _downloadMsg = 'Z-Library 没找到这本书，可换关键词或在书源里搜索');
-        return;
-      }
-      // 优先挑书名完全一致的卡片，否则用第一条。
-      String picked = _title;
-      for (final dynamic raw in cards) {
-        if (raw is Map && '${raw['title'] ?? ''}'.trim() == _title.trim()) {
-          picked = '${raw['title']}';
-          break;
-        }
-      }
-      setState(() => _downloadMsg = '正在下载《$picked》…');
-      final Map<String, dynamic> run =
-          await bridge.call('download.run', <String, dynamic>{'titles': <String>[picked]});
-      if (run['ok'] != true) {
-        setState(() => _downloadMsg = '下载失败：${run['error'] ?? '未知错误'}');
-        return;
-      }
-      final String jobId = '${run['job_id'] ?? ''}';
-      if (jobId.isEmpty) {
-        setState(() => _downloadMsg = '下载失败：引擎没有返回下载任务号');
-        return;
-      }
-      final Map<String, dynamic>? first = await _waitDownload(bridge, jobId, picked);
-      if (!mounted) return;
-      if (first == null) return;
-      final String file = '${first['file'] ?? ''}';
-      final String ext = '${first['ext'] ?? ''}';
-      setState(() => _downloadMsg = '下载完成，正在加入书架…');
+      setState(() => _downloadMsg = '正在下载《$_title》…');
       final Map<String, dynamic> addParams = <String, dynamic>{
         'title': _title,
         'author': widget.item.author,
         'cover': widget.item.cover,
         'category': widget.item.category,
-        'format': ext,
-        'file_path': file,
-        'status': 'reading',
+        'status': 'want',
+        'download': true,
       };
       _attachPrice(addParams);
-      final Map<String, dynamic> added = await bridge.call('bookshelf.add', addParams);
-      if (added['ok'] == true) {
-        setState(() => _downloadMsg = '已下载并加入书架：$file');
-        _snack('已加入书架，可在「书架」里阅读');
+      final Map<String, dynamic> added =
+          await bridge.call('bookshelf.add', addParams);
+      if (!mounted) return;
+      if (added['ok'] != true) {
+        setState(() => _downloadMsg = '下载失败：${added['error'] ?? '未知错误'}');
+        _snack('下载失败：${added['error'] ?? '未知错误'}');
+        return;
+      }
+      final String jobId = '${added['job_id'] ?? ''}';
+      if (jobId.isEmpty) {
+        // 额度用尽 / 未配置下载：书已进书架，但引擎没有排队下载。
+        setState(() => _downloadMsg = '已加入书架，但没有开始下载（今日额度可能已用尽）');
+        _snack('已加入书架');
+        await _loadQuota();
+        return;
+      }
+      final DownloadPoll poll = await waitDownload(
+        bridge,
+        jobId: jobId,
+        title: _title,
+        onTick: (String message) {
+          if (mounted) setState(() => _downloadMsg = message);
+        },
+        isCancelled: () => !mounted,
+      );
+      if (!mounted || poll.state == 'cancelled') return;
+      if (poll.state == 'done' && poll.ok) {
+        final String file = '${poll.result?['file'] ?? ''}';
+        setState(() => _downloadMsg =
+            file.isEmpty ? '已下载并加入书架' : '已下载并加入书架：$file');
+        _snack('已下载并加入书架，可在「书架」里阅读');
+        // 下载完成后刷新额度显示（AC7）。
+        await _loadQuota();
+      } else if (poll.state == 'timeout') {
+        setState(() => _downloadMsg = '下载超时，请稍后在 Z-Library 页面查看');
       } else {
-        setState(() => _downloadMsg = '已下载到 $file，但加入书架失败：${added['error'] ?? ''}');
+        final String reason = poll.error ?? '下载失败';
+        setState(() => _downloadMsg = '下载失败：$reason');
+        _snack('下载失败：$reason');
       }
     } catch (e) {
-      setState(() => _downloadMsg = '下载出错：$e');
+      if (mounted) setState(() => _downloadMsg = '下载出错：$e');
     } finally {
       if (mounted) setState(() => _downloading = false);
     }
-  }
-
-  /// 等后台下载任务结束（公共实现见 [waitDownload]：每 0.7 秒问一次，
-  /// 最多 10 分钟）。返回第一条下载结果；出错时原因已写进 `_downloadMsg` 并返回 null。
-  Future<Map<String, dynamic>?> _waitDownload(
-    NativeBridge bridge,
-    String jobId,
-    String title,
-  ) async {
-    final DownloadPoll poll = await waitDownload(
-      bridge,
-      jobId: jobId,
-      title: title,
-      onTick: (String message) {
-        if (mounted) setState(() => _downloadMsg = message);
-      },
-      isCancelled: () => !mounted,
-    );
-    if (!mounted) return null;
-    if (poll.state == 'done' && poll.ok) {
-      return poll.result;
-    }
-    setState(() {
-      _downloadMsg = poll.state == 'timeout'
-          ? '下载超时，请稍后在 Z-Library 页面查看'
-          : '下载失败：${poll.error ?? '下载失败'}';
-    });
-    return null;
   }
 
   /// 下载时把书价一起写进书架：豆瓣定价优先，取不到用当当价。
@@ -558,6 +555,11 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ],
             ],
           ),
+          if (_quotaRemaining != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Text('今天还剩 $_quotaRemaining 本',
+                style: TextStyle(fontSize: 12, color: kMuted)),
+          ],
           if (_downloadMsg.isNotEmpty) ...<Widget>[
             const SizedBox(height: 10),
             Text(_downloadMsg, style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),

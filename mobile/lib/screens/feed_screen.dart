@@ -1268,7 +1268,9 @@ class FeedScreenState extends State<FeedScreen> {
     });
   }
 
-  /// 搜索结果里点「下载」：`download.run` → 轮询 → 加入书架。
+  /// 搜索结果里点「下载」：`download.run`（带封面/作者/格式，`auto_shelve: true`）→ 轮询。
+  ///
+  /// 成功时引擎内部已经写好书架（AC8），这里不再调 `bookshelf.add`。
   Future<void> _downloadSearchCard(int index) async {
     final NativeBridge? bridge = _bridge;
     if (bridge == null || _downloading.contains(index)) return;
@@ -1279,7 +1281,18 @@ class FeedScreenState extends State<FeedScreen> {
     try {
       final Map<String, dynamic> run = await bridge.call(
         'download.run',
-        <String, dynamic>{'titles': <String>[title]},
+        <String, dynamic>{
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'title': title,
+              'author': '${card['author'] ?? ''}'.trim(),
+              'cover': '${card['cover'] ?? ''}'.trim(),
+              'format': '${card['extension'] ?? ''}'.trim(),
+            },
+          ],
+          'auto_shelve': true,
+          'status': 'want',
+        },
       );
       if (run['ok'] != true) {
         _snack('下载失败：${run['error'] ?? '未知错误'}');
@@ -1297,7 +1310,7 @@ class FeedScreenState extends State<FeedScreen> {
         onTick: (String _) {},
         isCancelled: () => !mounted,
       );
-      if (!mounted) return;
+      if (!mounted || poll.state == 'cancelled') return;
       if (poll.state != 'done' || !poll.ok) {
         final String why = poll.state == 'timeout'
             ? '下载超时，可稍后在 Z-Library 页查看'
@@ -1305,24 +1318,15 @@ class FeedScreenState extends State<FeedScreen> {
         _snack('下载失败：$why');
         return;
       }
-      final Map<String, dynamic> result = poll.result ?? const <String, dynamic>{};
-      final String ext = '${result['ext'] ?? card['extension'] ?? ''}';
-      final String file = '${result['file'] ?? ''}';
-      final Map<String, dynamic> added = await addToShelfAfterDownload(
-        bridge,
-        title: title,
-        author: '${card['author'] ?? ''}',
-        format: ext,
-        filePath: file,
-      );
-      if (!mounted) return;
-      if (added['ok'] == true) {
-        _snack('已下载并加入书架：$title');
-        setState(() => _searchCards.removeAt(index));
+      _snack('已下载并加入书架：$title');
+      setState(() {
+        _searchCards.removeWhere(
+          (Map<String, dynamic> m) => '${m['title'] ?? ''}'.trim() == title,
+        );
         _shelved.add(title);
-      } else {
-        _snack('已下载到 $file，但加入书架失败：${added['error'] ?? ''}');
-      }
+      });
+      // 下载完成后重新读一次额度，顶部额度条即时刷新（AC7）。
+      await _loadQuota();
     } catch (e) {
       if (mounted) _snack('下载出错：$e');
     } finally {
@@ -1617,6 +1621,7 @@ class FeedScreenState extends State<FeedScreen> {
         shelved: item.shelved || _shelved.contains(item.title),
         bridge: _bridge,
         onTap: () => _openBook(item),
+        onDownloaded: _loadQuota,
       ),
     );
   }
@@ -1783,6 +1788,7 @@ class FeedScreenState extends State<FeedScreen> {
         shelved: item.shelved || _shelved.contains(item.title),
         bridge: _bridge,
         onTap: () => _openBook(item),
+        onDownloaded: _loadQuota,
       ),
     );
   }

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
+import '../widgets/download_wait.dart';
 
 /// Z-Library：登录 / 退出、获取最新网址、授权与隐私、搜索与下载、下载记录。
 ///
@@ -56,6 +57,9 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
   final Set<int> _picked = <int>{};
 
   bool _downloading = false;
+
+  /// 下载中显示的一行进度（「正在下载《书名》· 第 2 / 5 本」）；没有任务时为空。
+  String _downloadProgress = '';
   List<Map<String, dynamic>> _downloadResults =
       const <Map<String, dynamic>>[];
 
@@ -573,34 +577,87 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       _showSnack('请先登录 Z-Library');
       return;
     }
-    final List<String> titles = <String>[
-      for (int i = 0; i < _cards.length; i++)
-        if (_picked.contains(i)) '${_cards[i]['title'] ?? ''}',
-    ];
-    final List<String> valid =
-        titles.where((String t) => t.trim().isNotEmpty).toList();
+    final List<String> valid = <String>[];
+    final List<Map<String, dynamic>> items = <Map<String, dynamic>>[];
+    for (int i = 0; i < _cards.length; i++) {
+      if (!_picked.contains(i)) continue;
+      final Map<String, dynamic> card = _cards[i];
+      final String title = _text(card['title']).trim();
+      if (title.isEmpty) continue;
+      valid.add(title);
+      items.add(<String, dynamic>{
+        'title': title,
+        'author': _text(card['author']).trim(),
+        'cover': _text(card['cover']).trim(),
+        'format': _text(card['extension']).trim(),
+      });
+    }
     if (valid.isEmpty) {
       _showSnack('请先勾选要下载的书');
       return;
     }
     setState(() {
       _downloading = true;
+      _downloadProgress = '';
       _downloadResults = const <Map<String, dynamic>>[];
     });
-    final Map<String, dynamic> res =
-        await bridge.call('download.run', <String, dynamic>{'titles': valid});
-    if (!mounted) return;
-    setState(() {
-      _downloading = false;
+    try {
+      // 带封面 / 作者 / 格式，`auto_shelve: true`：成功后引擎自己写书架（AC8）。
+      final Map<String, dynamic> res = await bridge.call(
+        'download.run',
+        <String, dynamic>{
+          'items': items,
+          'auto_shelve': true,
+          'status': 'want',
+        },
+      );
+      if (!mounted) return;
       if (res['ok'] != true) {
-        _searchError = '${res['error'] ?? '下载失败'}';
+        setState(() => _searchError = '${res['error'] ?? '下载失败'}');
         return;
       }
-      final Object? raw = res['results'];
-      _downloadResults = raw is List
-          ? raw.whereType<Map>().map((Map e) => Map<String, dynamic>.from(e)).toList()
-          : <Map<String, dynamic>>[];
-    });
+      final String jobId = '${res['job_id'] ?? ''}';
+      if (jobId.isEmpty) {
+        setState(() => _searchError = '下载失败：引擎没有返回下载任务号');
+        return;
+      }
+      final DownloadJobStatus job = await waitDownloadJob(
+        bridge,
+        jobId: jobId,
+        title: valid.first,
+        onTick: (DownloadJobStatus status, String _) {
+          if (!mounted) return;
+          final String name = status.current.isNotEmpty
+              ? status.current
+              : valid.first;
+          setState(() => _downloadProgress =
+              downloadProgressLine(name, status.done, status.total));
+        },
+        isCancelled: () => !mounted,
+      );
+      if (!mounted || job.state == 'cancelled') return;
+      if (job.state == 'timeout') {
+        setState(() => _searchError = '下载超时，请稍后在 Z-Library 页面查看');
+        return;
+      }
+      setState(() {
+        _downloadResults = job.results;
+        if (job.state == 'failed' && job.results.isEmpty) {
+          _searchError = job.error ?? '下载失败';
+        }
+      });
+      // 下载完成后刷新页面上的「已用 / 剩余」额度（AC7）。
+      await _refreshQuota();
+    } catch (e) {
+      if (mounted) setState(() => _searchError = '下载出错：$e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _downloadProgress = '';
+        });
+      }
+    }
   }
 
   // ------------------------------------------------------------ 下载记录
@@ -1020,11 +1077,20 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
             ),
           ],
         ),
-        if (_downloading)
+        if (_downloading) ...<Widget>[
           const Padding(
             padding: EdgeInsets.only(top: 8),
             child: LinearProgressIndicator(color: kPrimary),
           ),
+          if (_downloadProgress.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                _downloadProgress,
+                style: TextStyle(fontSize: 12, color: kMuted, height: 1.4),
+              ),
+            ),
+        ],
       ],
     ]);
   }

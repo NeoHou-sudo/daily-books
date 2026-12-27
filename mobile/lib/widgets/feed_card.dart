@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import 'cover_image.dart';
+import 'download_wait.dart';
 
 /// 推荐页瀑布流卡片。
 ///
@@ -25,6 +28,7 @@ class FeedCard extends StatefulWidget {
     this.shelved = false,
     this.bridge,
     this.onTap,
+    this.onDownloaded,
   });
 
   final String title;
@@ -54,6 +58,9 @@ class FeedCard extends StatefulWidget {
 
   /// 点封面（进阅读器）；操作按钮各自的点击不被吞掉。
   final VoidCallback? onTap;
+
+  /// 后台下载完成（成功）后回调：推荐页据此刷新顶部额度条。
+  final VoidCallback? onDownloaded;
 
   @override
   State<FeedCard> createState() => _FeedCardState();
@@ -141,6 +148,7 @@ class _FeedCardState extends State<FeedCard> {
     final NativeBridge? bridge = widget.bridge;
     if (bridge == null || !bridge.available || _busyShelf || _shelved) return;
     setState(() => _busyShelf = true);
+    // `download: true`：入架后引擎内部直接排队下载（AC6）。
     final Map<String, dynamic> res = await bridge.call(
       'bookshelf.add',
       <String, dynamic>{
@@ -149,18 +157,48 @@ class _FeedCardState extends State<FeedCard> {
         'cover': widget.cover,
         'category': widget.category,
         'status': 'want',
+        'download': true,
       },
     );
     if (!mounted) return;
+    if (res['ok'] != true) {
+      setState(() {
+        _busyShelf = false;
+        _showSnack('加入书架失败：${res['error'] ?? '未知错误'}');
+      });
+      return;
+    }
+    final String jobId = '${res['job_id'] ?? ''}';
     setState(() {
       _busyShelf = false;
-      if (res['ok'] == true) {
-        _shelved = true;
-        _showSnack('已加入书架：${widget.title}');
-      } else {
-        _showSnack('加入书架失败：${res['error'] ?? '未知错误'}');
-      }
+      _shelved = true;
     });
+    if (jobId.isEmpty) {
+      // 额度用尽 / 未配置下载：书已进书架，但没排队下载。
+      _showSnack('已加入书架：${widget.title}');
+      return;
+    }
+    _showSnack('已加入书架，正在后台下载…');
+    unawaited(_waitShelfDownload(bridge, jobId));
+  }
+
+  /// 后台等这次下载结束，结束时提示成功 / 失败（不阻塞界面）。
+  Future<void> _waitShelfDownload(NativeBridge bridge, String jobId) async {
+    final DownloadPoll poll = await waitDownload(
+      bridge,
+      jobId: jobId,
+      title: widget.title,
+      isCancelled: () => !mounted,
+    );
+    if (!mounted || poll.state == 'cancelled') return;
+    if (poll.state == 'done' && poll.ok) {
+      _showSnack('已下载并加入书架：《${widget.title}》');
+      widget.onDownloaded?.call();
+    } else if (poll.state == 'timeout') {
+      _showSnack('《${widget.title}》还在后台下载，可稍后在 Z-Library 页查看');
+    } else {
+      _showSnack('《${widget.title}》下载失败：${poll.error ?? '下载失败'}');
+    }
   }
 
   void _showSnack(String message) {

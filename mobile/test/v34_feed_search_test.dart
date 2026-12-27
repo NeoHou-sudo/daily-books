@@ -16,9 +16,14 @@ class _FakeBridge extends NativeBridge {
   final List<Map<String, dynamic>> cards;
   final List<Map<String, dynamic>> searchParams = <Map<String, dynamic>>[];
   final List<Map<String, dynamic>> downloadRuns = <Map<String, dynamic>>[];
+  final List<Map<String, dynamic>> shelfAdds = <Map<String, dynamic>>[];
   int statusCalls = 0;
+  int zlibStatusCalls = 0;
   bool loggedIn = true;
   bool alwaysRunning = false;
+
+  /// `download.status` 完成时返回的 `results`（默认一本成功）。
+  List<Object?>? statusResults;
 
   @override
   Future<Map<String, dynamic>> call(
@@ -29,6 +34,7 @@ class _FakeBridge extends NativeBridge {
       case 'bookshelf.list':
         return <String, dynamic>{'ok': true, 'items': <Object?>[]};
       case 'zlib.status':
+        zlibStatusCalls++;
         return <String, dynamic>{
           'ok': true,
           'configured': loggedIn,
@@ -63,17 +69,21 @@ class _FakeBridge extends NativeBridge {
         return <String, dynamic>{
           'ok': true,
           'state': done ? 'done' : 'running',
+          'done': done ? 1 : 0,
+          'total': 1,
           'results': done
-              ? <Object?>[
-                  <String, dynamic>{
-                    'ok': true,
-                    'file': '/data/books/甲.epub',
-                    'ext': 'epub',
-                  },
-                ]
+              ? (statusResults ??
+                  <Object?>[
+                    <String, dynamic>{
+                      'ok': true,
+                      'file': '/data/books/甲.epub',
+                      'ext': 'epub',
+                    },
+                  ])
               : <Object?>[],
         };
       case 'bookshelf.add':
+        shelfAdds.add(Map<String, dynamic>.from(params));
         return <String, dynamic>{'ok': true};
       default:
         return <String, dynamic>{'ok': false, 'error': '未实现 $method'};
@@ -132,15 +142,57 @@ void main() {
     expect(find.byKey(const Key('feed-search-download-1')), findsOneWidget);
   });
 
-  testWidgets('点下载：download.run → 轮询 status → 加入书架并提示',
+  testWidgets('点下载：download.run 传 items（带封面）→ 轮询 status → 提示成功，不再调 bookshelf.add',
       (WidgetTester tester) async {
     final _FakeBridge bridge = _FakeBridge(cards: <Map<String, dynamic>>[
       <String, dynamic>{
         'title': '甲',
         'author': '作者甲',
+        'cover': 'https://cdn-zlib.example/c/1.jpg',
         'extension': 'epub',
       },
     ]);
+    await tester.pumpWidget(MaterialApp(home: FeedScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('feed-search-field')), '甲');
+    await tester.tap(find.byKey(const Key('feed-search-submit')));
+    await tester.pumpAndSettle();
+    final int statusBefore = bridge.zlibStatusCalls;
+
+    await tester.tap(find.byKey(const Key('feed-search-download-0')));
+    await tester.pumpAndSettle();
+
+    expect(bridge.downloadRuns.length, 1);
+    final Map<String, dynamic> run = bridge.downloadRuns.single;
+    expect(run['auto_shelve'], isTrue);
+    expect(run['items'], <Map<String, dynamic>>[
+      <String, dynamic>{
+        'title': '甲',
+        'author': '作者甲',
+        'cover': 'https://cdn-zlib.example/c/1.jpg',
+        'format': 'epub',
+      },
+    ]);
+    expect(bridge.statusCalls, greaterThanOrEqualTo(2));
+    // 成功由引擎内部写书架（auto_shelve），手机端不再调 bookshelf.add。
+    expect(bridge.shelfAdds, isEmpty);
+    expect(find.textContaining('已下载并加入书架：甲'), findsOneWidget);
+    // 下载完成后重新读了一次额度（AC7）。
+    expect(bridge.zlibStatusCalls, greaterThan(statusBefore));
+    // 下载完从结果列表里移除。
+    expect(find.byKey(const Key('feed-search-download-0')), findsNothing);
+  });
+
+  testWidgets('点下载：results[0].ok=false → 提示失败原因，不算成功',
+      (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(
+      cards: <Map<String, dynamic>>[
+        <String, dynamic>{'title': '甲', 'author': '作者甲', 'extension': 'epub'},
+      ],
+    );
+    bridge.statusResults = <Object?>[
+      <String, dynamic>{'ok': false, 'title': '甲', 'error': '没有可下载的版本'},
+    ];
     await tester.pumpWidget(MaterialApp(home: FeedScreen(bridge: bridge)));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('feed-search-field')), '甲');
@@ -150,12 +202,11 @@ void main() {
     await tester.tap(find.byKey(const Key('feed-search-download-0')));
     await tester.pumpAndSettle();
 
-    expect(bridge.downloadRuns.length, 1);
-    expect(bridge.downloadRuns.single['titles'], <String>['甲']);
-    expect(bridge.statusCalls, greaterThanOrEqualTo(2));
-    expect(find.textContaining('已下载并加入书架：甲'), findsOneWidget);
-    // 下载完从结果列表里移除。
-    expect(find.byKey(const Key('feed-search-download-0')), findsNothing);
+    expect(find.textContaining('下载失败：没有可下载的版本'), findsOneWidget);
+    expect(find.textContaining('已下载并加入书架'), findsNothing);
+    expect(bridge.shelfAdds, isEmpty);
+    // 失败的卡片留在列表里，还能重试。
+    expect(find.byKey(const Key('feed-search-download-0')), findsOneWidget);
   });
 
   test('waitDownload：成功 / 失败 / 超时三种口径', () async {

@@ -61,6 +61,30 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        // 下载进度通知（后台下载前台服务）：Dart 侧 `DownloadNotification` 调
+        // `show` / `update` / `hide`，通知栏显示「正在下载《书名》· 第 X / Y 本」。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "dailybooks/download",
+        ).setMethodCallHandler { call, result ->
+            val title = call.argument<String>("title").orEmpty()
+            val text = call.argument<String>("text").orEmpty()
+            when (call.method) {
+                "show" -> {
+                    DownloadForegroundService.show(this, title, text)
+                    result.success(true)
+                }
+                "update" -> {
+                    DownloadForegroundService.update(this, title, text)
+                    result.success(true)
+                }
+                "hide" -> {
+                    DownloadForegroundService.hide(this)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     override fun onDestroy() {
