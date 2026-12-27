@@ -97,6 +97,14 @@ class _FakeBridge extends NativeBridge {
           'ok': true,
           'session_id': 's1',
           'phase': phase,
+          'columns': <Object?>[
+            <String, dynamic>{
+              'id': 'zrec',
+              'title': 'Z-Library 推荐',
+              'subtitle': '按书库种子算的新书',
+            },
+          ],
+          'column': 'zrec',
           'books': <Object?>[
             <String, dynamic>{
               'title': '首批书0',
@@ -143,9 +151,9 @@ void main() {
 
     final FeedCard card = tester.widget<FeedCard>(find.byType(FeedCard));
     expect(card.sourceLabel, 'Z-Library 推荐');
-    // 瀑布流里的卡片与段落标题各显示一次。
-    expect(find.text('Z-Library 推荐'), findsOneWidget);
-    expect(find.text('Z-Library 首页推荐'), findsOneWidget);
+    // 卡片上显示来源标识；栏标题行也在（v3.5 栏目化：标题属于本栏，不再是全局段落标题）。
+    expect(find.text('Z-Library 推荐'), findsNWidgets(2));
+    expect(find.text('按书库种子算的新书'), findsOneWidget);
   });
 
   testWidgets('额度条：剩 2 本给提醒，剩 0 本用危险色', (WidgetTester tester) async {

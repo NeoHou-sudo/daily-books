@@ -441,7 +441,8 @@ class _LlmScreenState extends State<LlmScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '配置后，推荐页的推荐理由会由大模型生成；未配置时使用模板文案。'
+                    '配好并启用服务商后，生成书单时会在后台用大模型写推荐理由；'
+                    '没配或调用失败时用模板文案，不会报错。'
                     '共 ${_providers.length} 个服务商，已启用 $enabledCount 个。',
                     style: TextStyle(fontSize: 12, color: kInk, height: 1.6),
                   ),

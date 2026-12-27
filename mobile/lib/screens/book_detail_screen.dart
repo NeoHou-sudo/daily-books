@@ -430,9 +430,14 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             ],
           ),
           const SizedBox(height: 16),
-          if (item.why.isNotEmpty) _block('推荐理由', <Widget>[
-            Text(item.why, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
-          ]),
+          if (item.why.isNotEmpty)
+            _block('推荐理由', <Widget>[
+              if (item.whySource == 'llm') ...<Widget>[
+                _llmMark(),
+                const SizedBox(height: 6),
+              ],
+              Text(item.why, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
+            ]),
           // 有真实简介时不再显示模板推荐语（编辑推荐）。
           if (_note.isNotEmpty && _realIntro().isEmpty)
               _block('编辑推荐', <Widget>[
@@ -583,6 +588,21 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           borderRadius: BorderRadius.circular(10),
         ),
         child: Text(text, style: TextStyle(fontSize: 11, color: kPrimary)),
+      );
+
+  /// 「AI 补充」小标记：推荐理由由大模型后台补写时显示（与桌面端一致）。
+  Widget _llmMark() => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: kPaper,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: kLine),
+        ),
+        child: Text(
+          'AI 补充',
+          style: TextStyle(
+              fontSize: 10, color: kPrimary, fontWeight: FontWeight.w600),
+        ),
       );
 
   Widget _block(String title, List<Widget> children) => Container(
