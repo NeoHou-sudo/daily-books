@@ -19,7 +19,6 @@ Future<void> main() async {
   final Directory dir = await getApplicationSupportDirectory();
   final File stateFile = File('${dir.path}/daily_books_state.json');
   final LocalEngine engine = LocalEngine(FileStateStore(stateFile));
-  final LocalClient client = LocalClient(engine);
 
   // 外观偏好（主题 / 字体 / 书架布局），读取失败用默认值，不阻塞启动。
   AppPrefs prefs;
@@ -45,6 +44,9 @@ Future<void> main() async {
       // 迁移失败时保留旧数据与旧引擎，下次启动可重试。
     }
   }
+
+  // 书库标签 / 书单优先读 Rust 引擎；引擎不可用时 LocalClient 自动回退本机引擎。
+  final LocalClient client = LocalClient(engine, bridge);
 
   runApp(DailyBooksApp(client: client, bridge: bridge, prefs: prefs));
 }

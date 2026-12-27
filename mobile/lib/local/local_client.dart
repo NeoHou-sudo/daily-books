@@ -4,14 +4,20 @@ import '../api/api_client.dart' show ApiException;
 import '../api/gateway.dart';
 import '../api/models.dart';
 import '../core/engine.dart';
+import '../rust/native_bridge.dart';
 
 /// 把纯 Dart 本地引擎包装成 [BooksGateway]，供界面直接调用。
 ///
 /// 不发起任何网络请求；数据保存在本机 JSON 文件（由 LocalEngine 的 store 决定）。
+///
+/// 传 [bridge] 时，线上书库的标签与书单优先走 Rust 引擎（`catalog.tags` /
+/// `catalog.search`，同步来的真实 Z-Library 书库）；引擎不可用或返回失败时
+/// 回退到本机 Dart 引擎，保证书库始终能打开。
 class LocalClient implements BooksGateway {
-  LocalClient(this.engine);
+  LocalClient(this.engine, [this.bridge]);
 
   final LocalEngine engine;
+  final NativeBridge? bridge;
 
   @override
   String get baseUrl => '本机离线引擎';
@@ -73,6 +79,12 @@ class LocalClient implements BooksGateway {
 
   @override
   Future<List<TagCount>> catalogTags() async {
+    final List<Map<String, dynamic>>? fromBridge = await _bridgeCatalogTags();
+    if (fromBridge != null) {
+      return fromBridge
+          .map((Map<String, dynamic> item) => TagCount.fromJson(item))
+          .toList(growable: false);
+    }
     return engine
         .catalogTags()
         .map((Map<String, dynamic> item) => TagCount.fromJson(item))
@@ -87,6 +99,14 @@ class LocalClient implements BooksGateway {
     int pageSize = 24,
     String format = '',
   }) async {
+    final CatalogPage? fromBridge = await _bridgeCatalog(
+      tag: tag,
+      query: query,
+      page: page,
+      pageSize: pageSize,
+      format: format,
+    );
+    if (fromBridge != null) return fromBridge;
     final Map<String, dynamic> data = engine.catalog(
       tag: tag,
       q: query,
@@ -95,6 +115,61 @@ class LocalClient implements BooksGateway {
       format: format,
     );
     return CatalogPage.fromJson(data);
+  }
+
+  // ---------------------------------------------------------------- Rust 书库
+
+  /// Rust 引擎的标签（`catalog.tags`）；取不到时返回 null，由调用方回退本机引擎。
+  ///
+  /// 返回 null 代表「不能用 Rust 的数据」，不是「没有标签」。
+  Future<List<Map<String, dynamic>>?> _bridgeCatalogTags() async {
+    final NativeBridge? bridge = this.bridge;
+    if (bridge == null || !bridge.available) return null;
+    try {
+      final Map<String, dynamic> res = await bridge.call('catalog.tags');
+      if (res['ok'] != true) return null;
+      return _mapList(res['tags']);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Rust 引擎的书单（`catalog.search`）；取不到时返回 null，由调用方回退本机引擎。
+  ///
+  /// 参数映射：本机的 [query] → Rust 的 `q`，其余同名。
+  Future<CatalogPage?> _bridgeCatalog({
+    required String tag,
+    required String query,
+    required int page,
+    required int pageSize,
+    required String format,
+  }) async {
+    final NativeBridge? bridge = this.bridge;
+    if (bridge == null || !bridge.available) return null;
+    try {
+      final Map<String, dynamic> res = await bridge.call(
+        'catalog.search',
+        <String, dynamic>{
+          'tag': tag,
+          'q': query,
+          'format': format,
+          'page': page,
+          'page_size': pageSize,
+        },
+      );
+      if (res['ok'] != true) return null;
+      return CatalogPage.fromJson(res);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<Map<String, dynamic>> _mapList(Object? raw) {
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    return raw
+        .whereType<Map>()
+        .map((Map item) => Map<String, dynamic>.from(item))
+        .toList(growable: false);
   }
 
   @override
@@ -131,6 +206,25 @@ class LocalClient implements BooksGateway {
   Map<String, dynamic> get biasInfo => engine.biasInfo;
 
   List<Map<String, dynamic>> get localFormats => engine.catalogFormats();
+
+  /// 线上书库格式筛选（`catalog.formats`）：取不到时回退本机引擎。
+  ///
+  /// 元素形状 `{ext, count}`，与本机 `catalogFormats()` 一致，界面不用区分来源。
+  Future<List<Map<String, dynamic>>> catalogFormats() async {
+    final NativeBridge? bridge = this.bridge;
+    if (bridge != null && bridge.available) {
+      try {
+        final Map<String, dynamic> res = await bridge.call('catalog.formats');
+        if (res['ok'] == true) {
+          final List<Map<String, dynamic>> items = _mapList(res['formats']);
+          if (items.isNotEmpty) return items;
+        }
+      } catch (_) {
+        // 忽略：拿不到格式筛选不影响书单。
+      }
+    }
+    return engine.catalogFormats();
+  }
 
   Map<String, dynamic> get engineInfo => <String, dynamic>{
         'catalog': engine.catalogTotal,
