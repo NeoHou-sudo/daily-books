@@ -28,6 +28,7 @@ Future<ReaderConfig?> showReaderSettingsSheet(
   BuildContext context, {
   required ReaderConfig config,
   required ReaderPalette palette,
+  String bookFormat = '',
   void Function()? onFontImported,
 }) {
   return showModalBottomSheet<ReaderConfig>(
@@ -40,6 +41,7 @@ Future<ReaderConfig?> showReaderSettingsSheet(
     builder: (BuildContext ctx) => _ReaderSettingsSheet(
       config: config,
       palette: palette,
+      bookFormat: bookFormat,
       onFontImported: onFontImported,
     ),
   );
@@ -49,11 +51,16 @@ class _ReaderSettingsSheet extends StatefulWidget {
   const _ReaderSettingsSheet({
     required this.config,
     required this.palette,
+    this.bookFormat = '',
     this.onFontImported,
   });
 
   final ReaderConfig config;
   final ReaderPalette palette;
+
+  /// 当前阅读的书籍格式（`epub` / `pdf` / `txt` / `online`），
+  /// 用来决定「翻页方式」里哪几项可选。
+  final String bookFormat;
 
   /// 导入新字体成功后回调（阅读器重建自绘正文，让新字体生效）。
   final void Function()? onFontImported;
@@ -165,17 +172,7 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
               _card('显示', <Widget>[
                 _brightnessRow(),
                 const SizedBox(height: 12),
-                _segment('翻页方式', <ReaderPageTurn, Widget>{
-                  ReaderPageTurn.cover: const Text('覆盖'),
-                  ReaderPageTurn.swipe: const Text('滑动'),
-                  ReaderPageTurn.simulation: const Text('仿真'),
-                  ReaderPageTurn.none: const Text('无动画'),
-                  ReaderPageTurn.scroll: const Text('上下滚动'),
-                  ReaderPageTurn.fade: const Text('淡入淡出'),
-                }, _c.pageTurn, (ReaderPageTurn v) {
-                  _c.pageTurn = v;
-                  setState(() {});
-                }),
+                _pageTurnSegment(),
                 const SizedBox(height: 8),
                 _slider('动画时长（毫秒）', _c.pageAnimSpeed, 150, 600, 10,
                     (double v) {
@@ -353,7 +350,14 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
     );
   }
 
-  Widget _segment<V>(String label, Map<V, Widget> entries, V value, void Function(V) onChanged) {
+  Widget _segment<V>(
+      String label,
+      Map<V, Widget> entries,
+      V value,
+      void Function(V) onChanged, [
+      Set<V>? disabled,
+    ]) {
+    final Set<V> off = disabled ?? <V>{};
     final List<MapEntry<V, Widget>> list = entries.entries.toList(growable: false);
     return Column(
       children: <Widget>[
@@ -364,10 +368,14 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
             for (int i = 0; i < list.length; i++)
               Expanded(
                 child: GestureDetector(
-                  onTap: () => onChanged(list[i].key),
+                  onTap: off.contains(list[i].key) ? null : () => onChanged(list[i].key),
                   child: Padding(
                     padding: EdgeInsets.only(right: i == list.length - 1 ? 0 : 8),
-                    child: _chip(list[i].key == value, list[i].value),
+                    child: _chip(
+                      list[i].key == value,
+                      list[i].value,
+                      disabled: off.contains(list[i].key),
+                    ),
                   ),
                 ),
               ),
@@ -377,20 +385,64 @@ class _ReaderSettingsSheetState extends State<_ReaderSettingsSheet> {
     );
   }
 
-  Widget _chip(bool selected, Widget label) {
-    final Color fg = selected ? _surface : _ink;
-    return Container(
-      height: 34,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: selected ? _ink : _surface,
-        borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: selected ? _ink : _line),
+  /// 单个分段按钮；[disabled] 为真时置灰、不可点。
+  Widget _chip(bool selected, Widget label, {bool disabled = false}) {
+    final Color fg = disabled
+        ? _muted.withOpacity(0.55)
+        : (selected ? _surface : _ink);
+    return Opacity(
+      opacity: disabled ? 0.5 : 1.0,
+      child: Container(
+        height: 34,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? _ink : _surface,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: selected ? _ink : _line),
+        ),
+        child: DefaultTextStyle(
+          style: TextStyle(fontSize: 12.5, color: fg),
+          child: label,
+        ),
       ),
-      child: DefaultTextStyle(
-        style: TextStyle(fontSize: 12.5, color: fg),
-        child: label,
-      ),
+    );
+  }
+
+  /// 翻页方式：TXT 与在线书六种全可选；EPUB / PDF 只跟「无动画 / 滑动 / 淡入淡出」，
+  /// 其余三项置灰并给一行说明（网页排版由 epub.js / PDF 渲染，无法折角或整页滚动）。
+  Widget _pageTurnSegment() {
+    final bool webBook = widget.bookFormat == 'epub' || widget.bookFormat == 'pdf';
+    final Set<ReaderPageTurn> disabled = webBook
+        ? <ReaderPageTurn>{
+            ReaderPageTurn.cover,
+            ReaderPageTurn.simulation,
+            ReaderPageTurn.scroll,
+          }
+        : const <ReaderPageTurn>{};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        _segment('翻页方式', <ReaderPageTurn, Widget>{
+          ReaderPageTurn.cover: const Text('覆盖'),
+          ReaderPageTurn.swipe: const Text('滑动'),
+          ReaderPageTurn.simulation: const Text('仿真'),
+          ReaderPageTurn.none: const Text('无动画'),
+          ReaderPageTurn.scroll: const Text('上下滚动'),
+          ReaderPageTurn.fade: const Text('淡入淡出'),
+        }, _c.pageTurn, (ReaderPageTurn v) {
+          if (disabled.contains(v)) return;
+          _c.pageTurn = v;
+          setState(() {});
+        }, disabled),
+        if (webBook)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'EPUB / PDF 由网页排版，只支持无动画、滑动、淡入淡出。',
+              style: TextStyle(fontSize: 11, color: _muted, height: 1.4),
+            ),
+          ),
+      ],
     );
   }
 

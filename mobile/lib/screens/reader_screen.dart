@@ -143,6 +143,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   /// 横向滑动累计位移（跟手翻页用）。
   double _dragDx = 0;
 
+  /// 是否正在横向拖动（拖动时翻页画面完全跟手）。
+  bool _turnDragging = false;
+
+  /// 跟手翻页进度（0 = 停在当前页，1 = 已拖满一整页）。
+  double _turnProgress = 0;
+
   /// 页眉 / 页脚的高度（分页时要扣掉，否则最后一行会被压住）。
   static const double _headerBarHeight = 22;
 
@@ -186,6 +192,15 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   bool _tocLoading = false;
   bool _tocLoaded = false;
   String _lastFetchError = '';
+
+  /// 在线书的章节分页器（「上下滚动」以外的翻页方式复用 TXT 的分页）。
+  TxtPaginator? _onlinePaginator;
+
+  /// 章节分页的签名（章号 + 正文长度 + 尺寸 + 字号），变了就重排。
+  String _onlinePaginatorKey = '';
+
+  /// 在线书当前页码。
+  int _onlinePageIndex = 0;
 
   // ---------------------------------------------------------------- 自动阅读 / 其它
 
@@ -576,6 +591,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _fileBytes = null;
     _paginator = null;
     _paginatorKey = '';
+    _onlinePaginator = null;
+    _onlinePaginatorKey = '';
+    _onlinePageIndex = 0;
     _pageIndex = 0;
     _pendingAnchor = null;
     _epubLocation = null;
@@ -917,6 +935,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _chapterPercent = pct;
     _pendingScrollPercent = pct;
     _hasPendingScroll = true;
+    // 换了章：分页模式回到该章第一页。
+    _onlinePageIndex = 0;
     if (mounted) setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _disposed) return;
@@ -1250,6 +1270,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       'reader_line_height': config.lineHeight,
     });
     _paginatorKey = '';
+    _onlinePaginatorKey = '';
     if (_isLocalEpub || _isLocalPdf) {
       // 排版变更不重建 WebView（重建会重新解析整本 EPUB / PDF，卡好几秒）。
       if (typographyChanged) _applyEpubTypography();
@@ -1363,9 +1384,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         clickActions: _config.clickActions,
       ),
       palette: _palette,
+      // 按当前书籍格式决定「翻页方式」里哪几项可选（EPUB / PDF 置灰三项）。
+      bookFormat: _isOnline ? 'online' : _format,
       // 导入新字体后重排一次分页，让新字体立刻作用在 TXT / 在线章节正文上。
       onFontImported: () {
         _paginatorKey = '';
+        _onlinePaginatorKey = '';
         if (mounted) setState(() {});
       },
     );
@@ -1804,7 +1828,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   /// 没指定段序时，从「眼前这一段」开始读（照开源阅读：不在书首从头念）。
   ///
-  /// 分页模式用分页器的精确偏移；上下滚动模式拿不到行位置，按已滚比例估算。
+  /// 分页模式（TXT / 在线）用分页器「当前页对应的字符偏移」；上下滚动模式
+  /// 拿不到行位置，按已滚比例估算。
   int _ttsStartParagraphIndex(List<TtsParagraph> paragraphs) {
     if (paragraphs.isEmpty) return 0;
     int offset = 0;
@@ -1818,6 +1843,16 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 : _pageIndex);
         offset = paginator.pageAt(page).start;
       }
+    } else if (_isOnline && _onlinePaginator != null &&
+        _onlinePaginator!.pageCount > 0) {
+      // 在线书分页模式：听书起点改用「页码对应的字符偏移」（不再按滚动比例估算）。
+      final TxtPaginator paginator = _onlinePaginator!;
+      final int page = _onlinePageIndex < 0
+          ? 0
+          : (_onlinePageIndex >= paginator.pageCount
+              ? paginator.pageCount - 1
+              : _onlinePageIndex);
+      offset = paginator.pageAt(page).start;
     } else {
       final ScrollPosition? pos =
           _scrollController.hasClients ? _scrollController.position : null;
@@ -1853,14 +1888,30 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   /// 分页模式：朗读跑到别的页就自动翻过去，让高亮段落始终在眼前。
+  ///
+  /// TXT 与在线书（分页模式）都按「段落偏移 → 页码」定位，上下滚动模式不走这里。
   void _followTtsParagraph(TtsParagraph paragraph) {
-    if (!_isLocalTxt || _scrollMode) return;
-    final TxtPaginator? paginator = _paginator;
-    if (paginator == null || paginator.pageCount == 0) return;
-    final int page = paginator.getPageForOffset(paragraph.startOffset);
-    if (page < 0 || page == _pageIndex) return;
-    _turnDirection = page > _pageIndex ? 1 : -1;
-    setState(() => _pageIndex = page);
+    if (_scrollMode) return;
+    if (_isLocalTxt) {
+      final TxtPaginator? paginator = _paginator;
+      if (paginator == null || paginator.pageCount == 0) return;
+      final int page = paginator.getPageForOffset(paragraph.startOffset);
+      if (page < 0 || page == _pageIndex) return;
+      _turnDirection = page > _pageIndex ? 1 : -1;
+      setState(() => _pageIndex = page);
+      return;
+    }
+    if (_isOnline) {
+      final TxtPaginator? paginator = _onlinePaginator;
+      if (paginator == null || paginator.pageCount == 0) return;
+      final int page = paginator.getPageForOffset(paragraph.startOffset);
+      if (page < 0 || page == _onlinePageIndex) return;
+      _turnDirection = page > _onlinePageIndex ? 1 : -1;
+      setState(() {
+        _onlinePageIndex = page;
+        _chapterPercent = (page + 1) / paginator.pageCount;
+      });
+    }
   }
 
   /// 把当前朗读段落映射成正文里的强调色区间并渲染。
@@ -2176,6 +2227,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     // 手动翻页：清掉听书高亮（照开源阅读行为：翻页不留上一段的高亮）。
     _ttsClearHighlight();
     if (_isOnline) {
+      // 分页模式：章内先翻页，翻到章首才切上一章。
+      if (_onlinePaginator != null) {
+        final bool turned = _turnOnlinePage(-1);
+        if (!turned && _canGoPrev) unawaited(_goChapter(-1));
+        return turned || _canGoPrev;
+      }
       if (_canGoPrev) unawaited(_goChapter(-1));
       return _canGoPrev;
     }
@@ -2197,6 +2254,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     // 手动翻页：清掉听书高亮（照开源阅读行为：翻页不留上一段的高亮）。
     _ttsClearHighlight();
     if (_isOnline) {
+      // 分页模式：章内先翻页，翻到章尾才切下一章。
+      if (_onlinePaginator != null) {
+        final bool turned = _turnOnlinePage(1);
+        if (!turned && _canGoNext) unawaited(_goChapter(1));
+        return turned || _canGoNext;
+      }
       if (_canGoNext) unawaited(_goChapter(1));
       return _canGoNext;
     }
@@ -2211,6 +2274,23 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       return true;
     }
     return false;
+  }
+
+  /// 在线书分页模式的章内翻页：到章首 / 章尾时返回 `false`，由调用方切章。
+  bool _turnOnlinePage(int delta) {
+    final TxtPaginator? p = _onlinePaginator;
+    if (p == null || p.pageCount == 0) return false;
+    final int next = _onlinePageIndex + delta;
+    if (next < 0 || next >= p.pageCount) return false;
+    setState(() {
+      _turnDirection = delta >= 0 ? 1 : -1;
+      _onlinePageIndex = next;
+      _pageTurnDone = false;
+      // 章内进度跟着页码走（不再靠滚动比例估算）。
+      _chapterPercent = (next + 1) / p.pageCount;
+    });
+    _scheduleProgress(_onlineProgressParams());
+    return true;
   }
 
   void _onEpubProgress(ReaderLocation loc) {
@@ -2349,19 +2429,41 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Widget _tapArea(double width, double height, {Widget? child}) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      // 左右滑动跟手翻页：滑过屏宽 15% 或甩动速度够快就翻页。
-      onHorizontalDragStart: (DragStartDetails _) => _dragDx = 0,
+      // 左右滑动跟手翻页：手指拖到哪画到哪，抬手后按速度 / 距离决定翻过去或回弹。
+      onHorizontalDragStart: (DragStartDetails _) {
+        if (_scrollMode) return;
+        _dragDx = 0;
+        _turnDragging = true;
+        setState(() {});
+      },
       onHorizontalDragUpdate: (DragUpdateDetails details) {
+        if (_scrollMode) return;
         _dragDx += details.primaryDelta ?? details.delta.dx;
+        // 手指偏移量 → 翻页进度：拖过屏宽就画满一整页。
+        // 往后翻 = 手指往左拖（dx 为负），往前翻 = 手指往右拖（dx 为正），各取绝对值。
+        final double span = width > 0 ? width : 1.0;
+        _turnProgress = (_dragDx.abs() / span).clamp(0.0, 1.0);
+        setState(() {});
       },
       onHorizontalDragEnd: (DragEndDetails details) {
         final double dx = _dragDx;
+        final double velocity = details.primaryVelocity ?? 0;
         _dragDx = 0;
         if (_scrollMode) return;
-        final double velocity = details.primaryVelocity ?? 0;
-        if (dx > width * 0.15 || velocity > 300) {
+        final bool dragging = _turnDragging;
+        _turnDragging = false;
+        _turnProgress = 0.0;
+        if (!dragging) return;
+        setState(() {});
+        // 抬手判定：甩动够快或拖过屏宽 15% 就翻过去，否则回弹到上一页。
+        // 阈值与页宽都走 page_turn.dart 里的同一份常量，改一处全局生效。
+        final bool turn = velocity.abs() >= flingVelocityPixelsPerSecond ||
+            dx.abs() >= width * pageTurnDistanceRatio;
+        if (!turn) return;
+        // 往前翻（dx > 0）/ 往后翻（dx < 0）。
+        if (dx > 0) {
           _prevPage();
-        } else if (dx < -width * 0.15 || velocity < -300) {
+        } else {
           _nextPage();
         }
       },
@@ -2520,46 +2622,15 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       final int idx = _pageIndex < 0
           ? 0
           : (_pageIndex >= paginator.pageCount ? paginator.pageCount - 1 : _pageIndex);
-      final String display = paginator
-          .pageText(idx)
-          .replaceFirst(RegExp(r'[\r\n]+$'), '');
-      final TtsHighlight? pageHighlight =
-          _ttsHighlightFor(display, base: paginator.pageAt(idx).start);
-      final Widget page = Padding(
-        padding: _contentPadding(),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            if (_showsHeader)
-              _chromeBar(_config.header, _headerBarHeight),
-            Expanded(
-              child: Align(
-                alignment: Alignment.topLeft,
-                child: SelectionArea(
-                  focusNode: _focusFor(idx),
-                  onSelectionChanged: _onTextChanged,
-                  contextMenuBuilder: _selectionMenuBuilder,
-                  child: ReaderText(
-                    text: display,
-                    style: style,
-                    config: _config,
-                    paraSpacing: _config.paragraphSpacing,
-                    highlight: pageHighlight,
-                    onTapParagraph: (int offset) =>
-                        _ttsTapParagraph(localOffset: offset + paginator.pageAt(idx).start),
-                  ),
-                ),
-              ),
-            ),
-            if (_showsFooter)
-              _chromeBar(_config.footer, _footerHeight)
-            else
-              _pageFooter(idx, paginator.pageCount),
-          ],
-        ),
-      );
+      final Widget? txtPage = _txtPageWidget(idx, style, paginator);
+      if (txtPage == null) {
+        return Center(
+          child: Text('文件内容为空。',
+              style: TextStyle(fontSize: 14, color: _palette.muted)),
+        );
+      }
       return PageTurnPage(
-        child: page,
+        child: txtPage,
         turn: _config.pageTurn,
         pageId: idx,
         direction: _turnDirection,
@@ -2570,8 +2641,62 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         // 自动阅读等回调：动画播完才继续计时下一页。
         onPageTurned: () => _pageTurnDone = true,
         onDegraded: _notifySimulationDegraded,
+        // 跟手翻页：手指拖到哪画到哪（六种模式共用同一个偏移量）。
+        dragProgress: _turnProgress,
+        layoutWidth: pageW,
+        dragging: _turnDragging,
+        previewId: _turnDragging ? (idx + (_dragDx > 0 ? -1 : 1)) : null,
+        previewChild: _turnDragging
+            ? _txtPageWidget(idx + (_dragDx > 0 ? -1 : 1), style, paginator)
+            : null,
       );
     });
+  }
+
+  /// 把 TXT 的第 [pageIndex] 页渲染成一整页（正文 + 页眉页脚）。
+  ///
+  /// 当前页与跟手预览时的相邻页都走这里，保证两种场合的排版一致。
+  /// 页码越界（拖到书首 / 书尾之外）时返回 `null`。
+  Widget? _txtPageWidget(int pageIndex, TextStyle style, TxtPaginator paginator) {
+    if (pageIndex < 0 || pageIndex >= paginator.pageCount) return null;
+    final String display = paginator
+        .pageText(pageIndex)
+        .replaceFirst(RegExp(r'[\r\n]+$'), '');
+    final TtsHighlight? pageHighlight =
+        _ttsHighlightFor(display, base: paginator.pageAt(pageIndex).start);
+    return Padding(
+      padding: _contentPadding(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (_showsHeader)
+            _chromeBar(_config.header, _headerBarHeight),
+          Expanded(
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SelectionArea(
+                focusNode: _focusFor(pageIndex),
+                onSelectionChanged: _onTextChanged,
+                contextMenuBuilder: _selectionMenuBuilder,
+                child: ReaderText(
+                  text: display,
+                  style: style,
+                  config: _config,
+                  paraSpacing: _config.paragraphSpacing,
+                  highlight: pageHighlight,
+                  onTapParagraph: (int offset) =>
+                      _ttsTapParagraph(localOffset: offset + paginator.pageAt(pageIndex).start),
+                ),
+              ),
+            ),
+          ),
+          if (_showsFooter)
+            _chromeBar(_config.footer, _footerHeight)
+          else
+            _pageFooter(pageIndex, paginator.pageCount),
+        ],
+      ),
+    );
   }
 
   /// 把当前朗读段落换算成**相对 [display] 文本**的高亮区间（TXT / 在线自绘用）。
@@ -2657,6 +2782,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final String content = loading
         ? _chapterContent
         : (_chapterContent.isEmpty ? '（本章暂无正文）' : _chapterContent);
+    // 「上下滚动」保持章级连续滚动；其余翻页方式复用 TXT 的分页，横向翻页动画生效。
+    if (!_scrollMode && !loading && _chapterContent.isNotEmpty) {
+      return _buildPagedOnlineReader(style, content);
+    }
     return Padding(
       padding: _contentPadding(),
       child: Stack(
@@ -2720,6 +2849,178 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// 在线书的分页阅读：章节正文复用 [TxtPaginator] 分页，页面套 [PageTurnPage]，
+  /// 横向翻页动画对在线书生效（「上下滚动」模式不走这里，保持章级连续滚动）。
+  Widget _buildPagedOnlineReader(TextStyle style, String content) {
+    return LayoutBuilder(builder: (BuildContext context, BoxConstraints constraints) {
+      final double pageW = constraints.maxWidth > 8 ? constraints.maxWidth : 300;
+      final double pageH = constraints.maxHeight > 8 ? constraints.maxHeight : 400;
+      final EdgeInsets safe = _safeInsets();
+      // 章节标题占一行：分页高度要扣掉，否则正文会被标题挤出去（溢出）。
+      final double bodyHeight = pageH -
+          _config.marginTop -
+          _config.marginBottom -
+          safe.vertical -
+          _chromeHeight() -
+          (_chapterTitle.isNotEmpty ? _onlineTitleHeight(style) : 0);
+      _ensureOnlinePaginator(
+          pageW - _config.marginLeft - _config.marginRight - safe.horizontal,
+          bodyHeight,
+          style,
+          content);
+      final TxtPaginator? paginator = _onlinePaginator;
+      if (paginator == null || paginator.pageCount == 0) {
+        return Center(
+          child: Text('本章内容为空。',
+              style: TextStyle(fontSize: 14, color: _palette.muted)),
+        );
+      }
+      final int idx = _onlinePageIndex < 0
+          ? 0
+          : (_onlinePageIndex >= paginator.pageCount
+              ? paginator.pageCount - 1
+              : _onlinePageIndex);
+      final Widget? onlinePage = _onlinePageWidget(idx, style, paginator);
+      if (onlinePage == null) {
+        return Center(
+          child: Text('本章内容为空。',
+              style: TextStyle(fontSize: 14, color: _palette.muted)),
+        );
+      }
+      return PageTurnPage(
+        child: onlinePage,
+        turn: _config.pageTurn,
+        pageId: idx,
+        direction: _turnDirection,
+        background: _palette.background,
+        perspective: 0.25,
+        duration: Duration(milliseconds: _config.pageAnimSpeed.round()),
+        onPageTurned: () => _pageTurnDone = true,
+        onDegraded: _notifySimulationDegraded,
+        dragProgress: _turnProgress,
+        layoutWidth: pageW,
+        dragging: _turnDragging,
+        previewId: _turnDragging ? (idx + (_dragDx > 0 ? -1 : 1)) : null,
+        previewChild: _turnDragging
+            ? _onlinePageWidget(idx + (_dragDx > 0 ? -1 : 1), style, paginator)
+            : null,
+      );
+    });
+  }
+
+  /// 按当前视口尺寸把在线书的当前章正文切成页（章号 / 正文长度 / 尺寸 / 字号变了就重排）。
+  void _ensureOnlinePaginator(double width, double height, TextStyle style, String text) {
+    final String key = '${_chapterIndex}|${text.length}|${width.toStringAsFixed(1)}|'
+        '${height.toStringAsFixed(1)}|${style.fontSize}|${style.height}';
+    if (key == _onlinePaginatorKey && _onlinePaginator != null) return;
+    final int anchor = _onlinePaginator == null
+        ? 0
+        : _onlinePaginator!.pageAt(_onlinePageIndex).start;
+    _onlinePaginator = TxtPaginator.paginate(
+      text: text,
+      width: width,
+      height: height,
+      style: style,
+    );
+    _onlinePaginatorKey = key;
+    final int count = _onlinePaginator!.pageCount;
+    _onlinePageIndex = count == 0 ? 0 : _onlinePaginator!.getPageForOffset(anchor);
+    if (_onlinePageIndex >= count && count > 0) {
+      _onlinePageIndex = count - 1;
+    }
+  }
+
+  /// 在线书分页模式下章节标题占的高度（标题字号 + 行高 + 下方间距）。
+  double _onlineTitleHeight(TextStyle style) =>
+      (style.fontSize ?? _config.fontSize + 5) * 1.4 + 14;
+
+  /// 把在线书的第 [pageIndex] 页渲染成一整页（章节标题 + 正文 + 页脚）。
+  Widget? _onlinePageWidget(int pageIndex, TextStyle style, TxtPaginator paginator) {
+    if (pageIndex < 0 || pageIndex >= paginator.pageCount) return null;
+    final String display = paginator
+        .pageText(pageIndex)
+        .replaceFirst(RegExp(r'[\r\n]+$'), '');
+    final TtsHighlight? pageHighlight =
+        _ttsHighlightFor(display, base: paginator.pageAt(pageIndex).start);
+    return Padding(
+      padding: _contentPadding(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (_showsHeader) _chromeBar(_config.header, _headerBarHeight),
+          Expanded(
+            child: SelectionArea(
+              focusNode: _selectionFocusNode,
+              onSelectionChanged: _onTextChanged,
+              contextMenuBuilder: _selectionMenuBuilder,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  if (_chapterTitle.isNotEmpty) ...<Widget>[
+                    SizedBox(
+                      width: double.infinity,
+                      child: Text(
+                        _chapterTitle,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: _config.fontSize + 5,
+                          fontWeight: FontWeight.w700,
+                          color: _foreground,
+                          height: 1.4,
+                          fontFamily: readerFontById(_config.fontId).family.isEmpty
+                              ? null
+                              : readerFontById(_config.fontId).family,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  Align(
+                    alignment: Alignment.topLeft,
+                    child: ReaderText(
+                      text: display,
+                      style: style,
+                      config: _config,
+                      paraSpacing: _config.paragraphSpacing,
+                      highlight: pageHighlight,
+                      onTapParagraph: (int offset) =>
+                          _ttsTapParagraph(localOffset: offset + paginator.pageAt(pageIndex).start),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_showsFooter)
+            _chromeBar(_config.footer, _footerHeight)
+          else
+            _onlinePageFooter(pageIndex, paginator.pageCount),
+        ],
+      ),
+    );
+  }
+
+  /// 在线书分页模式的页脚：左下角时间，右下角「第 x / y 页 · 章号」。
+  Widget _onlinePageFooter(int page, int total) {
+    final TextStyle footerStyle =
+        TextStyle(fontSize: 11, height: 1.2, color: _palette.muted);
+    final double percent = total > 0 ? (page + 1) / total : 0;
+    return SizedBox(
+      height: _footerHeight,
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: Row(
+          children: <Widget>[
+            Text(_formatClock(), style: footerStyle),
+            const Spacer(),
+            Text('${page + 1}/$total  ${(percent * 100).toStringAsFixed(1)}%',
+                style: footerStyle),
+          ],
+        ),
       ),
     );
   }
@@ -2846,9 +3147,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     unawaited(state.setTypography(typography));
   }
 
-  /// EPUB / PDF 翻页（按钮与滑动都走这里）：先播 200ms 过渡再触发翻页，
-  /// 网页翻页完成后由 [EpubReaderView.transitionComplete] 收尾。
-  /// EPUB / PDF 翻页（按钮与滑动都走这里）：先播 200ms 过渡再触发翻页，
+  /// EPUB / PDF 翻页（按钮与滑动都走这里）：先播过渡再触发翻页，
   /// 网页翻页完成后由进度回调（[EpubReaderView] / [PdfReaderView] 的 `onProgress`）
   /// 收尾，见 [_onEpubProgress] / [_onPdfProgress]。
   Future<void> _webNextPage() => _webTurn(1);
@@ -2856,7 +3155,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Future<void> _webPrevPage() => _webTurn(-1);
 
   Future<void> _webTurn(int delta) async {
-    final Duration transition = const Duration(milliseconds: 200);
+    final Duration transition = _webTransitionDuration;
     setState(() => _webTransitioning = true);
     // 过渡层用 AnimatedOpacity / AnimatedSlide 按 _webTransitioning 驱动（见 _buildEpubReader）。
     if (_isLocalEpub) {
@@ -2871,16 +3170,24 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   bool _webTransitioning = false;
 
-  /// EPUB / PDF 的过渡层：翻页时先淡入 + 轻微滑动（约 200ms），
+  /// EPUB / PDF 的过渡时长：读设置里的「动画时长」，设置缺失时保留 200ms 兜底。
+  Duration get _webTransitionDuration {
+    final double speed = _config.pageAnimSpeed;
+    final int milliseconds = (speed.isFinite && speed > 0) ? speed.round() : 200;
+    return Duration(milliseconds: milliseconds);
+  }
+
+  /// EPUB / PDF 的过渡层：翻页时先淡入 + 轻微滑动，
   /// 翻页按钮与滑动都走这一层；网页翻页完成回调后再结束动画。
   Widget _webTransitionLayer(Widget child) {
     final bool active = _webTransitioning;
+    final Duration duration = _webTransitionDuration;
     return AnimatedSlide(
-      duration: const Duration(milliseconds: 200),
+      duration: duration,
       curve: Curves.easeOutCubic,
       offset: active ? const Offset(0.16, 0) : Offset.zero,
       child: AnimatedOpacity(
-        duration: const Duration(milliseconds: 200),
+        duration: duration,
         curve: Curves.easeOut,
         opacity: active ? 0.35 : 1.0,
         child: child,
