@@ -186,31 +186,51 @@ pub fn cache_put(conn: &Connection, source: &str, title: &str, payload: &Option<
 // ------------------------------------------------------------------ 豆瓣（本地池）
 
 /// 从豆瓣缓存池里查这本书的评分；找不到/无评分返回 `None`（不现抓）。
-pub fn douban_from_pool(title: &str, pool: &[DoubanItem]) -> Option<RatingItem> {
+///
+/// v3.8 AC4：书名相同、作者不同时用作者区分——[`author`] 非空时只认作者对得上的那条；
+/// 都对不上就返回 `None`（不张冠李戴）。豆瓣条目没写作者且只有一条同名书时仍接受。
+pub fn douban_from_pool(title: &str, author: &str, pool: &[DoubanItem]) -> Option<RatingItem> {
     let key = core_key(title);
     if key.is_empty() {
         return None;
     }
-    for item in pool {
-        if core_key(&item.title) != key {
-            continue;
+    let candidates: Vec<&DoubanItem> = pool
+        .iter()
+        .filter(|item| core_key(&item.title) == key)
+        .collect();
+    let first = *candidates.first()?;
+    let chosen: &DoubanItem = if author.trim().is_empty() {
+        first
+    } else {
+        match candidates.iter().find(|item| {
+            let item_author = crate::recommender::douban_author(item);
+            !item_author.is_empty() && crate::taxonomy::authors_match(author, &item_author)
+        }) {
+            Some(item) => item,
+            None => {
+                let only_authorless = candidates.len() == 1
+                    && crate::recommender::douban_author(first).is_empty();
+                if !only_authorless {
+                    return None;
+                }
+                first
+            }
         }
-        let rating = item.rating;
-        if !(rating > 0.0) {
-            // 与 Python 一致：命中同名条目但没评分，直接返回 None。
-            return None;
-        }
-        return Some(RatingItem {
-            source: "douban".to_string(),
-            label: source_label("douban").to_string(),
-            score: normalise(rating, 10.0),
-            scale: 10.0,
-            raw: round1(rating),
-            votes: item.votes,
-            url: item.url.clone(),
-        });
+    };
+    let rating = chosen.rating;
+    if !(rating > 0.0) {
+        // 与 Python 一致：命中同名条目但没评分，直接返回 None。
+        return None;
     }
-    None
+    Some(RatingItem {
+        source: "douban".to_string(),
+        label: source_label("douban").to_string(),
+        score: normalise(rating, 10.0),
+        scale: 10.0,
+        raw: round1(rating),
+        votes: chosen.votes,
+        url: chosen.url.clone(),
+    })
 }
 
 // ------------------------------------------------------------------ 对外接口
@@ -369,7 +389,7 @@ fn attach_one(
     } else {
         5.0
     };
-    let douban = douban_from_pool(&book.title, pool);
+    let douban = douban_from_pool(&book.title, &book.author, pool);
     // 本地已有的分数按它自己的制式判断。
     let has_local = douban.is_some() || normalise(book.rating, scale) > 0.0;
     let want_remote = allow_remote
@@ -477,7 +497,7 @@ mod tests {
         // Python: round(8.125, 2) == 8.12；round(8.85, 1) == 8.8。
         assert_eq!(normalise(8.125, 10.0), 8.12);
         let pool = vec![douban_item("三体", 8.85, 1)];
-        assert_eq!(douban_from_pool("三体", &pool).unwrap().raw, 8.8);
+        assert_eq!(douban_from_pool("三体", "", &pool).unwrap().raw, 8.8);
     }
 
     // ------------------------------------------------------------------ best_score
@@ -623,7 +643,7 @@ mod tests {
             douban_item("别的书", 7.5, 10),
             douban_item("三体（典藏版）", 9.0, 1234),
         ];
-        let found = douban_from_pool("三体", &pool).unwrap();
+        let found = douban_from_pool("三体", "", &pool).unwrap();
         assert_eq!(found.source, "douban");
         assert_eq!(found.label, "豆瓣");
         assert_eq!(found.score, 9.0);
@@ -636,15 +656,35 @@ mod tests {
     #[test]
     fn douban_from_pool_none_cases() {
         let pool = vec![douban_item("三体", 9.0, 10)];
-        assert!(douban_from_pool("", &pool).is_none());
-        assert!(douban_from_pool("不存在", &pool).is_none());
-        assert!(douban_from_pool("三体", &[]).is_none());
+        assert!(douban_from_pool("", "", &pool).is_none());
+        assert!(douban_from_pool("不存在", "", &pool).is_none());
+        assert!(douban_from_pool("三体", "", &[]).is_none());
         // 命中同名但无评分 -> None（不继续往后找）。
         let no_rating = vec![
             douban_item("三体", 0.0, 0),
             douban_item("三体", 9.0, 10),
         ];
-        assert!(douban_from_pool("三体", &no_rating).is_none());
+        assert!(douban_from_pool("三体", "", &no_rating).is_none());
+    }
+
+    #[test]
+    fn douban_from_pool_uses_author_when_titles_repeat() {
+        let with_author = |title: &str, author: &str, rating: f64, votes: u64| {
+            let mut item = douban_item(title, rating, votes);
+            item.abstract_ = format!("{author} / 出版社 / 2020 / 45");
+            item
+        };
+        let pool = vec![
+            with_author("活着", "余华", 9.4, 100),
+            with_author("活着", "张三", 6.1, 5),
+        ];
+        // 作者对得上：取对的那本。
+        assert_eq!(douban_from_pool("活着", "余华", &pool).unwrap().raw, 9.4);
+        assert_eq!(douban_from_pool("活着", "张三 著", &pool).unwrap().raw, 6.1);
+        // 作者对不上：不张冠李戴。
+        assert!(douban_from_pool("活着", "李四", &pool).is_none());
+        // 库里没有作者：退回第一条（老行为）。
+        assert_eq!(douban_from_pool("活着", "", &pool).unwrap().raw, 9.4);
     }
 
     // ------------------------------------------------------------------ collect

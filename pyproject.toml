@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "每日书单：Z-Library 书单推荐、线上书库浏览与一键下载，自带后台管理"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-only" }
 authors = [{ name = "NeoHou" }]
 keywords = ["z-library", "ebooks", "recommendation", "douban", "epub"]
 

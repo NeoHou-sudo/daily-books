@@ -90,11 +90,6 @@ void main() {
       expect(PageTurnPage.defaultDuration(ReaderPageTurn.simulation),
           const Duration(milliseconds: 340));
     });
-
-    test('降级阈值是连续的 3 帧超过 24ms', () {
-      expect(degradeFrameThresholdFrames, 3);
-      expect(degradeFrameMilliseconds, 24);
-    });
   });
 
   group('字重', () {

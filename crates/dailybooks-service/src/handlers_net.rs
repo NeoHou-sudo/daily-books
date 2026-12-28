@@ -464,8 +464,25 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
         .get("force")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // 6 小时内探测过的地址：先用 3 秒快速确认一次还活着，活着就直接返回，不重新全量探测。
-    if !force && method == "auto" && last_good_is_fresh(&conn)? {
+    let value = discover_zlib_address(&conn, &settings, &method, force)?;
+    set_session(svc, None);
+    Ok(value)
+}
+
+/// 探测并记住一个可用的 Z-Library 入口（`zlib.address.refresh` 与下载任务共用）。
+pub(crate) fn discover_zlib_address(
+    conn: &Connection,
+    settings: &Value,
+    method: &str,
+    force: bool,
+) -> Result<Value, String> {
+    let method = method.trim().to_ascii_lowercase();
+    let method = if method.is_empty() {
+        "auto".to_string()
+    } else {
+        method
+    };
+    if !force && method == "auto" && last_good_is_fresh(conn)? {
         if let Some((addr, source)) = cached_address(&conn)? {
             if door::probe_reachable(&addr, 3.0).ok {
                 return Ok(json!({
@@ -482,7 +499,7 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
     let mut candidates: Vec<String> = Vec::new();
     let mut preferred: Vec<String> = Vec::new();
 
-    let last = store::get_state(&conn, "last_good").map_err(|e| e.to_string())?;
+    let last = store::get_state(conn, "last_good").map_err(|e| e.to_string())?;
     let last_domains: Vec<String> = last
         .as_ref()
         .and_then(|v| v.get("domains"))
@@ -509,7 +526,7 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
     }
 
     // 1. Magic Email 回信里的个人入口
-    let mail_entry = store::get_state(&conn, "mail_address")
+    let mail_entry = store::get_state(conn, "mail_address")
         .map_err(|e| e.to_string())?
         .and_then(|v| {
             v.get("address")
@@ -520,18 +537,16 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
     if let Some(addr) = mail_entry {
         if method == "mail" {
             push_unique(&mut candidates, addr.clone());
-            record_last_good(&conn, &addr, "mail", &candidates, &last_domains)?;
-            set_session(svc, None);
-            return Ok(json!({
+            record_last_good(conn, &addr, "mail", &candidates, &last_domains)?;
+                        return Ok(json!({
                 "ok": true, "address": addr, "source": "mail", "candidates": candidates,
             }));
         }
         if method == "auto" {
             push_unique(&mut candidates, addr.clone());
             if door::probe_reachable(&addr, timeout).ok {
-                record_last_good(&conn, &addr, "mail", &candidates, &last_domains)?;
-                set_session(svc, None);
-                return Ok(json!({
+                record_last_good(conn, &addr, "mail", &candidates, &last_domains)?;
+                                return Ok(json!({
                     "ok": true, "address": addr, "source": "mail", "candidates": candidates,
                 }));
             }
@@ -567,9 +582,8 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
                     } else {
                         base_norm
                     };
-                    record_last_good(&conn, &addr, "config", &candidates, &probed.domains)?;
-                    set_session(svc, None);
-                    return Ok(json!({
+                    record_last_good(conn, &addr, "config", &candidates, &probed.domains)?;
+                                        return Ok(json!({
                         "ok": true, "address": addr, "source": "config", "candidates": candidates,
                     }));
                 }
@@ -589,9 +603,8 @@ fn zlib_address_refresh(svc: &AppService, params: &Value) -> Result<Value, Strin
         } else {
             result.source.clone()
         };
-        record_last_good(&conn, &address, &source, &candidates, &result.domains)?;
-        set_session(svc, None);
-        return Ok(json!({
+        record_last_good(conn, &address, &source, &candidates, &result.domains)?;
+                return Ok(json!({
             "ok": true, "address": address, "source": source, "candidates": candidates,
         }));
     }
@@ -984,6 +997,7 @@ pub(crate) fn queue_download(
         quota_stamp,
         handle,
         fallback_bases,
+        session: svc.zlib.clone(),
         format_order,
         disabled_formats,
     });

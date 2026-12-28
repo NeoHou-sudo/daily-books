@@ -105,12 +105,57 @@ pub fn suggest_url(title: &str) -> Result<Option<String>, crate::zlib::NetError>
     suggest_url_at(DOUBAN_BASE, title)
 }
 
+/// 豆瓣联想接口返回的一条结果（v3.8 AC2 / AC4）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuggestHit {
+    pub url: String,
+    pub title: String,
+    /// 联想接口给的作者（`author_name`，可能为空）。
+    pub author: String,
+    /// 封面图地址（`pic`）。
+    pub cover: String,
+}
+
+/// 用书名 + 作者找豆瓣条目：联想接口按书名查，结果里挑作者对得上的那条。
+///
+/// 作者为空时取第一条；作者对不上且只有一条没写作者的结果时仍接受，否则返回 `None`（不张冠李戴）。
+pub fn suggest_book(title: &str, author: &str) -> Result<Option<SuggestHit>, crate::zlib::NetError> {
+    let hits = suggest_items_at(DOUBAN_BASE, title)?;
+    Ok(pick_suggest_hit(&hits, author))
+}
+
+fn pick_suggest_hit(hits: &[SuggestHit], author: &str) -> Option<SuggestHit> {
+    let books: Vec<&SuggestHit> = hits
+        .iter()
+        .filter(|h| !h.url.is_empty() && h.url.contains("/subject/"))
+        .collect();
+    if author.trim().is_empty() {
+        return books.first().map(|h| (*h).clone());
+    }
+    if let Some(hit) = books
+        .iter()
+        .find(|h| !h.author.trim().is_empty() && dailybooks_core::taxonomy::authors_match(author, &h.author))
+    {
+        return Some((*hit).clone());
+    }
+    if books.len() == 1 && books[0].author.trim().is_empty() {
+        return Some(books[0].clone());
+    }
+    None
+}
+
 /// `suggest_url` 的可指定站点版本（测试用本地 mock 服务器）。
 fn suggest_url_at(base: &str, title: &str) -> Result<Option<String>, crate::zlib::NetError> {
+    let hits = suggest_items_at(base, title)?;
+    Ok(parse_suggest_subject(&hits))
+}
+
+/// 请求联想接口并解析成条目列表（`suggest_url_at` 与 `suggest_book` 共用）。
+fn suggest_items_at(base: &str, title: &str) -> Result<Vec<SuggestHit>, crate::zlib::NetError> {
     use crate::zlib::NetError;
     let q = title.trim();
     if q.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let url = format!("{base}/j/subject_suggest?q={}", urlencoding::encode(q));
     let client = reqwest::blocking::Client::builder()
@@ -132,17 +177,40 @@ fn suggest_url_at(base: &str, title: &str) -> Result<Option<String>, crate::zlib
             message: "豆瓣联想接口失败".to_string(),
         });
     }
-    Ok(parse_suggest_subject(&body))
+    Ok(parse_suggest_items(&body))
 }
 
-/// 从联想接口的 JSON 数组里取第一条 `/subject/` 地址。
-fn parse_suggest_subject(body: &str) -> Option<String> {
-    let items: serde_json::Value = serde_json::from_str(body).ok()?;
+/// 解析联想接口的 JSON 数组。
+fn parse_suggest_items(body: &str) -> Vec<SuggestHit> {
+    let Ok(items) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let text_of = |item: &serde_json::Value, key: &str| -> String {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
     items
-        .as_array()?
-        .iter()
-        .filter_map(|item| item.get("url").and_then(|v| v.as_str()))
-        .map(|u| u.trim().to_string())
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|item| SuggestHit {
+                    url: text_of(item, "url"),
+                    title: text_of(item, "title"),
+                    author: text_of(item, "author_name"),
+                    cover: text_of(item, "pic"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 从解析好的联想结果里取第一条 `/subject/` 地址。
+fn parse_suggest_subject(hits: &[SuggestHit]) -> Option<String> {
+    hits.iter()
+        .map(|h| h.url.clone())
         .find(|u| u.contains("/subject/"))
 }
 
@@ -391,6 +459,29 @@ mod tests {
             logs[0].0
         );
         assert_eq!(logs[0].1, "https://book.douban.com/");
+    }
+
+    #[test]
+    fn suggest_book_picks_the_author_matched_entry() {
+        let hits = parse_suggest_items(
+            r#"[
+              {"title":"活着","url":"https://book.douban.com/subject/1/","author_name":"张三","pic":"https://img3.doubanio.com/a.jpg"},
+              {"title":"活着","url":"https://book.douban.com/subject/2/","author_name":"余华","pic":"https://img3.doubanio.com/b.jpg"}
+            ]"#,
+        );
+        assert_eq!(hits.len(), 2);
+        let hit = pick_suggest_hit(&hits, "余华 著").unwrap();
+        assert_eq!(hit.url, "https://book.douban.com/subject/2/");
+        assert_eq!(hit.cover, "https://img3.doubanio.com/b.jpg");
+        // 作者对不上：不张冠李戴。
+        assert!(pick_suggest_hit(&hits, "李四").is_none());
+        // 没给作者：取第一条。
+        assert_eq!(pick_suggest_hit(&hits, "").unwrap().url, "https://book.douban.com/subject/1/");
+        // 只有一条且没写作者：接受。
+        let authorless = parse_suggest_items(
+            r#"[{"title":"活着","url":"https://book.douban.com/subject/3/","pic":"https://img3.doubanio.com/c.jpg"}]"#,
+        );
+        assert_eq!(pick_suggest_hit(&authorless, "余华").unwrap().url, "https://book.douban.com/subject/3/");
     }
 
     #[test]

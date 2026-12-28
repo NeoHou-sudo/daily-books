@@ -5,6 +5,11 @@
 一套自带后台的书单工具：后端负责登录 Z-Library、抓候选、算推荐、下载电子书，
 前台是网页和安卓 App。
 
+**v3.8.0（2026-12-28）**：推荐和详情页的信息更靠谱——卡片有真封面、豆瓣评分优先、同名书按作者匹配、搜索结果的书写能点进详情看豆瓣简介和相似书籍；
+推荐改成「书—标签—作者—类型」图上的个性化传播，首屏不再清一色无限流和传统文学；栏目改成横向标签；
+TXT / 在线书的仿真翻页换成移植自开源阅读（Legado）的卷曲算法；Z-Library 下载入口被拦时自动换入口并说明原因；
+没价格的书按 30 元计。**仓库协议改为 GPL-3.0**（见文末「许可」）。
+
 **v3.7.0（2026-12-27）**：EPUB / PDF 翻页动画按设置真的动（仿真 = 3D 翻页，滑动 = 两页一起动，覆盖 = 新页盖上来）；
 阅读页背景默认跟随手机深浅色，深色下文字看得清、PDF 反色；EPUB 封面 / 目录 / 进度条修好；
 MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐页搜索框占满、额度变右侧悬浮条并在进入时联网刷新；
@@ -46,6 +51,40 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
 
+## v3.8.0 新增（2026-12-28）：推荐与详情页修复 + 图传播推荐 + 横向栏目 + Legado 卷曲翻页
+
+- **刷新只转一个圈**：点「换一批」/ 下拉刷新时整屏只有一个加载提示，右上角按钮转圈、遮罩转圈、「正在换一批…」都去掉了。
+- **卡片真封面 + 豆瓣评分优先**：Z-Library 的「COVER NOT AVAILABLE」占位图换成豆瓣真封皮；只要查到豆瓣评分就显示「x.x 豆瓣」。
+- **同名书按作者匹配**：书名相同、作者不同的书，封面 / 评分 / 简介不会张冠李戴。
+- **推荐算法**：不再用写死的 6 个搜索词，改成「书—标签—作者—类型」图上的个性化传播打分（不训练的图算法）+ 多样性限制；
+  「为你推荐」首屏变成存在主义心理治疗 / 清代地方政府 / 祥瑞 / 真事隐这类书，不再清一色无限流和传统文学。
+- **栏目横着排成标签**：为你推荐 / Z-Library 推荐 / 豆瓣榜单 / Z-Library 全本…，点哪个只显示哪一栏；Z-Library 推荐栏只留中文书。
+- **搜索结果能点进详情**：豆瓣评分、简介、短评、出版信息、当当价格、下载都在；底部多了「相似书籍」10 本。
+- **没价格按 30 元计**：「阅读生涯」的已节约金额里，查不到价格的书按 30 元算。
+- **仿真翻页按 Legado 重做（TXT / 在线书）**：手指拖动时纸页卷起、露出背面；算法移植自开源阅读分支 `HapeLee/legado-with-MD3`（GPL-3.0）。
+- **下载不再一直转圈**：入口被拦（HTTP 503 / 403）自动换备用入口，界面写「当前入口被拦截或连不上，正在换入口重试…」，约 2 分钟给出失败结果。
+
+验收记录：[`docs/ship/2026-12-28-v38-evidence/`](docs/ship/2026-12-28-v38-evidence/)
+（**EPUB / PDF 的网页阅读器没有换成 Legado 卷曲**；换入口后下载成功没能在模拟器上验证；《地煞七十二变》没能在模拟器复现；明细见该目录 README）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/01-feed-tabs.jpg" width="230"><br>刷新时整屏只有一个转圈</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/12-feed-douban-rating.jpg" width="230"><br>为你推荐：真封面 + 豆瓣分优先</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/31-zrec-chinese-only.jpg" width="230"><br>Z-Library 推荐栏只留中文书</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/26-search-detail-douban.jpg" width="230"><br>搜索结果点进去：豆瓣 9.4 + 简介 + 短评</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/27-search-detail-related.jpg" width="230"><br>详情页底部相似书籍 10 本</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/08-curl-drag-mid.jpg" width="230"><br>仿真翻页：手指拖动纸页卷起</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/29-download-retry-note.jpg" width="230"><br>入口被拦：说明正在换入口重试</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/30-download-failed-timeout.jpg" width="230"><br>约 2 分钟给出失败结果</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v38-evidence/shots/03-feed-new-algo.jpg" width="230"><br>没价格的书按 30 元计</td>
+  </tr>
+</table>
+
 ## v3.7.0 新增（2026-12-27）：阅读器动画与深色自适应 + EPUB 修复 + MOBI/AZW3 + PDF 重排 + 推荐更准
 
 - **翻页动画跟随设置**：EPUB / PDF 以前选什么都只是滑一下。现在覆盖 / 滑动 / 仿真（3D 翻页）/ 无动画 / 淡入淡出都按设置动，设置页只置灰「上下滚动」。
@@ -55,7 +94,7 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
 - **PDF 重排**：底栏「重排」按钮，把文字按段落重排成可上下滚动的正文，再点一次回到原版式。
 - **线上书库直接下载**：详情弹窗里的「下载」按钮，点了在 App 里下载并加入书架。
 - **推荐页**：搜索框占满整行；剩余额度变右侧悬浮浮条；进入推荐页 / 搜索时联网刷新额度；候选池按家族配比，括号里的类型标签也能归类。
-- **对标开源阅读**：查了官方和主流分支（`HapeLee/legado-with-MD3`，7958★）的功能清单，按清单逐项补齐；代码全部自己写，没有复制对方代码或素材。
+- **对标开源阅读**：查了官方和主流分支（`HapeLee/legado-with-MD3`，7958★）的功能清单，按清单逐项补齐；v3.7 的代码全部自己写，没有复制对方代码或素材（v3.8 起仿真翻页移植了对方的卷曲算法，协议随之改为 GPL-3.0）。
   详见 [`docs/ship/2026-12-27-legado-fork-research.md`](docs/ship/2026-12-27-legado-fork-research.md)。
 
 验收记录：[`docs/ship/2026-12-27-v37-evidence/`](docs/ship/2026-12-27-v37-evidence/)
@@ -134,19 +173,19 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/01-feed-home.png" width="230"><br>推荐页：搜索框 + 豆瓣评分标识</td>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/03-shuffle-after.png" width="230"><br>点刷新后换了一批</td>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/04-pulldown.png" width="230"><br>页面最顶部下拉换一批</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/01-feed-home.jpg" width="230"><br>推荐页：搜索框 + 豆瓣评分标识</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/03-shuffle-after.jpg" width="230"><br>点刷新后换了一批</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/04-pulldown.jpg" width="230"><br>页面最顶部下拉换一批</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/12-simulation-fold.png" width="230"><br>「仿真」翻页中间帧：纸页折起</td>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/09-settings-pageturn.png" width="230"><br>翻页方式 6 种 + 动画时长</td>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/10-settings-header-footer.png" width="230"><br>页眉页脚三栏 + 九宫格</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/12-simulation-fold.jpg" width="230"><br>「仿真」翻页中间帧：纸页折起</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/09-settings-pageturn.jpg" width="230"><br>翻页方式 6 种 + 动画时长</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/10-settings-header-footer.jpg" width="230"><br>页眉页脚三栏 + 九宫格</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/14-tts-highlight.png" width="230"><br>听书：正在读的段落换强调色 + 播放面板</td>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/16-detail-douban.png" width="230"><br>详情页：豆瓣评分与评分人数</td>
-    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/06-search-need-login.png" width="230"><br>推荐页搜索框（未登录提示）</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/14-tts-highlight.jpg" width="230"><br>听书：正在读的段落换强调色 + 播放面板</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/16-detail-douban.jpg" width="230"><br>详情页：豆瓣评分与评分人数</td>
+    <td align="center"><img src="docs/ship/2026-12-27-feed-reader-fixes-evidence/shots/06-search-need-login.jpg" width="230"><br>推荐页搜索框（未登录提示）</td>
   </tr>
 </table>
 
@@ -164,19 +203,19 @@ Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/01-feed-online.png" width="230"><br>推荐页：Z-Library 首页推荐（带来源标识）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/02-zlib-privacy.png" width="230"><br>授权与隐私：5 个开关</td>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/03-clear-dialog.png" width="230"><br>清除已保存的历史（二次确认）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/01-feed-online.jpg" width="230"><br>推荐页：Z-Library 首页推荐（带来源标识）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/02-zlib-privacy.jpg" width="230"><br>授权与隐私：5 个开关</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/03-clear-dialog.jpg" width="230"><br>清除已保存的历史（二次确认）</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/05-detail-douban.png" width="230"><br>详情页：豆瓣简介 + 高赞短评</td>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/07-search-panel.png" width="230"><br>书内全文搜索（写明搜索范围）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/08-tts-menu.png" width="230"><br>听书：音色 / 朗读引擎 / 定时关闭</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/05-detail-douban.jpg" width="230"><br>详情页：豆瓣简介 + 高赞短评</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/07-search-panel.jpg" width="230"><br>书内全文搜索（写明搜索范围）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/08-tts-menu.jpg" width="230"><br>听书：音色 / 朗读引擎 / 定时关闭</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/09-sleep-timer.png" width="230"><br>听书定时关闭</td>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/10-font-import.png" width="230"><br>自定义字体导入</td>
-    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/04-cleared-snack.png" width="230"><br>清除后的结果提示</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/09-sleep-timer.jpg" width="230"><br>听书定时关闭</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/10-font-import.jpg" width="230"><br>自定义字体导入</td>
+    <td align="center"><img src="docs/ship/2026-12-26-zlib-feed-evidence/shots/04-cleared-snack.jpg" width="230"><br>清除后的结果提示</td>
   </tr>
 </table>
 
@@ -187,9 +226,9 @@ Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/21-v321-zlib-page.png" width="230"><br>Z-Library 页：获取最新网址返回 z-lib.by</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/22-v321-login-attempt.png" width="230"><br>点登录：界面不卡，显示「登录中…」</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/23-v321-login-not-503.png" width="230"><br>错误账号：提示「邮箱密码不对」而不是 503</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/21-v321-zlib-page.jpg" width="230"><br>Z-Library 页：获取最新网址返回 z-lib.by</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/22-v321-login-attempt.jpg" width="230"><br>点登录：界面不卡，显示「登录中…」</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/23-v321-login-not-503.jpg" width="230"><br>错误账号：提示「邮箱密码不对」而不是 503</td>
   </tr>
 </table>
 
@@ -202,19 +241,19 @@ Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/12-v320-settings-bottom.png" width="230"><br>设置拉到底：关于 + 检测更新 + 点 Star</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/13-v320-check-update.png" width="230"><br>检测更新：已是最新版本</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/14-v320-shelf-card.png" width="230"><br>书架顶部：已读时长 · 读完本数 · 节约金额</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/12-v320-settings-bottom.jpg" width="230"><br>设置拉到底：关于 + 检测更新 + 点 Star</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/13-v320-check-update.jpg" width="230"><br>检测更新：已是最新版本</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/14-v320-shelf-card.jpg" width="230"><br>书架顶部：已读时长 · 读完本数 · 节约金额</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/15-v320-achievements.png" width="230"><br>阅读生涯：四个大数字 + 连续天数</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/16-v320-achievements-badges.png" width="230"><br>17 枚徽章（未解锁显示进度）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/17-v320-achievements-words.png" width="230"><br>读几页后累计字数增加</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/15-v320-achievements.jpg" width="230"><br>阅读生涯：四个大数字 + 连续天数</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/16-v320-achievements-badges.jpg" width="230"><br>17 枚徽章（未解锁显示进度）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/17-v320-achievements-words.jpg" width="230"><br>读几页后累计字数增加</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/18-v320-llm-dialog.png" width="230"><br>大模型表单：文字不再压边框</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/19-v320-zlib-fields.png" width="230"><br>Z-Library 输入框修复</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/20-v320-star-browser.png" width="230"><br>点 Star 打开项目主页</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/18-v320-llm-dialog.jpg" width="230"><br>大模型表单：文字不再压边框</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/19-v320-zlib-fields.jpg" width="230"><br>Z-Library 输入框修复</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/20-v320-star-browser.jpg" width="230"><br>点 Star 打开项目主页</td>
   </tr>
 </table>
 
@@ -226,14 +265,14 @@ Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/01-tabbar-shelf.png" width="230"><br>胶囊栏：选中高亮占满整格</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/02-feed-no-buttons.png" width="230"><br>推荐页：没有任何加载按钮</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/03-feed-exhausted.png" width="230"><br>滑到底：已经到底了，下拉可重新开始</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/01-tabbar-shelf.jpg" width="230"><br>胶囊栏：选中高亮占满整格</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/02-feed-no-buttons.jpg" width="230"><br>推荐页：没有任何加载按钮</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/03-feed-exhausted.jpg" width="230"><br>滑到底：已经到底了，下拉可重新开始</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/04-reader-cutout-footer.png" width="230"><br>挖孔屏：正文避开摄像头 + 页脚页码</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/05-turn-mid-animation.png" width="230"><br>翻页动画中间帧（新页不透明，无重影）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/07-zlib-offline-error.png" width="230"><br>获取网址失败：中文原因，界面不卡</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/04-reader-cutout-footer.jpg" width="230"><br>挖孔屏：正文避开摄像头 + 页脚页码</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/05-turn-mid-animation.jpg" width="230"><br>翻页动画中间帧（新页不透明，无重影）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-mature-reader-evidence/shots/07-zlib-offline-error.jpg" width="230"><br>获取网址失败：中文原因，界面不卡</td>
   </tr>
 </table>
 
@@ -244,24 +283,24 @@ Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/01-shelf.png" width="230"><br>书架（开源阅读样式）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/02-detail-intro.png" width="230"><br>书籍详情：推荐理由 + 豆瓣简介</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/03b-detail-price.png" width="230"><br>书籍详情：出版信息 + 当当价格</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/01-shelf.jpg" width="230"><br>书架（开源阅读样式）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/02-detail-intro.jpg" width="230"><br>书籍详情：推荐理由 + 豆瓣简介</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/03b-detail-price.jpg" width="230"><br>书籍详情：出版信息 + 当当价格</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/04-reader-menu.png" width="230"><br>阅读器（开源阅读式菜单）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/05-reader-settings.png" width="230"><br>阅读设置（字号 / 行距 / 段距 / 页边距）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/06-reader-toc.png" width="230"><br>目录（章节搜索）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/04-reader-menu.jpg" width="230"><br>阅读器（开源阅读式菜单）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/05-reader-settings.jpg" width="230"><br>阅读设置（字号 / 行距 / 段距 / 页边距）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/06-reader-toc.jpg" width="230"><br>目录（章节搜索）</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/07-reader-progress.png" width="230"><br>进度（页码 / 百分比 / 时间轴）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/09-settings-dir.png" width="230"><br>设置（四级目录）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/10-zlib.png" width="230"><br>Z-Library（登录 / 网址 / 下载）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/07-reader-progress.jpg" width="230"><br>进度（页码 / 百分比 / 时间轴）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/09-settings-dir.jpg" width="230"><br>设置（四级目录）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/10-zlib.jpg" width="230"><br>Z-Library（登录 / 网址 / 下载）</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/11-llm.png" width="230"><br>大模型服务商</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/12-llm-add.png" width="230"><br>新增大模型服务商</td>
-    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/08-shelf-longpress.png" width="230"><br>书架长按菜单</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/11-llm.jpg" width="230"><br>大模型服务商</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/12-llm-add.jpg" width="230"><br>新增大模型服务商</td>
+    <td align="center"><img src="docs/ship/2026-12-26-android-legado-reader/shots/08-shelf-longpress.jpg" width="230"><br>书架长按菜单</td>
   </tr>
 </table>
 
@@ -270,12 +309,12 @@ Z-Library：先出「Z-Library 首页推荐」，登录后自动换成「为你�
 
 <table>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/01-shelf-grid.png" width="360"><br>书架（开源阅读样式）</td>
-    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/03-reader-menu.png" width="360"><br>阅读器（开源阅读式菜单）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/01-shelf-grid.jpg" width="360"><br>书架（开源阅读样式）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/03-reader-menu.jpg" width="360"><br>阅读器（开源阅读式菜单）</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/04-reader-settings.png" width="360"><br>阅读设置</td>
-    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/05-reader-toc.png" width="360"><br>目录（当前章高亮）</td>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/04-reader-settings.jpg" width="360"><br>阅读设置</td>
+    <td align="center"><img src="docs/ship/2026-12-26-desktop-legado-reader/shots/05-reader-toc.jpg" width="360"><br>目录（当前章高亮）</td>
   </tr>
 </table>
 
@@ -583,7 +622,11 @@ Windows 记得放行防火墙。
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+**GPL-3.0**（v3.8.0 起；v3.7.0 及以前是 MIT）。见 [LICENSE](LICENSE)。
+
+原因：v3.8.0 的仿真翻页（TXT / 在线书）移植了开源阅读分支 `HapeLee/legado-with-MD3` 的卷曲翻页算法，
+该仓库是 GPL-3.0，按 GPL 的「传染」规则，本仓库整体随之改为 GPL-3.0。移植的文件与来源记在 [NOTICE](NOTICE)。
+别人拿到安装包时，你有义务提供对应源码（本仓库即源码）。
 
 书单里的书籍信息来自 Z-Library、豆瓣等公开渠道，仅供个人选书参考。
 请遵守你所在地区的版权法规，支持正版购买。

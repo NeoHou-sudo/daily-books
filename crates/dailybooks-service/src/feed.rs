@@ -10,7 +10,10 @@
 
 use chrono::Datelike;
 use crate::{get_i64_or, require_str, AppService};
-use dailybooks_core::{catalog, recommender, taxonomy, Booklist, CatalogBook, DoubanItem, Snapshot};
+use dailybooks_core::{
+    catalog, recommender, taste_graph, taxonomy, Booklist, BookSeed, CatalogBook, DoubanItem,
+    Snapshot,
+};
 use dailybooks_store as store;
 use rusqlite::Connection;
 use rand::Rng;
@@ -320,12 +323,13 @@ fn item_title(item: &Value) -> String {
 }
 
 /// 从 `douban_content` 读豆瓣评分（10 分制）与评分人数；没有返回 `(0.0, 0)`。
-fn douban_fields(conn: &Connection, title: &str) -> (f64, i64) {
-    let key = taxonomy::core_key(title);
-    if key.is_empty() {
+///
+/// v3.8 AC4：按「书名 + 作者」查（同名不同作者互不串内容）。
+fn douban_fields(conn: &Connection, title: &str, author: &str) -> (f64, i64) {
+    if store::content_key(title, author).is_empty() {
         return (0.0, 0);
     }
-    match store::get_douban_content(conn, &key) {
+    match store::get_douban_content_for(conn, title, author) {
         Ok(Some(content)) => (content.rating, content.votes),
         _ => (0.0, 0),
     }
@@ -347,7 +351,7 @@ fn catalog_cover(conn: &Connection, title: &str) -> String {
 }
 
 fn catalog_item(conn: &Connection, book: &CatalogBook) -> Value {
-    let (douban_rating, douban_votes) = douban_fields(conn, &book.title);
+    let (douban_rating, douban_votes) = douban_fields(conn, &book.title, &book.author);
     json!({
         "title": book.title,
         "author": book.author,
@@ -371,7 +375,7 @@ fn catalog_item(conn: &Connection, book: &CatalogBook) -> Value {
 }
 
 fn download_item(conn: &Connection, row: &store::DownloadRecord) -> Value {
-    let (douban_rating, douban_votes) = douban_fields(conn, &row.title);
+    let (douban_rating, douban_votes) = douban_fields(conn, &row.title, &row.author);
     json!({
         "title": row.title,
         "author": "",
@@ -442,19 +446,72 @@ fn online_items(conn: &Connection, snap: &Snapshot, owned: &HashSet<String>) -> 
     // 先分语言块（中文 → 未知 → 英文）：稳定排序，同块内保持原顺序。
     items.sort_by_key(|item| language_rank(item));
     // 块内按口味降序（作者 + 分类一起打分，稳定排序不打乱语言块）。
+    sort_by_taste(conn, &mut items);
+    items.into_iter().collect()
+}
+
+/// 按书库口味（作者 + 分类 + 图传播分）降序做稳定排序。
+fn sort_by_taste(conn: &Connection, items: &mut [Value]) {
     let taste = TasteContext::load(conn);
+    let graph = graph_scores(conn, items);
     items.sort_by(|a, b| {
         let score_of = |item: &Value| -> f64 {
             let title = item.get("title").and_then(Value::as_str).unwrap_or("");
             let author = item.get("author").and_then(Value::as_str).unwrap_or("");
             let category = item.get("category").and_then(Value::as_str).unwrap_or("");
-            taste.score(title, author, category)
+            let base = taste.score(title, author, category);
+            let key = taxonomy::core_key(title);
+            let g = graph.get(&key).copied().unwrap_or(0.0);
+            base * (1.0 - recommender::GRAPH_WEIGHT + recommender::GRAPH_WEIGHT * g)
         };
         score_of(b)
             .total_cmp(&score_of(a))
             .then_with(|| std::cmp::Ordering::Equal)
     });
-    items.into_iter().collect()
+}
+
+/// 图传播分（v3.8 AC9）：书库 / 下载记录当种子，items 当待打分 → 书名键 → 0~1。
+fn graph_scores(conn: &Connection, items: &[Value]) -> std::collections::HashMap<String, f64> {
+    let library = catalog::library_rows(conn).unwrap_or_default();
+    let downloads = catalog::snapshot_downloads(conn).unwrap_or_default();
+    let mut seed_keys: HashSet<String> = HashSet::new();
+    let mut seeds: Vec<taste_graph::GraphBook> = Vec::new();
+    for (rows, weight) in [(&library, 1.0), (&downloads, 0.8)] {
+        for row in rows.iter() {
+            let key = taxonomy::core_key(&row.title);
+            if key.is_empty() || !seed_keys.insert(key.clone()) {
+                continue;
+            }
+            seeds.push(taste_graph::GraphBook {
+                key,
+                title: row.title.clone(),
+                author: row.author.clone(),
+                category: String::new(),
+                weight,
+            });
+        }
+    }
+    if seeds.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let candidates: Vec<taste_graph::GraphBook> = items
+        .iter()
+        .filter_map(|item| {
+            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+            let key = taxonomy::core_key(title);
+            if key.is_empty() {
+                return None;
+            }
+            Some(taste_graph::GraphBook {
+                key,
+                title: title.to_string(),
+                author: item.get("author").and_then(Value::as_str).unwrap_or("").to_string(),
+                category: item.get("category").and_then(Value::as_str).unwrap_or("").to_string(),
+                weight: 0.0,
+            })
+        })
+        .collect();
+    taste_graph::score_candidates(&seeds, &candidates).scores
 }
 
 /// 把搜索卡片 / 快照条目拼成推荐卡片。
@@ -512,7 +569,7 @@ fn online_item(
     } else {
         ("Z-Library 热门", "Z-Library 热门榜单")
     };
-    let (douban_rating, douban_votes) = douban_fields(conn, &title);
+    let (douban_rating, douban_votes) = douban_fields(conn, &title, &author);
     Some(json!({
         "title": title,
         "author": author,
@@ -541,17 +598,16 @@ fn language_rank(item: &Value) -> u8 {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_lowercase();
-    if matches!(language.as_str(), "chinese" | "zh" | "中文") {
+    // 标题里有汉字就算中文书（页面标的语言可能是 english）。
+    let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+    if title
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
         return 0;
     }
-    if language.is_empty() {
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-        if title
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-        {
-            return 0;
-        }
+    if matches!(language.as_str(), "chinese" | "zh" | "中文") {
+        return 0;
     }
     if matches!(language.as_str(), "english" | "en") {
         return 1;
@@ -606,7 +662,7 @@ fn column_today(conn: &Connection, owned: &HashSet<String>) -> Vec<Value> {
             if empty {
                 obj.insert("source_label".to_string(), Value::String("为你推荐".to_string()));
             }
-            let (rating, votes) = douban_fields(conn, book.title.as_str());
+            let (rating, votes) = douban_fields(conn, book.title.as_str(), book.author.as_str());
             obj.insert("douban_rating".to_string(), json!(rating));
             obj.insert("douban_votes".to_string(), json!(votes));
             obj.insert("column".to_string(), json!(Column::Today.id()));
@@ -633,7 +689,11 @@ fn column_zrec(conn: &Connection, base: &str, owned: &HashSet<String>) -> Vec<Va
         Ok(snap) => snap,
         Err(_) => return Vec::new(),
     };
-    let mut items = online_items(conn, &snap, owned);
+    // 只留中文书：Z-Library 首页推荐 / 热门榜单里英文书很多，中文读者用不上。
+    let mut items: Vec<Value> = online_items(conn, &snap, owned)
+        .into_iter()
+        .filter(|item| language_rank(item) == 0)
+        .collect();
     // 搜索缓存派生候选并进池（同步预热过，只读不联网）。
     let keywords: Vec<&str> = taxonomy::HOT_QUERIES.iter().map(|s| *s).collect();
     for card in recommender::search_cache_cards(conn, &keywords) {
@@ -643,11 +703,15 @@ fn column_zrec(conn: &Connection, base: &str, owned: &HashSet<String>) -> Vec<Va
             .unwrap_or("zsearch")
             .to_string();
         if let Some(item) = online_item(conn, &card, &raw_source, owned, Column::Zrec.id()) {
-            items.push_back(item);
+            if language_rank(&item) == 0 {
+                items.push(item);
+            }
         }
     }
+    // 合并后统一按口味排（中文块内口味好的在前）。
+    sort_by_taste(conn, &mut items);
     let _ = base;
-    items.into_iter().collect()
+    items
 }
 
 /// 「豆瓣榜单」：`douban_pool.json`（中文优先 + 口味 + 评分）。
@@ -662,6 +726,14 @@ fn column_douban(conn: &Connection, base: &str, pool: &[DoubanItem], owned: &Has
     let current_year = chrono::Local::now().date_naive().year();
     let candidates = recommender::build_douban_candidates(&pool, owned, current_year, &excluded);
     let taste = TasteContext::load(conn);
+    // v3.8 AC9：图传播分叠加到口味分上（同作者 / 同标签簇的豆瓣书靠前）。
+    let graph = {
+        let seed_titles: Vec<Value> = candidates
+            .iter()
+            .map(|c| json!({"title": c.title, "author": c.author, "category": c.category}))
+            .collect();
+        graph_scores(conn, &seed_titles)
+    };
     let mut items: Vec<(f64, f64, Value)> = Vec::new();
     for cand in candidates {
         if cand.title.trim().is_empty() {
@@ -672,7 +744,9 @@ fn column_douban(conn: &Connection, base: &str, pool: &[DoubanItem], owned: &Has
         } else {
             cand.note.clone()
         };
-        let score = taste.score(&cand.title, &cand.author, &cand.category);
+        let g = graph.get(&cand.key).copied().unwrap_or(0.0);
+        let score = taste.score(&cand.title, &cand.author, &cand.category)
+            * (1.0 - recommender::GRAPH_WEIGHT + recommender::GRAPH_WEIGHT * g);
         items.push((score, cand.rating, json!({
             "title": cand.title,
             "author": cand.author,
@@ -901,6 +975,8 @@ fn take_column(
     } else {
         false
     };
+    // v3.8 AC2 / AC3 / AC4：这一页卡片补真封面与豆瓣评分（本地优先，最多联网 8 张）。
+    crate::card_enrich::enrich_cards(conn, &mut out);
     let column_index = session.column_index;
     let cursor_text = format!("{}:{}:{}", column.id(), pending_empty, column_index);
     Ok((out, has_more, cursor_text, warming, reset))
@@ -1527,7 +1603,7 @@ mod tests {
     fn column_zrec_keeps_online_books_and_skips_owned() {
         // 公开推荐（Z-Library 推荐 + 热门）进「Z-Library 推荐」栏；已拥有（书架）的不再推荐。
         let conn = memory_conn();
-        seed_snapshot(&conn, &["三体", "剑来"], &["Popular One"]);
+        seed_snapshot(&conn, &["三体", "剑来"], &["热门书"]);
         conn.execute(
             "INSERT INTO bookshelf(book_key, title) VALUES('k1', '三体')",
             [],
@@ -1538,15 +1614,26 @@ mod tests {
         let titles: Vec<String> = items.iter().map(item_title).collect();
         assert!(!titles.contains(&"三体".to_string()), "已拥有的书不该再推：{titles:?}");
         assert!(titles.contains(&"剑来".to_string()), "{titles:?}");
-        assert!(titles.contains(&"Popular One".to_string()), "{titles:?}");
+        assert!(titles.contains(&"热门书".to_string()), "{titles:?}");
         assert_eq!(items[0]["column"], "zrec");
+    }
+
+    #[test]
+    fn column_zrec_keeps_only_chinese_books() {
+        // v3.8：Z-Library 首页推荐 / 热门榜单里英文书很多，中文读者用不上 → 只留中文书。
+        let conn = memory_conn();
+        seed_snapshot(&conn, &["三体", "剑来", "Dune", "Sapiens"], &["Popular One"]);
+        let owned = store::owned_title_keys(&conn).unwrap();
+        let items = column_zrec(&conn, "", &owned);
+        let titles: Vec<String> = items.iter().map(item_title).collect();
+        assert_eq!(titles, vec!["三体", "剑来"], "只留中文书：{titles:?}");
     }
 
     #[test]
     fn column_zrec_does_not_filter_adult_titles() {
         // v3.4 AC10：成人词表停用，无论设置写什么都不再过滤。
         let conn = memory_conn();
-        seed_snapshot(&conn, &["某本（略）", "正常书", "Erotic Tales"], &[]);
+        seed_snapshot(&conn, &["某本（略）", "正常书", "夜色撩人"], &[]);
         store::save_settings(&conn, &json!({"zlib_hide_adult": true})).unwrap();
         let owned = store::owned_title_keys(&conn).unwrap();
         let items = column_zrec(&conn, "", &owned);

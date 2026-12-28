@@ -170,6 +170,9 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   /// 栏目的显示顺序（与 [columns] 的顺序一致）。
   final List<String> _columnOrder = <String>[];
 
+  /// 当前选中的栏目（横向二级类目只显示这一栏的内容）。
+  String _activeColumnId = '';
+
   /// 引擎返回了 `columns` 就走栏目化；没有（老后端）就退回单栏瀑布流。
   bool _columnMode = false;
 
@@ -291,34 +294,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     if (pixels < _lastPrefetchPixels + _prefetchAgainDelta) return;
     _lastPrefetchPixels = pixels;
     if (_columnMode) {
-      // 栏目化：把「栏底最靠近屏幕底部」的那一栏续上下一批（离屏栏不加载，
-      // 避免滑到哪儿全栏一起抢请求）。
-      final _FeedColumn? target = _bottomVisibleColumn();
-      if (target == null) return;
-      _loadColumn(target.id);
+      // 栏目化：只给当前选中的栏目续下一批（其它栏目点标签时再加载）。
+      if (_activeColumnId.isNotEmpty) _loadColumn(_activeColumnId);
       return;
     }
     // 老后端退回路径：单栏无限滚动。
     if (!_legacyLoadingMore && !_loading && !_exhausted) _loadMore();
-  }
-
-  /// 栏底最靠近屏幕底部的那一栏（离屏栏的 key 还没挂到节点上，拿不到就跳过）。
-  _FeedColumn? _bottomVisibleColumn() {
-    _FeedColumn? best;
-    double bestBottom = -1;
-    for (final String id in _columnOrder) {
-      final _FeedColumn column = _columns[id]!;
-      final RenderBox? box =
-          column.key.currentContext?.findRenderObject() as RenderBox?;
-      if (box == null) continue;
-      final double bottom =
-          box.localToGlobal(const Offset(0, 0)).dy + box.size.height;
-      if (bestBottom < 0 || bottom > bestBottom) {
-        bestBottom = bottom;
-        best = column;
-      }
-    }
-    return best;
   }
 
   /// 顶部下拉 / 右上角「换一批」：所有栏目一起 `shuffle:true` 重取第一页。
@@ -353,6 +334,7 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   void _clearColumns() {
     _columns.clear();
     _columnOrder.clear();
+    _activeColumnId = '';
     _legacyCards.clear();
     _legacyLeftIdx.clear();
     _legacyRightIdx.clear();
@@ -757,6 +739,11 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     // `feed.start` 已把当前栏的第一页带回（`books` + `column`），先铺进去；
     // 其余栏目由 [_loadInitialColumns] 各自取自己的第一页。
     final String current = '${res['column'] ?? ''}'.trim();
+    if (_activeColumnId.isEmpty || !_columns.containsKey(_activeColumnId)) {
+      _activeColumnId = current.isNotEmpty && _columns.containsKey(current)
+          ? current
+          : (_columnOrder.isEmpty ? '' : _columnOrder.first);
+    }
     final _FeedColumn? first =
         current.isNotEmpty ? _columns[current] : null;
     if (first != null) {
@@ -914,16 +901,9 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         actions: <Widget>[
           IconButton(
             tooltip: _refreshing ? '正在换一批…' : '换一批',
-            // 请求中不是「无反馈置灰」：图标换成转圈，同时盖在内容上的
-            // 「正在换一批…」提示条一直在（见 _scrimOverlay）。
             onPressed: (_loading || _refreshing) ? null : _shuffleFromBar,
-            icon: _refreshing
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2.2, color: kPrimary),
-                  )
-                : const Icon(Icons.autorenew_rounded),
+            // v3.8 AC1：请求中只置灰图标，不再多转一个圈（整屏只留一个加载提示）。
+            icon: const Icon(Icons.autorenew_rounded),
           ),
         ],
       ),
@@ -932,45 +912,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildBody() {
+    // v3.8 AC1：刷新 / 同步 / 首次加载都只在 [_buildBodyInner] 里出一个转圈。
     return RefreshIndicator(
       onRefresh: _onPullRefresh,
       color: kPrimary,
       displacement: 52,
-      child: _refreshing ? _scrimOverlay(_buildBodyInner()) : _buildBodyInner(),
-    );
-  }
-
-  /// 下拉 / 点右上角按钮「换一批」时盖在内容上面的转圈提示。
-  Widget _scrimOverlay(Widget body) {
-    return Stack(
-      children: <Widget>[
-        Positioned.fill(child: body),
-        Positioned.fill(
-          child: IgnorePointer(
-            child: Container(
-              color: Colors.white.withValues(alpha: 0.5),
-              alignment: Alignment.center,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  SizedBox(
-                    width: 30,
-                    height: 30,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2.6, color: kPrimary),
-                  ),
-                  SizedBox(height: 10),
-                  Text(
-                    '正在换一批…',
-                    style:
-                        TextStyle(fontSize: 12.5, color: kMuted, height: 1.4),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
+      child: _buildBodyInner(),
     );
   }
 
@@ -979,7 +926,11 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       return EmptyState(
           kind: EmptyStateKind.engineUnavailable, onRetry: _retryBridge);
     }
-    if (_syncing && _hasNoCards) {
+    // v3.8 AC1：同步 / 首次加载 / 刷新在没书时只显示「一个」转圈 + 当前步骤。
+    if ((_syncing || _loading || _refreshing) && _hasNoCards) {
+      final String step = _syncStep.isNotEmpty
+          ? _syncStep
+          : (_syncing ? '正在同步 Z-Library 数据，请稍后…' : '正在加载推荐…');
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -988,33 +939,10 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
             const SizedBox(height: 14),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 28),
-              child: Text(
-                _syncStep.isEmpty
-                    ? '正在同步 Z-Library 数据，请稍后…'
-                    : _syncStep,
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.5),
-              ),
+              child: Text(step,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.5)),
             ),
-          ],
-        ),
-      );
-    }
-    if (_loading && _hasNoCards) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
-            const CircularProgressIndicator(color: kPrimary),
-            if (_syncStep.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 14),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 28),
-                child: Text(_syncStep,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.5)),
-              ),
-            ],
           ],
         ),
       );
@@ -1044,6 +972,7 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     return Column(
       children: <Widget>[
         _searchBar(),
+        if (_columnMode && _columnOrder.isNotEmpty) _columnTabs(),
         Expanded(
           child: Stack(
             children: <Widget>[
@@ -1058,6 +987,63 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         if (_showSearchSheet) _searchSheet(),
       ],
     );
+  }
+
+  /// 横向二级类目（v3.8）：各栏目做成标签横着排，点哪个就只显示哪一栏。
+  Widget _columnTabs() {
+    return SizedBox(
+      height: 46,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(10, 4, 10, 6),
+        children: <Widget>[
+          for (final String id in _columnOrder)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: _columnTab(_columns[id]!),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _columnTab(_FeedColumn column) {
+    final bool selected = column.id == _activeColumnId;
+    return InkWell(
+      key: ValueKey<String>('feed-column-tab-${column.id}'),
+      borderRadius: BorderRadius.circular(18),
+      onTap: () => _selectColumn(column.id),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? kPrimary : Colors.transparent,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: selected ? kPrimary : kLine),
+        ),
+        child: Text(
+          column.title,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? Colors.white : kInk,
+            height: 1.2,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 切换栏目：只换当前显示的那一栏，没加载过的栏目这时才去取第一页。
+  void _selectColumn(String id) {
+    if (id == _activeColumnId) return;
+    setState(() => _activeColumnId = id);
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    _lastPrefetchPixels = -1;
+    final _FeedColumn? column = _columns[id];
+    if (column != null && column.items.isEmpty && !column.loading) {
+      _loadColumn(id);
+    }
   }
 
   /// 一本文也没有（栏目模式看各栏，老后端路径看单栏卡片）。
@@ -1499,8 +1485,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       if (ext.isNotEmpty) ext.toUpperCase(),
     ].where((String s) => s.isNotEmpty).join(' · ');
     final bool busy = _downloading.contains(index);
-    return Container(
+    // v3.8 AC7：整行可点，进书籍详情页（豆瓣简介 / 评分 / 短评 / 下载）。
+    return InkWell(
       key: ValueKey<String>('feed-search-card-$index'),
+      borderRadius: BorderRadius.circular(10),
+      onTap: () => _openBook(feedItemFromJson(card)),
+      child: Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
@@ -1521,7 +1511,9 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
               ],
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 4),
+          Icon(Icons.chevron_right_rounded, size: 18, color: kMuted),
+          const SizedBox(width: 4),
           OutlinedButton(
             key: ValueKey<String>('feed-search-download-$index'),
             onPressed: busy ? null : () => _downloadSearchCard(index),
@@ -1541,6 +1533,7 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -1548,24 +1541,32 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   ///
   /// 空栏（没有卡片、也没在加载）直接不占位；栏与栏之间互不影响。
   Widget _columnScroll() {
-    final List<_FeedColumn> visible = <_FeedColumn>[];
-    for (final String id in _columnOrder) {
-      final _FeedColumn column = _columns[id]!;
-      // 空栏不显示；但报错或正在后台准备的栏要显示标题行（一栏失败只影响这一栏）。
-      if (column.items.isEmpty &&
-          column.error.isEmpty &&
-          !column.warming) continue;
-      visible.add(column);
-    }
+    final _FeedColumn? column =
+        _activeColumnId.isEmpty ? null : _columns[_activeColumnId];
+    final bool hasContent = column != null &&
+        (column.items.isNotEmpty ||
+            column.error.isNotEmpty ||
+            column.warming ||
+            column.loading);
     return CustomScrollView(
       controller: _scroll,
       physics: const AlwaysScrollableScrollPhysics(),
       slivers: <Widget>[
-        for (final _FeedColumn column in visible)
+        if (column != null && hasContent)
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(10, 4, 10, 12),
             sliver: SliverToBoxAdapter(
               child: _columnSection(column),
+            ),
+          )
+        else
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Text(
+                '这一栏暂时没有书，下拉可重新开始',
+                style: TextStyle(fontSize: 12.5, color: kMuted),
+              ),
             ),
           ),
         SliverPadding(

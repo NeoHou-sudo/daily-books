@@ -2366,15 +2366,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     _scheduleProgress(_currentProgressParams());
   }
 
-  /// 仿真翻页在低端机掉帧自动降级为覆盖翻页时的提示（只提示一次，避免刷屏）。
-  bool _simulationDegradedShown = false;
-
-  void _notifySimulationDegraded() {
-    if (_simulationDegradedShown) return;
-    _simulationDegradedShown = true;
-    _showSnack('当前设备渲染仿真翻页较慢，已自动改用覆盖翻页');
-  }
-
   bool _prevPage() {
     // 手动翻页：清掉听书高亮（照开源阅读行为：翻页不留上一段的高亮）。
     _ttsClearHighlight();
@@ -2790,7 +2781,6 @@ class _ReaderScreenState extends State<ReaderScreen>
         duration: Duration(milliseconds: _config.pageAnimSpeed.round()),
         // 自动阅读等回调：动画播完才继续计时下一页。
         onPageTurned: () => _pageTurnDone = true,
-        onDegraded: _notifySimulationDegraded,
         // 跟手翻页：手指拖到哪画到哪（六种模式共用同一个偏移量）。
         dragProgress: _turnProgress,
         layoutWidth: pageW,
@@ -3050,7 +3040,6 @@ class _ReaderScreenState extends State<ReaderScreen>
         perspective: 0.25,
         duration: Duration(milliseconds: _config.pageAnimSpeed.round()),
         onPageTurned: () => _pageTurnDone = true,
-        onDegraded: _notifySimulationDegraded,
         dragProgress: _turnProgress,
         layoutWidth: pageW,
         dragging: _turnDragging,

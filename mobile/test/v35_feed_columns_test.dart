@@ -157,21 +157,32 @@ void main() {
         <String>['zrec', 'douban']);
     expect(bridge.columnParams.first['session_id'], 's1');
     expect(bridge.columnParams.first['cursor'], '');
-    expect(find.text('为你推荐'), findsOneWidget);
+    // v3.8：栏目改成横向二级类目标签，只显示选中的那一栏。
+    for (final String id in <String>['today', 'zrec', 'douban', 'complete', 'catalog', 'downloads']) {
+      expect(find.byKey(ValueKey<String>('feed-column-tab-$id')), findsOneWidget);
+    }
+    // 标签 + 栏标题都写着栏目名。
+    expect(find.text('为你推荐'), findsNWidgets(2));
     expect(find.text('今日甲'), findsOneWidget);
-    // 第二栏在首屏之外：滑下来才 build 出来（标题行紧贴本栏卡片）。
-    await _scrollTo(tester, 'Z-Library 推荐');
-    expect(find.text('Z-Library 推荐'), findsOneWidget);
+    expect(find.text('推荐甲'), findsNothing, reason: '没点标签时不显示别的栏');
+
+    // 点「Z-Library 推荐」标签：切到那一栏（标题行紧贴本栏卡片）。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-zrec')));
+    await tester.pumpAndSettle();
     expect(find.text('推荐甲'), findsOneWidget);
+    expect(find.text('今日甲'), findsNothing);
     // 标题行带副标题 + 只刷本栏的刷新图标。
     expect(find.text('按书库种子算的新书'), findsOneWidget);
     expect(find.byKey(const Key('feed-column-refresh-zrec')), findsOneWidget);
-    // 取不到书的栏（豆瓣池还没预热）连标题行都不显示。
-    expect(find.text('豆瓣榜单'), findsNothing);
-    // 每栏底部一个显式「加载更多」（有货的栏才显示）。
-    await _scrollTo(tester, '加载更多');
-    expect(find.text('加载更多'), findsNWidgets(2));
+    // 栏底有显式「加载更多」。
+    expect(find.byKey(const Key('feed-column-more-zrec')), findsOneWidget);
     expect(find.text('本栏到底了，下拉可重新开始'), findsNothing);
+
+    // 点「豆瓣榜单」标签：这栏没取到书 → 显示空栏提示，不出卡片也不出标题行。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-douban')));
+    await tester.pumpAndSettle();
+    expect(find.text('这一栏暂时没有书，下拉可重新开始'), findsOneWidget);
+    expect(find.byKey(const Key('feed-column-refresh-douban')), findsNothing);
   });
 
   testWidgets('滑到底部：只给本栏发 feed.column，带上游标', (WidgetTester tester) async {
@@ -270,13 +281,14 @@ void main() {
     await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
     await tester.pumpAndSettle();
     expect(find.text('今日甲'), findsOneWidget);
-    // 「Z-Library 推荐」栏在首屏之外，滑下来才 build 出来。
-    await _scrollTo(tester, '推荐甲');
+    // 点「Z-Library 推荐」标签：切到那一栏。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-zrec')));
+    await tester.pumpAndSettle();
     expect(find.text('推荐甲'), findsOneWidget);
 
-    // 点「为你推荐」栏自己的刷新图标：shuffle:true 只带 column=today。
-    await tester.ensureVisible(find.byKey(const Key('feed-column-refresh-today')));
-    await tester.pump();
+    // 切回「为你推荐」，点本栏自己的刷新图标：shuffle:true 只带 column=today。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-today')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('feed-column-refresh-today')));
     await tester.pumpAndSettle();
 
@@ -284,8 +296,9 @@ void main() {
     expect(req['column'], 'today');
     expect(req['shuffle'], isTrue);
     expect(find.text('今日甲'), findsOneWidget);
-    // 滑回「Z-Library 推荐」栏：它的卡片还在（没被刷今天的请求清掉）。
-    await _scrollTo(tester, '推荐甲');
+    // 切回「Z-Library 推荐」栏：它的卡片还在（没被刷今天的请求清掉）。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-zrec')));
+    await tester.pumpAndSettle();
     expect(find.text('推荐甲'), findsOneWidget,
         reason: '刷一栏不能把别的栏卡片清掉');
   });
@@ -301,12 +314,14 @@ void main() {
     await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
     await tester.pumpAndSettle();
 
-    // 「Z-Library 推荐」栏在首屏之外，滑下来才 build 出来。
-    await _scrollTo(tester, '这一栏取书失败，稍后重试');
+    // 点「Z-Library 推荐」标签：这栏失败 → 栏内显示中文报错。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-zrec')));
+    await tester.pumpAndSettle();
     expect(find.text('这一栏取书失败，稍后重试'), findsOneWidget);
-    // 别的栏不受影响。
+    // 别的栏不受影响：切回「为你推荐」卡片还在。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-today')));
+    await tester.pumpAndSettle();
     expect(find.text('今日甲'), findsOneWidget);
-    await _scrollTo(tester, '加载更多');
     expect(find.text('加载更多'), findsOneWidget);
   });
 
@@ -325,11 +340,16 @@ void main() {
     await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
     await tester.pumpAndSettle();
 
-    expect(find.text('为你推荐'), findsOneWidget);
-    // 取不到书的栏直接不出现（标题、副标题、加载更多都不显示）。
-    expect(find.text('豆瓣榜单'), findsNothing);
-    expect(find.text('下载记录'), findsNothing);
+    expect(find.text('今日甲'), findsOneWidget);
+    // 取不到书的栏：标签还在，但切过去只显示空栏提示（标题、副标题、加载更多都不显示）。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-douban')));
+    await tester.pumpAndSettle();
+    expect(find.text('这一栏暂时没有书，下拉可重新开始'), findsOneWidget);
     expect(find.byKey(const Key('feed-column-refresh-douban')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-downloads')));
+    await tester.pumpAndSettle();
+    expect(find.text('这一栏暂时没有书，下拉可重新开始'), findsOneWidget);
+    expect(find.byKey(const Key('feed-column-refresh-downloads')), findsNothing);
   });
 
   testWidgets('某栏 warming：栏内显示「正在准备本栏数据」，不显示报错',

@@ -1,0 +1,18 @@
+每日书单（daily-books）
+Copyright (C) 2026 NeoHou
+
+本项目采用 GNU General Public License v3.0（GPL-3.0）许可，全文见 LICENSE 文件。
+
+本项目包含移植自开源阅读（Legado）的代码：
+  - 项目：legado-with-MD3（https://github.com/HapeLee/legado-with-MD3）
+  - 许可：GNU General Public License v3.0
+  - 移植内容：
+      mobile/lib/reader/legado_curl.dart
+        ← feature/reader/core/transition/PageCurlGeometry.kt
+        ← feature/reader/core/transition/ReaderCanvasSurface.kt（折页绘制与阴影）
+      mobile/test/legado_curl_test.dart
+        ← feature/reader/core/transition/PageCurlGeometryTest.kt
+  - 移植方式：仅做 Dart 语法转换与 Compose Canvas → dart:ui Canvas 的绘制接口替换，
+    算法逐行对应。原项目版权归其贡献者所有。
+
+由于 GPL-3.0 的传染性，本项目整体按 GPL-3.0 发布；分发安装包时须同时提供源码。

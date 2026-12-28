@@ -217,6 +217,17 @@ CREATE TABLE IF NOT EXISTS douban_content (
     votes      INTEGER NOT NULL DEFAULT 0,
     fetched_at REAL NOT NULL DEFAULT 0
 );
+
+-- v3.8 AC2 / AC3 / AC4: 推荐卡片补全缓存（封面 / 豆瓣评分，按「书名|作者」键）
+CREATE TABLE IF NOT EXISTS card_cache (
+    key        TEXT PRIMARY KEY,
+    cover      TEXT NOT NULL DEFAULT '',
+    rating     REAL NOT NULL DEFAULT 0,
+    votes      INTEGER NOT NULL DEFAULT 0,
+    url        TEXT NOT NULL DEFAULT '',
+    author     TEXT NOT NULL DEFAULT '',
+    fetched_at REAL NOT NULL DEFAULT 0
+);
 "#;
 
 pub const SCHEMA_VERSION: &str = "3";

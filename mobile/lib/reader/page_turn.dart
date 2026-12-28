@@ -4,30 +4,22 @@
 /// 速度 / 距离决定「翻过去 / 回弹」，用 [AnimationController] 线性补完（`LinearEasing`）。
 /// - [ReaderPageTurn.cover] 覆盖：旧页滑出、露出底下已经铺好的新页；
 /// - [ReaderPageTurn.swipe] 滑动：旧页与新页同时反向移动；
-/// - [ReaderPageTurn.simulation] 仿真：按手指落点算折角（两条二次贝塞尔 + 折痕交点 +
-///   背面镜像 + 三组阴影，交点不合法时退化为整页直出）；帧耗时连续 3 帧超过 24ms
-///   自动降级为 [ReaderPageTurn.cover] 并回调 [PageTurnPage.onDegraded]（提示一次）；
+/// - [ReaderPageTurn.simulation] 仿真：移植自开源阅读（Legado）的折页几何（见
+///   `legado_curl.dart`），当前页 / 下一页截成位图后画折页：折角正面、背面镜像、三组阴影；
+///   不再按帧率自动降级（以前低端机会悄悄变成「覆盖」，看起来就像滑动）；
 /// - [ReaderPageTurn.none] 无动画：直接切换；
 /// - [ReaderPageTurn.fade] 淡入淡出：两页交叉溶解；
 /// - [ReaderPageTurn.scroll] 上下滚动由上层直接给滚动视图，本文件不参与。
 library;
 
-import 'dart:math' as math;
-import 'dart:ui' as ui show Gradient;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/painting.dart' show TextScaler;
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 
+import 'legado_curl.dart';
 import 'reader_theme.dart';
-
-/// 折角仿真翻页里「阴影宽度」的基准（像素，与开源阅读观感接近）。
-const double simulationShadowWidth = 25;
-
-/// 降级阈值：一帧画多少毫秒就算「卡」，连续 [degradeFrameThresholdFrames] 帧触发降级。
-const double degradeFrameMilliseconds = 24;
-
-/// 连续多少帧超时才降级（避免偶发抖动误判）。
-const int degradeFrameThresholdFrames = 3;
 
 /// 抬手判定的速度阈值（像素/秒）：甩得够快就翻过去，否则看距离。
 const double flingVelocityPixelsPerSecond = 300;
@@ -55,7 +47,6 @@ class PageTurnPage extends StatefulWidget {
     this.background,
     this.onPageTurned,
     this.duration,
-    this.onDegraded,
     this.dragProgress = 0.0,
     this.layoutWidth = 0.0,
     this.dragging = false,
@@ -87,9 +78,6 @@ class PageTurnPage extends StatefulWidget {
   /// 动画时长。不传时用「与翻页方式匹配的默认时长」
   /// （见 [PageTurnPage.defaultDuration]）。
   final Duration? duration;
-
-  /// 仿真翻页在低端机上连续掉帧后自动降级为覆盖翻页时回调一次。
-  final VoidCallback? onDegraded;
 
   /// 手指拖动进度（0 = 停在上一页，1 = 已经翻到新页）。
   ///
@@ -159,20 +147,12 @@ class _PageTurnPageState extends State<PageTurnPage>
   AnimationController? _controller;
   bool _animating = false;
 
-  /// 实际使用的翻页方式：仿真翻页在低端机上会自动降级为覆盖翻页。
-  ReaderPageTurn _turn = ReaderPageTurn.cover;
-
-  /// 帧耗时连续超时的计数（降级判定用）。
-  int _slowFrames = 0;
-
-  /// 上一次绘制的时刻（算单帧耗时用）。
-  DateTime? _lastFrameAt;
-
-  /// 状态是否已销毁（帧回调是全局的，不能再 remove，靠这个标志拦住）。
-  bool _disposedState = false;
-
-  /// 降级提示是否已经发过（只提示一次）。
-  bool _degradedNotified = false;
+  /// 当前页 / 下一页的位图快照（折页仿真用；截不到时退回整页直出，不降级成别的动画）。
+  final GlobalKey _baseKey = GlobalKey();
+  final GlobalKey _revealKey = GlobalKey();
+  ui.Image? _baseImage;
+  ui.Image? _revealImage;
+  bool _capturing = false;
 
   /// 跟手预览的目标页标识与内容（`pageId` 尚未变化时先画出「拖出来的那一页」）。
   Object? _previewId;
@@ -190,13 +170,10 @@ class _PageTurnPageState extends State<PageTurnPage>
   @override
   void initState() {
     super.initState();
-    _turn = widget.turn;
     _current = widget.child;
     _currentId = widget.pageId;
     _previewId = widget.previewId;
     _previewChild = widget.previewChild;
-    // 每帧结束后量一次耗时，超过阈值连续累积。
-    WidgetsBinding.instance.addPostFrameCallback(_measureFrame);
   }
 
   @override
@@ -209,50 +186,70 @@ class _PageTurnPageState extends State<PageTurnPage>
     // 页码没变就只同步内容，不播动画（字号 / 进度保存等重建时不会乱跳）。
     if (widget.pageId == _currentId) {
       _current = widget.child;
-      _turn = widget.turn;
       return;
     }
-    _turn = widget.turn;
     _runTurn();
-  }
-
-  /// 一帧画完后的耗时检测：仿真翻页连续 3 帧 > 24ms 就降级。
-  void _measureFrame(Duration elapsed) {
-    if (_disposedState) return;
-    // 每帧都要续订：只注册一次的话只会量到建页那一帧，掉帧降级永远不会触发。
-    WidgetsBinding.instance.addPostFrameCallback(_measureFrame);
-    final DateTime? last = _lastFrameAt;
-    final DateTime now = DateTime.now();
-    _lastFrameAt = now;
-    if (last == null) return;
-    final double milliseconds = now.difference(last).inMicroseconds / 1000.0;
-    if (_turn != ReaderPageTurn.simulation || !_animating) {
-      _slowFrames = 0;
-      return;
-    }
-    if (milliseconds > degradeFrameMilliseconds) {
-      _slowFrames++;
-      if (_slowFrames >= degradeFrameThresholdFrames && !_degradedNotified) {
-        _degradedNotified = true;
-        _slowFrames = 0;
-        _turn = ReaderPageTurn.cover;
-        if (mounted) {
-          widget.onDegraded?.call();
-          // 当前这次过渡用「覆盖」方式重播，视觉上不打断阅读。
-          _runTurn();
-        }
-      }
-    } else {
-      _slowFrames = 0;
-    }
   }
 
   @override
   void dispose() {
-    _disposedState = true;
+    _baseImage?.dispose();
+    _revealImage?.dispose();
     _controller?.dispose();
     liveProgress.dispose();
     super.dispose();
+  }
+
+  /// 截一张页位图（折页仿真用）；截不到返回 `null`。
+  Future<ui.Image?> _captureBoundary(GlobalKey key) async {
+    final RenderObject? object = key.currentContext?.findRenderObject();
+    if (object is! RenderRepaintBoundary) return null;
+    try {
+      return await object.toImage(pixelRatio: 1.0);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 帧画完后把当前页 / 下一页截成位图，下一帧折页就能画出来。
+  void _scheduleCapture() {
+    if (_capturing) return;
+    _capturing = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      _capturing = false;
+      if (!mounted) return;
+      final ui.Image? base = await _captureBoundary(_baseKey);
+      final ui.Image? reveal = await _captureBoundary(_revealKey);
+      if (!mounted) {
+        base?.dispose();
+        reveal?.dispose();
+        return;
+      }
+      if (base == null && reveal == null) return;
+      final ui.Image? oldBase = _baseImage;
+      final ui.Image? oldReveal = _revealImage;
+      setState(() {
+        _baseImage = base ?? oldBase;
+        _revealImage = reveal ?? oldReveal;
+      });
+      // 旧位图等这一帧画完再释放（画布可能还在用它）。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!identical(oldBase, _baseImage)) oldBase?.dispose();
+        if (!identical(oldReveal, _revealImage)) oldReveal?.dispose();
+      });
+    });
+  }
+
+  /// 翻页结束后清掉位图快照。
+  void _clearImages() {
+    final ui.Image? oldBase = _baseImage;
+    final ui.Image? oldReveal = _revealImage;
+    _baseImage = null;
+    _revealImage = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      oldBase?.dispose();
+      oldReveal?.dispose();
+    });
   }
 
   void _runTurn() {
@@ -270,8 +267,7 @@ class _PageTurnPageState extends State<PageTurnPage>
     _previous = _current;
     _current = widget.child;
     _currentId = widget.pageId;
-    _slowFrames = 0;
-    _lastFrameAt = null;
+    _clearImages();
 
     _progress = CurvedAnimation(parent: live, curve: PageTurnPage.completionCurve);
     setState(() => _animating = true);
@@ -283,6 +279,7 @@ class _PageTurnPageState extends State<PageTurnPage>
       (_) {
         if (!mounted) return;
         _previous = null;
+        _clearImages();
         setState(() => _animating = false);
         widget.onPageTurned?.call();
       },
@@ -301,8 +298,7 @@ class _PageTurnPageState extends State<PageTurnPage>
 
   @override
   Widget build(BuildContext context) {
-    // 降级后的方式（仿真 → 覆盖）优先于用户配置。
-    final ReaderPageTurn turn = _animating ? _turn : widget.turn;
+    final ReaderPageTurn turn = widget.turn;
 
     if (turn == ReaderPageTurn.scroll) {
       return widget.child;
@@ -426,300 +422,59 @@ class _PageTurnPageState extends State<PageTurnPage>
     );
   }
 
-  /// 折角仿真：新页铺底，折角（两条二次贝塞尔）从一侧往中间扫过，
-  /// 折痕处叠一条阴影，折角背面用镜像绘制。
+  /// 折角仿真（v3.8：移植自开源阅读 Legado 的折页几何）。
+  ///
+  /// 两张页都留在树里（被画布盖住），截成位图后由 [CurlPagePainter] 按 Legado
+  /// 的顺序画：底页 → 折页下方露出的下一页 → 翻起页背面（镜像）→ 三组阴影。
+  /// 位图还没截好的头一两帧先显示原页（不降级成别的动画）。
   Widget _buildSimulation(double t, Widget previous, Widget next) {
-    final int dir = widget.direction >= 0 ? 1 : -1;
-    return Stack(
-      fit: StackFit.expand,
-      children: <Widget>[
-        ClipRect(child: _opaque(next)),
-        ClipRect(child: _opaque(previous)),
-        CustomPaint(
-          size: Size.infinite,
-          painter: SimulationPainter(
-            progress: t,
-            direction: dir,
-            background: widget.background,
-            dragProgress: widget.dragging ? t : null,
-            dragWidth: widget.layoutWidth > 0 ? widget.layoutWidth : null,
-          ),
-        ),
-      ],
+    final bool nextDir = widget.direction >= 0;
+    final CurlDirection dir = nextDir ? CurlDirection.next : CurlDirection.previous;
+    final bool previewing = widget.dragging && widget.previewId != null;
+    final bool ready = _baseImage != null && _revealImage != null;
+    if (!ready) _scheduleCapture();
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double width =
+            constraints.maxWidth.isFinite ? constraints.maxWidth : 320;
+        final double height =
+            constraints.maxHeight.isFinite ? constraints.maxHeight : 560;
+        // 跟手时触点跟着手指；抬手后从起点（programmaticX）线性走到终点（settledX）。
+        final double startX = nextDir ? width * 0.9 : 0.0;
+        final double endX = nextDir ? -width : width;
+        final double rawX = nextDir ? width * (1 - t) : width * t;
+        final double touchX = previewing
+            ? CurlTouchPolicy.dragX(dir, rawX, width)
+            : startX + (endX - startX) * t;
+        final CurlPoint corner =
+            nextDir ? CurlPoint(width, 0) : CurlPoint(0, height);
+        final double touchY = nextDir ? 1.0 : height;
+        final PageCurlFrame? frame = PageCurlGeometry.calculate(
+          width,
+          height,
+          touchX,
+          touchY,
+          lockedCorner: corner,
+        );
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            RepaintBoundary(key: _revealKey, child: _opaque(next)),
+            RepaintBoundary(key: _baseKey, child: _opaque(previous)),
+            if (ready)
+              CustomPaint(
+                size: Size.infinite,
+                painter: CurlPagePainter(
+                  frame: frame,
+                  base: _baseImage,
+                  reveal: _revealImage,
+                  background: widget.background ?? const Color(0xFFF4EFE4),
+                ),
+              ),
+          ],
+        );
+      },
     );
-  }
-}
-
-/// 折角边缘（二次贝塞尔：起点 [start] → 控制点 [control] → 终点 [end]）与页面边框的交点。
-///
-/// 返回按曲线参数升序排好的交点；以下情况返回 `null`（交点不合法，落在页外），
-/// 仿真翻页此时退化为整页直出（不画折角）：
-/// - 曲线（连同控制点带出的弧度）有任何一段落在页面外；
-/// - 与页面边框的交点不足两个（定不出折角边缘）。
-List<Offset>? simulationFoldBorderIntersections(
-  Offset start,
-  Offset control,
-  Offset end,
-  Size size, {
-  double epsilon = 0.5,
-}) {
-  if (size.width <= 0 || size.height <= 0) return null;
-  final Rect allowed = Rect.fromLTWH(0, 0, size.width, size.height).inflate(epsilon);
-
-  Offset pointAt(double t) {
-    final double u = 1.0 - t;
-    return Offset(
-      u * u * start.dx + 2 * u * t * control.dx + t * t * end.dx,
-      u * u * start.dy + 2 * u * t * control.dy + t * t * end.dy,
-    );
-  }
-
-  // 先把曲线采样一遍：只要有一点跑出页面，交点就不合法。
-  const int samples = 64;
-  for (int i = 0; i <= samples; i++) {
-    if (!allowed.contains(pointAt(i / samples))) return null;
-  }
-
-  final List<double> ts = <double>[0.0, 1.0];
-  // 解 a t^2 + b t + c = target，取 (0, 1) 内的根。
-  void solveLine(double a, double b, double c, double target) {
-    final double c0 = c - target;
-    if (a.abs() < 1e-9) {
-      if (b.abs() < 1e-9) return;
-      final double t = -c0 / b;
-      if (t > 0 && t < 1) ts.add(t);
-      return;
-    }
-    final double disc = b * b - 4 * a * c0;
-    if (disc < 0) return;
-    final double root = math.sqrt(disc);
-    for (final double t in <double>[(-b - root) / (2 * a), (-b + root) / (2 * a)]) {
-      if (t > 0 && t < 1) ts.add(t);
-    }
-  }
-
-  // 与四条边求交点：x = 0 / x = W / y = 0 / y = H。
-  for (final double border in <double>[0, size.width]) {
-    solveLine(start.dx - 2 * control.dx + end.dx, 2 * (control.dx - start.dx), start.dx, border);
-  }
-  for (final double border in <double>[0, size.height]) {
-    solveLine(start.dy - 2 * control.dy + end.dy, 2 * (control.dy - start.dy), start.dy, border);
-  }
-  ts.sort();
-  bool onBorder(Offset p) =>
-      p.dx.abs() <= epsilon ||
-      (p.dx - size.width).abs() <= epsilon ||
-      p.dy.abs() <= epsilon ||
-      (p.dy - size.height).abs() <= epsilon;
-  final List<Offset> hits = <Offset>[];
-  for (final double t in ts) {
-    final Offset p = pointAt(t.clamp(0.0, 1.0).toDouble());
-    if (!allowed.contains(p)) return null;
-    // 端点不在边框上就不算交点（否则曲线整段在页内也会被当成「有两个交点」）。
-    if (!onBorder(p)) continue;
-    if (hits.any((Offset q) => (q - p).distance <= epsilon)) continue;
-    hits.add(p);
-  }
-  if (hits.length < 2) return null;
-  return hits;
-}
-
-/// 折角仿真的几何：折痕位置 + 折角边缘（二次贝塞尔）+ 与页面边框的交点。
-class SimulationFold {
-  const SimulationFold({
-    required this.creaseX,
-    required this.curl,
-    required this.creaseTop,
-    required this.creaseBottom,
-    required this.edgeMid,
-    required this.intersections,
-  });
-
-  final double creaseX;
-  final double curl;
-  final Offset creaseTop;
-  final Offset creaseBottom;
-
-  /// 折角边缘（二次贝塞尔）的控制点。
-  final Offset edgeMid;
-
-  /// 折角边缘与页面边框的交点（见 [simulationFoldBorderIntersections]）。
-  final List<Offset> intersections;
-
-  /// 按页面尺寸与进度算折角几何；折角边缘与页面边框的交点不合法（落在页外）时返回 `null`，
-  /// 调用方退化为整页直出。
-  static SimulationFold? compute({
-    required Size size,
-    required double progress,
-    required int direction,
-  }) {
-    if (size.width <= 0 || size.height <= 0) return null;
-    final double p = progress.clamp(0.0, 1.0);
-    final bool flipLeft = direction < 0;
-    // 折角「翻起宽度」：随进度从一侧顶到另一侧。
-    final double foldWidth = (size.width * (1.05 - p)).clamp(0.0, size.width * 1.05);
-    final double creaseX = flipLeft ? foldWidth : size.width - foldWidth;
-    // 折痕两侧的贝塞尔控制点：让折角有弧度，而不是生硬的直角。
-    final double curl = (size.width * 0.06).clamp(8.0, size.width * 0.22);
-    final Offset creaseTop = Offset(creaseX, 0);
-    final Offset creaseBottom = Offset(creaseX, size.height);
-    final Offset edgeMid = flipLeft
-        ? Offset(foldWidth + curl, size.height * 0.5)
-        : Offset(size.width - foldWidth - curl, size.height * 0.5);
-    final List<Offset>? intersections = simulationFoldBorderIntersections(
-      creaseTop,
-      edgeMid,
-      creaseBottom,
-      size,
-    );
-    if (intersections == null) return null;
-    return SimulationFold(
-      creaseX: creaseX,
-      curl: curl,
-      creaseTop: creaseTop,
-      creaseBottom: creaseBottom,
-      edgeMid: edgeMid,
-      intersections: intersections,
-    );
-  }
-}
-
-/// 折角仿真翻页的绘制器：折角起点跟手（由 [progress] 驱动）、300ms 量级的动画。
-class SimulationPainter extends CustomPainter {
-  SimulationPainter({
-    required this.progress,
-    this.direction = 1,
-    this.background,
-    this.dragProgress,
-    this.dragWidth,
-    this.fold,
-  });
-
-  /// 翻页进度 0–1。
-  final double progress;
-
-  /// 翻页方向：`1` = 折角从右往左翻，`-1` = 从左往右。
-  final int direction;
-
-  /// 纸张底色（折角正反两面的取色基准）。
-  final Color? background;
-
-  /// 跟手时的进度（非跟手为 `null`，按 [progress] 走动画）。
-  final double? dragProgress;
-
-  /// 跟手时的页面宽度（算折角落点用）。
-  final double? dragWidth;
-
-  /// 折角几何；不传时按绘制尺寸现算。交点不合法时为 `null`（退化为整页直出，不画折角）。
-  final SimulationFold? fold;
-
-  /// 按页面尺寸算出折角几何（交点不合法返回 `null`）。
-  SimulationFold? computeFold(Size size) =>
-      fold ??
-      SimulationFold.compute(
-        size: size,
-        progress: (dragProgress ?? progress).clamp(0.0, 1.0),
-        direction: direction,
-      );
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width <= 0 || size.height <= 0) return;
-    final SimulationFold? geometry = computeFold(size);
-    // 折角边缘与页面边框的交点不合法（落在页外）：退化为整页直出，不画折角 / 阴影 / 背面。
-    if (geometry == null) return;
-    final double p = (dragProgress ?? progress).clamp(0.0, 1.0);
-    final Rect page = Offset.zero & size;
-    final Color paper = background ?? const Color(0xFFF4EFE4);
-    final bool flipLeft = direction < 0;
-    final double creaseX = geometry.creaseX;
-    final double foldWidth = flipLeft ? creaseX : size.width - creaseX;
-    final double curl = geometry.curl;
-    final Offset creaseTop = geometry.creaseTop;
-    final Offset creaseBottom = geometry.creaseBottom;
-    final Offset edgeMid = geometry.edgeMid;
-
-    // 折痕阴影：贴着折痕的窄带，越靠折痕越深。
-    final Rect shadowRect = Rect.fromLTWH(
-      flipLeft ? creaseX : creaseX - simulationShadowWidth,
-      0,
-      simulationShadowWidth,
-      size.height,
-    ).intersect(page);
-    if (shadowRect.width > 0.5 && shadowRect.height > 0.5) {
-      final double depth = 0.3 * (1.0 - p * 0.5);
-      final ui.Gradient shader = ui.Gradient.linear(
-        flipLeft
-            ? Offset(shadowRect.left, 0)
-            : Offset(shadowRect.right, 0),
-        flipLeft
-            ? Offset(shadowRect.right, 0)
-            : Offset(shadowRect.left, 0),
-        <Color>[
-          Colors.black.withOpacity(0.0),
-          Colors.black.withOpacity(depth),
-        ],
-      );
-      final Paint shadowPaint = Paint()..shader = shader;
-      canvas.drawRect(shadowRect, shadowPaint);
-    }
-
-    // 折角正面：两条二次贝塞尔合起来的扇面。
-    final Path front = Path()
-      ..moveTo(creaseTop.dx, creaseTop.dy)
-      ..quadraticBezierTo(edgeMid.dx, edgeMid.dy, creaseBottom.dx, creaseBottom.dy)
-      ..lineTo(flipLeft ? foldWidth : 0, size.height)
-      ..quadraticBezierTo(
-          edgeMid.dx - (flipLeft ? -curl : curl),
-          size.height * 0.92,
-          flipLeft ? foldWidth : 0,
-          size.height * 0.5)
-      ..quadraticBezierTo(
-          edgeMid.dx - (flipLeft ? -curl : curl),
-          size.height * 0.08,
-          flipLeft ? foldWidth : 0,
-          0)
-      ..close();
-
-    final Paint frontPaint = Paint()
-      ..color = paper.withOpacity(0.98)
-      ..blendMode = BlendMode.srcOver;
-    // 折角边缘的高光，制造纸边厚度。
-    final Paint edgePaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4
-      ..color = Colors.black.withOpacity(0.16);
-    canvas.drawPath(front, frontPaint);
-    canvas.drawPath(front, edgePaint);
-
-    // 背面镜像：折角背面（下一张纸的背面）从折痕另一侧露出的一小块。
-    final Path back = Path()
-      ..moveTo(creaseTop.dx, creaseTop.dy)
-      ..quadraticBezierTo(
-          creaseX + (flipLeft ? -curl : curl) * 1.6,
-          size.height * 0.1,
-          creaseX + (flipLeft ? -curl : curl) * 1.2,
-          size.height * 0.5)
-      ..quadraticBezierTo(
-          creaseX + (flipLeft ? -curl : curl) * 1.6,
-          size.height * 0.9,
-          creaseBottom.dx,
-          creaseBottom.dy)
-      ..close();
-    final Paint backPaint = Paint()
-      ..color = paper.withOpacity(0.72)
-      ..blendMode = BlendMode.multiply;
-    canvas.drawPath(back, backPaint);
-  }
-
-  @override
-  bool shouldRepaint(SimulationPainter oldDelegate) {
-    return oldDelegate.progress != progress ||
-        oldDelegate.direction != direction ||
-        oldDelegate.background != background ||
-        oldDelegate.dragProgress != dragProgress ||
-        oldDelegate.dragWidth != dragWidth ||
-        oldDelegate.fold != fold;
   }
 }
 

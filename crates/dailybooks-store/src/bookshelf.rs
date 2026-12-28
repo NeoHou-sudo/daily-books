@@ -16,6 +16,9 @@ pub const VALID_STATUSES: &[&str] = &["want", "reading", "finished", "dropped"];
 /// 进度达到这个比例自动标为「读完」。
 pub const AUTO_FINISH_PERCENT: f64 = 0.995;
 
+/// 书架里没查到价格的书，算「已节约金额」时按这个价计（v3.8 AC6）。
+pub const DEFAULT_BOOK_PRICE: f64 = 30.0;
+
 const BOOK_COLUMNS: &str = "b.id, b.book_key, b.title, b.author, b.cover, b.category, b.family, \
      b.format, b.file_path, b.source_id, b.source_url, b.group_name, b.status, b.starred, \
      b.rating, b.tags, b.total_chapters, b.current_chapter, b.progress, b.added_at, \
@@ -1186,8 +1189,11 @@ pub fn lifetime(conn: &Connection) -> StoreResult<LifetimeStats> {
         [],
         |r| r.get(0),
     )?;
+    // v3.8 AC6：没查到价格的书（price <= 0）按 30 元计，不再当作 0 元跳过。
     let money_saved: f64 = conn.query_row(
-        "SELECT COALESCE(SUM(price), 0) FROM bookshelf WHERE price > 0",
+        &format!(
+            "SELECT COALESCE(SUM(CASE WHEN price > 0 THEN price ELSE {DEFAULT_BOOK_PRICE} END), 0) FROM bookshelf"
+        ),
         [],
         |r| r.get(0),
     )?;
@@ -1460,8 +1466,8 @@ mod tests {
     fn lifetime_money_saved_and_achievement_idempotent() {
         let conn = crate::in_memory().unwrap();
         add_book_with_words(&conn, "A", 0, 30.0, "finished");
-        add_book_with_words(&conn, "B", 0, 45.5, "reading");
-        // 取不到价格的书不计入节约金额。
+        add_book_with_words(&conn, "B", 0, 15.5, "reading");
+        // v3.8 AC6：取不到价格的书按 30 元计。
         add_book_with_words(&conn, "C", 0, 0.0, "want");
 
         let first = lifetime(&conn).unwrap();

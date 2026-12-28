@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:daily_books/rust/native_bridge.dart';
 import 'package:daily_books/screens/feed_screen.dart';
 import 'package:daily_books/theme/app_theme.dart' show kWarning;
@@ -22,8 +24,23 @@ class _FakeBridge extends NativeBridge {
     this.emptyBooks = false,
     this.neverSynced = false,
     this.noBooks = false,
+    this.twoColumns = false,
   }) {
     available = true;
+  }
+
+  /// v3.8：两个栏目（today + zrec），用来测横向标签切换。
+  final bool twoColumns;
+
+  /// v3.8 AC1 测试用：为 true 时 `feed.start` 挂起，直到 [release] 被调用。
+  bool holdStart = false;
+  Completer<void>? _hold;
+
+  void release() {
+    holdStart = false;
+    final Completer<void>? pending = _hold;
+    _hold = null;
+    pending?.complete();
   }
 
   final String phase;
@@ -84,6 +101,10 @@ class _FakeBridge extends NativeBridge {
         return <String, dynamic>{'ok': true};
       case 'feed.start':
         startCalls++;
+        if (holdStart) {
+          _hold ??= Completer<void>();
+          await _hold!.future;
+        }
         if (emptyBooks) {
           return <String, dynamic>{
             'ok': true,
@@ -101,6 +122,35 @@ class _FakeBridge extends NativeBridge {
             'phase': phase,
             'books': <Object?>[],
             'has_more': false,
+          };
+        }
+        if (twoColumns) {
+          return <String, dynamic>{
+            'ok': true,
+            'session_id': 's1',
+            'phase': phase,
+            'columns': <Object?>[
+              <String, dynamic>{
+                'id': 'today',
+                'title': '为你推荐',
+                'subtitle': '按你的书库口味',
+              },
+              <String, dynamic>{
+                'id': 'zrec',
+                'title': 'Z-Library 推荐',
+                'subtitle': '按书库种子算的新书',
+              },
+            ],
+            'column': 'today',
+            'books': <Object?>[
+              <String, dynamic>{
+                'title': '今日书0',
+                'author': '作者',
+                'why': '理由',
+                'source_label': 'Z-Library 搜索',
+              },
+            ],
+            'has_more': true,
           };
         }
         return <String, dynamic>{
@@ -124,6 +174,21 @@ class _FakeBridge extends NativeBridge {
             },
           ],
           'has_more': true,
+        };
+      case 'feed.column':
+        final String id = '${params['column'] ?? ''}';
+        return <String, dynamic>{
+          'ok': true,
+          'column': id,
+          'books': <Object?>[
+            <String, dynamic>{
+              'title': '栏目书-$id',
+              'author': '作者',
+              'why': '理由',
+              'source_label': 'Z-Library 推荐',
+            },
+          ],
+          'has_more': false,
         };
       default:
         return <String, dynamic>{'ok': false, 'error': '未实现 $method'};
@@ -150,6 +215,52 @@ void main() {
     expect(bridge.calls.where((String m) => m == 'feed.start').length, 2);
   });
 
+  testWidgets('v3.8 AC1：没书时刷新只出现一个转圈', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      noBooks: true,
+    );
+    final GlobalKey<FeedScreenState> key = GlobalKey<FeedScreenState>();
+    await tester.pumpWidget(_app(FeedScreen(key: key, bridge: bridge)));
+    await tester.pumpAndSettle();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+
+    bridge.holdStart = true;
+    unawaited(key.currentState!.shuffleBatch());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    // 右上角按钮、遮罩、中间三个转圈合并成了一个。
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.text('正在换一批…'), findsNothing);
+
+    bridge.release();
+    await tester.pumpAndSettle();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets('v3.8 AC1：有书时刷新也只出现一个转圈，刷新完恢复', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(syncAgeSecs: 10, syncAttemptAgeSecs: 10);
+    final GlobalKey<FeedScreenState> key = GlobalKey<FeedScreenState>();
+    await tester.pumpWidget(_app(FeedScreen(key: key, bridge: bridge)));
+    await tester.pumpAndSettle();
+    expect(find.text('首批书0'), findsOneWidget);
+
+    bridge.holdStart = true;
+    unawaited(key.currentState!.shuffleBatch());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    // 右上角按钮、遮罩、中间三个转圈合并成了一个。
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+
+    bridge.release();
+    await tester.pumpAndSettle();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.text('首批书0'), findsOneWidget);
+  });
+
   testWidgets('卡片会显示来源标识（source_label）', (WidgetTester tester) async {
     final _FakeBridge bridge = _FakeBridge(
       phase: 'online',
@@ -161,8 +272,8 @@ void main() {
 
     final FeedCard card = tester.widget<FeedCard>(find.byType(FeedCard));
     expect(card.sourceLabel, 'Z-Library 推荐');
-    // 卡片上显示来源标识；栏标题行也在（v3.5 栏目化：标题属于本栏，不再是全局段落标题）。
-    expect(find.text('Z-Library 推荐'), findsNWidgets(2));
+    // 卡片上显示来源标识；栏标题行也在；v3.8 起栏目做成横向二级类目标签，标签上也有标题。
+    expect(find.text('Z-Library 推荐'), findsNWidgets(3));
     expect(find.text('按书库种子算的新书'), findsOneWidget);
   });
 
@@ -240,5 +351,25 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('当前筛选下没有可显示的书'), findsOneWidget);
     expect(find.text('重试'), findsOneWidget);
+  });
+
+  testWidgets('v3.8：三个栏目横着排成标签，点标签只显示那一栏', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(
+      syncAgeSecs: 10,
+      syncAttemptAgeSecs: 10,
+      twoColumns: true,
+    );
+    await tester.pumpWidget(_app(FeedScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+    // 两个栏目标签都在第一行（横向），默认显示第一栏的卡片。
+    expect(find.byKey(const ValueKey<String>('feed-column-tab-today')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('feed-column-tab-zrec')), findsOneWidget);
+    expect(find.text('今日书0'), findsOneWidget);
+    expect(find.text('栏目书-zrec'), findsNothing);
+    // 点第二个标签：只显示第二栏，第一栏的卡片不再显示。
+    await tester.tap(find.byKey(const ValueKey<String>('feed-column-tab-zrec')));
+    await tester.pumpAndSettle();
+    expect(find.text('栏目书-zrec'), findsOneWidget);
+    expect(find.text('今日书0'), findsNothing);
   });
 }

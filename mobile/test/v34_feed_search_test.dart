@@ -1,4 +1,5 @@
 import 'package:daily_books/rust/native_bridge.dart';
+import 'package:daily_books/screens/book_detail_screen.dart';
 import 'package:daily_books/screens/feed_screen.dart';
 import 'package:daily_books/widgets/download_wait.dart';
 import 'package:flutter/material.dart';
@@ -140,6 +141,23 @@ void main() {
     // 每条一个下载按钮。
     expect(find.byKey(const Key('feed-search-download-0')), findsOneWidget);
     expect(find.byKey(const Key('feed-search-download-1')), findsOneWidget);
+  });
+
+  testWidgets('v3.8 AC7：点搜索结果整行进书籍详情页', (WidgetTester tester) async {
+    final _FakeBridge bridge = _FakeBridge(cards: <Map<String, dynamic>>[
+      <String, dynamic>{'title': '甲', 'author': '作者甲', 'rating': 4.2, 'extension': 'epub'},
+    ]);
+    await tester.pumpWidget(MaterialApp(home: FeedScreen(bridge: bridge)));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('feed-search-field')), '甲');
+    await tester.tap(find.byKey(const Key('feed-search-submit')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('feed-search-card-0')));
+    await tester.pumpAndSettle();
+    expect(find.byType(BookDetailScreen), findsOneWidget);
+    expect(find.text('书籍详情'), findsOneWidget);
   });
 
   testWidgets('点下载：download.run 传 items（带封面）→ 轮询 status → 提示成功，不再调 bookshelf.add',

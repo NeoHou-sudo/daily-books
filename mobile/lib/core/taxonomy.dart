@@ -202,6 +202,45 @@ String cleanAuthor(Object? author) {
   return text.length > 60 ? text.substring(0, 60) : text;
 }
 
+/// 作者匹配用的键（v3.8 AC4）：去国籍括号、只取第一位作者、去空白与标点、转小写。
+/// 与 Rust 侧 `taxonomy::author_key` 同口径。
+String authorKey(Object? author) {
+  String text = cleanAuthor(author);
+  text = text.replaceAll(RegExp(r'[（(【〔\[][^）)】〕\]]{1,8}[）)】〕\]]'), '');
+  final String first = text
+      .split(RegExp(r'[/、,，;；&和]'))
+      .first
+      .trim();
+  return first
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]'), '');
+}
+
+/// 两个作者名是不是同一个人（书名相同、作者不同时用来区分，v3.8 AC4）。
+/// 与 Rust 侧 `taxonomy::authors_match` 同口径。
+bool authorsMatch(Object? a, Object? b) {
+  final String ka = authorKey(a);
+  final String kb = authorKey(b);
+  if (ka.isEmpty || kb.isEmpty) return false;
+  if (ka == kb) return true;
+  if (ka.length >= 2 && kb.length >= 2 && (ka.contains(kb) || kb.contains(ka))) {
+    return true;
+  }
+  final Set<String> wa = _authorWords(a);
+  final Set<String> wb = _authorWords(b);
+  return wa.length >= 2 && wa.length == wb.length && wa.containsAll(wb);
+}
+
+Set<String> _authorWords(Object? author) {
+  String text = cleanAuthor(author).toLowerCase();
+  text = text.replaceAll(RegExp(r'[（(【〔\[][^）)】〕\]]{1,8}[）)】〕\]]'), '');
+  final String first = text.split(RegExp(r'[/、,，;；&和]')).first;
+  return first
+      .split(RegExp(r'[^a-z0-9\u4e00-\u9fff]+'))
+      .where((String w) => w.isNotEmpty)
+      .toSet();
+}
+
 bool isExplicitAdult(String? title) => adultWords.hasMatch(title ?? '');
 
 double familyWeight(String? category) {

@@ -8,7 +8,7 @@ use dailybooks_core::{catalog, feedback, recommender, tags, taste, taxonomy};
 use dailybooks_store as store;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<Value> {
@@ -26,6 +26,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "books.history" => books_history(svc, params),
         "books.fill_llm_why" => books_fill_llm_why(svc, params),
         "books.detail" => books_detail(svc, params),
+        "books.related" => books_related(svc, params),
         "books.enrich_content" => books_enrich_content(svc, params),
         "feedback.list" => feedback_list(svc),
         "feedback.set" => feedback_set(svc, params),
@@ -342,8 +343,10 @@ fn books_history(svc: &AppService, params: &Value) -> Result<Value, String> {
 fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
     let title = crate::require_str(params, "title", "缺少书名 title")?;
     let url = crate::get_opt_str(params, "url")?.unwrap_or_default();
+    // v3.8 AC4：带上作者时按「书名|作者」查缓存，同名不同作者互不串内容。
+    let author = crate::get_opt_str(params, "author")?.unwrap_or_default();
     let conn = svc.conn()?;
-    let key = taxonomy::core_key(&title);
+    let key = store::content_key(&title, &author);
     let cached = store::get_douban_content(&conn, &key).map_err(|e| e.to_string())?;
     let mut summary = String::new();
     let mut reviews = Value::Array(Vec::new());
@@ -367,6 +370,7 @@ fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
                 "rating": cached_rating,
                 "votes": cached_votes,
                 "cached": true,
+                "found": true,
             });
         } else {
             let fetched = dailybooks_net::book_detail::fetch_douban(&url, 8.0);
@@ -400,7 +404,19 @@ fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
                 reviews = fresh_reviews;
                 content_ready = true;
             }
-            douban = fetched;
+            // v3.8 AC5：有条目就算找到（哪怕豆瓣没收录简介）；什么都没有才算没找到。
+            let found = !summary.is_empty()
+                || !reviews.as_array().map(|a| a.is_empty()).unwrap_or(true)
+                || fetched.get("rating").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+                || fetched.get("title").and_then(Value::as_str).map(|t| !t.trim().is_empty()).unwrap_or(false)
+                || fetched.get("publisher").and_then(Value::as_str).map(|t| !t.trim().is_empty()).unwrap_or(false);
+            let mut merged = fetched.clone();
+            if let Some(obj) = merged.as_object_mut() {
+                obj.insert("summary".to_string(), Value::String(summary.clone()));
+                obj.insert("reviews".to_string(), reviews.clone());
+                obj.insert("found".to_string(), Value::Bool(found));
+            }
+            douban = merged;
         }
     }
     let dangdang = dailybooks_net::book_detail::fetch_dangdang(&title, 8.0);
@@ -413,6 +429,125 @@ fn books_detail(svc: &AppService, params: &Value) -> Result<Value, String> {
         "reviews": reviews,
         "content_ready": content_ready,
     }))
+}
+
+/// `books.related`（v3.8 AC8）：详情页底部「相似书籍」。
+///
+/// 候选来自豆瓣池（本地，不联网）；打分：同一作者 +3、标签重合（Jaccard）× 2、
+/// 同一分类 +1、豆瓣评分 × 0.05、连续上榜 × 0.01。排除当前这本、书库里已有的、点过「不感兴趣」的。
+fn books_related(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let pool = recommender::load_douban_pool();
+    books_related_with_pool(svc, params, &pool)
+}
+
+/// 同 [`books_related`]，豆瓣池由调用方传入（测试用，不读本地池文件）。
+fn books_related_with_pool(
+    svc: &AppService,
+    params: &Value,
+    pool: &[DoubanItem],
+) -> Result<Value, String> {
+    let title = require_str(params, "title", "缺少书名 title")?;
+    let author = get_opt_str(params, "author")?.unwrap_or_default();
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 20) as usize;
+    let conn = svc.conn()?;
+    let self_key = taxonomy::core_key(&title);
+    if self_key.is_empty() {
+        return Ok(json!({"ok": true, "items": [], "category": ""}));
+    }
+    let owned = store::owned_title_keys(&conn).unwrap_or_default();
+    let disliked = feedback::disliked_keys(&conn).unwrap_or_default();
+    let strip_tag = |tag: &str| tag.strip_prefix("标签·").unwrap_or(tag).trim().to_string();
+    let is_self = |item: &DoubanItem| -> bool {
+        taxonomy::core_key(&item.title) == self_key
+            && (author.trim().is_empty()
+                || taxonomy::authors_match(&author, &recommender::douban_author(item)))
+    };
+    let self_item = pool.iter().find(|item| is_self(item));
+    let self_tags: HashSet<String> = self_item
+        .map(|item| item.tags.iter().map(|t| strip_tag(t)).filter(|t| !t.is_empty()).collect())
+        .unwrap_or_default();
+    let self_category = self_item
+        .map(|item| taxonomy::category_from_tags(&item.tags, &item.sections))
+        .filter(|c| c != "其他")
+        .unwrap_or_else(|| taxonomy::category_title(&title));
+
+    let mut scored: Vec<(f64, Value)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in pool {
+        if is_self(item) {
+            continue;
+        }
+        let key = taxonomy::core_key(&item.title);
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        if owned.contains(&key) || disliked.contains(&key) {
+            continue;
+        }
+        let item_author = recommender::douban_author(item);
+        let same_author = !author.trim().is_empty()
+            && !item_author.is_empty()
+            && taxonomy::authors_match(&author, &item_author);
+        let item_tags: HashSet<String> = item
+            .tags
+            .iter()
+            .map(|t| strip_tag(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let overlap = if self_tags.is_empty() || item_tags.is_empty() {
+            0.0
+        } else {
+            let common = self_tags.intersection(&item_tags).count() as f64;
+            let union = self_tags.union(&item_tags).count() as f64;
+            if union > 0.0 { common / union } else { 0.0 }
+        };
+        let category = taxonomy::category_from_tags(&item.tags, &item.sections);
+        let same_category = category != "其他" && category == self_category;
+        // 没有任何相似信号（不同作者、标签不重合、分类也不同）就不算「相似」。
+        if !same_author && overlap <= 0.0 && !same_category {
+            continue;
+        }
+        let mut score = item.rating.clamp(0.0, 10.0) * 0.05;
+        if same_author {
+            score += 3.0;
+        }
+        score += overlap * 2.0;
+        if same_category {
+            score += 1.0;
+        }
+        score += (item.streak.max(0) as f64).min(12.0) * 0.01;
+        let why = if same_author {
+            "同一作者"
+        } else if overlap > 0.0 {
+            "题材相近"
+        } else {
+            "类型相近"
+        };
+        scored.push((
+            score,
+            json!({
+                "title": item.title,
+                "author": item_author,
+                "cover": item.cover,
+                "category": if category == "其他" { self_category.clone() } else { category },
+                "rating": item.rating,
+                "douban_rating": item.rating,
+                "douban_votes": item.votes,
+                "url": item.url,
+                "source": "douban",
+                "source_label": "相似书籍",
+                "why": why,
+                "why_source": "template",
+            }),
+        ));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let items: Vec<Value> = scored.into_iter().take(limit).map(|(_, v)| v).collect();
+    Ok(json!({"ok": true, "items": items, "category": self_category}))
 }
 
 /// `books.enrich_content`：给今日书单补齐豆瓣简介 / 短评（缓存 30 天）。
@@ -442,7 +577,7 @@ pub(crate) fn enrich_booklist_content(
     let mut enriched = 0usize;
     let mut failed = 0usize;
     for book in &list.books {
-        let key = taxonomy::core_key(&book.title);
+        let key = store::content_key(&book.title, &book.author);
         if key.is_empty() {
             failed += 1;
             continue;
@@ -852,7 +987,7 @@ fn catalog_seed_douban(svc: &AppService) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::version_newer;
+    use super::*;
 
     #[test]
     fn version_newer_compares_numeric_parts() {
@@ -862,5 +997,67 @@ mod tests {
         assert!(!version_newer("3.1.2", "3.1.2"));
         assert!(!version_newer("v3.1.1", "3.1.2"));
         assert!(!version_newer("", "3.1.2"));
+    }
+
+    #[test]
+    fn books_related_ranks_same_author_then_tags_and_excludes_self_and_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = AppService::new(Some(dir.path().to_path_buf())).expect("初始化服务");
+        let item = |title: &str, author: &str, rating: f64, tags: &[&str]| DoubanItem {
+            title: title.to_string(),
+            cover: format!("https://img/{title}.jpg"),
+            url: format!("https://book.douban.com/subject/{title}/"),
+            abstract_: format!("{author} / 出版社 / 2020 / 45"),
+            rating,
+            votes: 100,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            sections: tags.iter().map(|t| format!("标签·{t}")).collect(),
+            ..Default::default()
+        };
+        let pool = vec![
+            item("三体", "刘慈欣", 8.9, &["科幻", "小说"]),
+            item("三体Ⅱ", "刘慈欣", 9.0, &["科幻", "小说"]),
+            item("流浪地球", "刘慈欣", 8.5, &["科幻"]),
+            item("球状闪电", "别人", 8.0, &["科幻", "小说"]),
+            item("无关的书", "别人", 9.5, &["历史"]),
+            item("活着", "余华", 9.4, &["文学"]),
+        ];
+        let res = books_related_with_pool(
+            &svc,
+            &json!({"title": "三体", "author": "刘慈欣", "limit": 5}),
+            &pool,
+        )
+        .unwrap();
+        let items = res["items"].as_array().unwrap();
+        let titles: Vec<&str> = items.iter().filter_map(|i| i["title"].as_str()).collect();
+        assert!(!titles.contains(&"三体"), "不能推自己：{titles:?}");
+        assert!(!titles.contains(&"无关的书"), "没有相似信号的不该进来：{titles:?}");
+        // 同一作者排最前。
+        assert_eq!(titles[0], "三体Ⅱ");
+        assert_eq!(titles[1], "流浪地球");
+        assert_eq!(items[0]["why"], "同一作者");
+        // 同标签的书也在，且理由不是「同一作者」。
+        assert!(titles.contains(&"球状闪电"));
+        // 书库里已有的书不推。
+        svc.conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO bookshelf(book_key, title, author, status) VALUES('三体Ⅱ', '三体Ⅱ', '刘慈欣', 'want')",
+                [],
+            )
+            .unwrap();
+        let res2 = books_related_with_pool(
+            &svc,
+            &json!({"title": "三体", "author": "刘慈欣", "limit": 5}),
+            &pool,
+        )
+        .unwrap();
+        let titles2: Vec<&str> = res2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["title"].as_str())
+            .collect();
+        assert!(!titles2.contains(&"三体Ⅱ"), "已在书架的不推：{titles2:?}");
     }
 }

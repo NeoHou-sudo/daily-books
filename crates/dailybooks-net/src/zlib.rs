@@ -37,10 +37,12 @@ pub const MAGIC_EMAIL: &str = "blackbox@z-library.so";
 /// 内置格式优先级：epub 最优，其余按可读性递降。
 pub const FORMAT_ORDER: &[&str] = &["epub", "azw3", "mobi", "pdf", "fb2", "rtf", "docx", "txt"];
 
-const LOGIN_TIMEOUT: f64 = 60.0;
-const SEARCH_TIMEOUT: f64 = 30.0;
-const DETAIL_TIMEOUT: f64 = 60.0;
-const DOWNLOAD_TIMEOUT: f64 = 600.0;
+// v3.8 AC11：单次请求的超时收短。入口被拦截或连不上时，以前每个请求要干等 60 秒，
+// 换 3 个备用入口再加重新探测，用户会盯着转圈好几分钟。
+const LOGIN_TIMEOUT: f64 = 20.0;
+const SEARCH_TIMEOUT: f64 = 20.0;
+const DETAIL_TIMEOUT: f64 = 20.0;
+const DOWNLOAD_TIMEOUT: f64 = 300.0;
 const QUOTA_TIMEOUT: f64 = 30.0;
 const MAX_REDIRECTS: usize = 10;
 /// 单次请求里最多解几次「浏览器检查」挑战，防止死循环。

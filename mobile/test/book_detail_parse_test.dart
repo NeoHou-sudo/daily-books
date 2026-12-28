@@ -60,5 +60,37 @@ void main() {
     expect(v['intro'], '');
     expect(v['publisher'], '');
     expect(v['rating'], isNull);
+    expect(v['related'], isEmpty);
+  });
+
+  test('parseDoubanHtml picks up 喜欢读的人也喜欢 as related books', () {
+    const String html = '''
+      <div id="db-rec-section" class="block5 subject_show knnlike">
+        <div class="content clearfix">
+          <dl>
+            <dt><a href="https://book.douban.com/subject/2035179/"><img class="m_sub_img" src="https://img3.doubanio.com/view/subject/s/public/s2347590.jpg"/></a></dt>
+            <dd>
+              <a href="https://book.douban.com/subject/2035179/">动物农场</a>
+              <span class="subject-rate">9.3</span>
+            </dd>
+          </dl>
+          <dl>
+            <dt><a href="https://book.douban.com/subject/6082808/"><img class="m_sub_img" src="https://img3.doubanio.com/view/subject/s/public/s27237850.jpg"/></a></dt>
+            <dd>
+              <a href="https://book.douban.com/subject/6082808/">百年孤独</a>
+            </dd>
+          </dl>
+        </div>
+      </div>
+    ''';
+    final Map<String, dynamic> v = parseDoubanHtml(html);
+    final List<dynamic> related = v['related'] as List<dynamic>;
+    expect(related.length, 2);
+    expect(related[0]['title'], '动物农场');
+    expect(related[0]['url'], 'https://book.douban.com/subject/2035179/');
+    expect(related[0]['cover'], 'https://img3.doubanio.com/view/subject/s/public/s2347590.jpg');
+    expect(related[0]['douban_rating'], 9.3);
+    expect(related[1]['title'], '百年孤独');
+    expect(related[1]['douban_rating'], 0.0);
   });
 }

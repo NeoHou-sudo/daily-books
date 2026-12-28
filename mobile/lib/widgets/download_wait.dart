@@ -55,6 +55,7 @@ class DownloadJobStatus {
     this.done = 0,
     this.total = 0,
     this.error,
+    this.note = '',
   });
 
   factory DownloadJobStatus.fromJson(Map<String, dynamic> json) {
@@ -67,6 +68,7 @@ class DownloadJobStatus {
         : <Map<String, dynamic>>[];
     final Object? remaining = json['quota_remaining'];
     final String error = '${json['error'] ?? ''}'.trim();
+    final String note = '${json['note'] ?? ''}'.trim();
     return DownloadJobStatus(
       state: '${json['state'] ?? ''}',
       results: results,
@@ -77,6 +79,7 @@ class DownloadJobStatus {
       done: _intOf(json['done']),
       total: _intOf(json['total']),
       error: error.isEmpty ? null : error,
+      note: note,
     );
   }
 
@@ -91,6 +94,9 @@ class DownloadJobStatus {
   final int done;
   final int total;
   final String? error;
+
+  /// 引擎给的当前步骤说明（例如「正在换入口重试…」）；为空时用默认文案。
+  final String note;
 
   /// 任务已跑完（全部成功 / 部分成功 / 全失败都算）。
   bool get finished => state == 'done' || state == 'failed' || state == 'error';
@@ -167,7 +173,9 @@ Future<DownloadJobStatus> waitDownloadJob(
       if (status.finished) return status;
       final int secs = DateTime.now().difference(started).inSeconds;
       final String name = status.current.isNotEmpty ? status.current : title;
-      final String message = downloadTickText(name, status.done, status.total, secs);
+      final String message = status.note.isNotEmpty
+          ? status.note
+          : downloadTickText(name, status.done, status.total, secs);
       DownloadNotification.update(
         '每日书单',
         downloadProgressLine(name, status.done, status.total),

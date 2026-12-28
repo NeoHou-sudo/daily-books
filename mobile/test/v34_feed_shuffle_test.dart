@@ -93,13 +93,15 @@ void main() {
     expect(second['shuffle'], isTrue, reason: '换一批必须带 shuffle');
     expect(second['count'], 24);
     expect(bridge.resetCalls, greaterThanOrEqualTo(2));
-    // 下拉期间给了「正在换一批…」提示（不是无反馈置灰）。
-    expect(find.text('正在换一批…'), findsOneWidget);
+    // v3.8 AC1：刷新期间不再显示「正在换一批…」文字（以前会叠出多个转圈），
+    // 下拉手势自带的转圈就是唯一提示。
+    expect(find.text('正在换一批…'), findsNothing);
+    expect(find.byType(RefreshProgressIndicator), findsOneWidget);
 
-    // 换一批做完后转圈必须自己收起来（曾经卡死在「正在换一批…」）。
+    // 换一批做完后转圈必须自己收起来。
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
-    expect(find.text('正在换一批…'), findsNothing);
+    expect(find.byType(RefreshProgressIndicator), findsNothing);
   });
 
   testWidgets('预载阈值：距底 1.5 屏内就自动加载下一批', (WidgetTester tester) async {

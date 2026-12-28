@@ -24,6 +24,8 @@ pub(crate) struct JobState {
     pub ok_count: usize,
     pub results: Vec<Value>,
     pub error: String,
+    /// 正在进行的步骤说明（例如「正在换入口重试…」），界面优先显示它。
+    pub note: String,
     /// 下载完成后剩余的今日额度；`None` 表示没扣（额度未知或账号已换）。
     pub quota_remaining: Option<i64>,
 }
@@ -120,6 +122,7 @@ pub(crate) fn snapshot(map: &JobMap, job_id: &str) -> Option<Value> {
         "ok_count": state.ok_count,
         "quota_remaining": state.quota_remaining,
         "error": state.error,
+        "note": state.note,
     }))
 }
 
@@ -145,6 +148,8 @@ pub(crate) struct DownloadJob {
     pub quota_stamp: String,
     /// 备用入口（`last_good.domains`）：被反爬诱饵页 / 403 / 503 拦时换一个再试。
     pub fallback_bases: Vec<String>,
+    /// 共享的会话客户端：换入口成功后同步替换，后面的搜索 / 同步直接用新入口。
+    pub session: Arc<Mutex<Option<Arc<ZlibClient>>>>,
     pub format_order: Vec<String>,
     pub disabled_formats: Vec<String>,
 }
@@ -167,8 +172,73 @@ pub(crate) fn start(job: DownloadJob) {
 
 /// 一整批下载最多等 20 分钟。
 const MAX_JOB_SECS: u64 = 1200;
+/// 单本书遇到入口被拦时最多换几个备用入口（避免界面长时间转圈）。
+const MAX_FALLBACK_TRIES: usize = 3;
 
 fn run(job: DownloadJob) {
+    let handle = job.handle.clone();
+    let job_id = job.job_id.clone();
+    let db_path = job.db_path.clone();
+    // 后台线程万一 panic：把任务标成结束并写明原因，界面不会永远转圈。
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
+        eprintln!("[下载] 任务 {job_id} 线程异常退出");
+        if let Ok(mut state) = handle.lock() {
+            state.running = false;
+            state.error = "下载中途出错，请稍后重试".to_string();
+        }
+        if let Ok(conn) = store::open(&db_path) {
+            if let Ok(state) = handle.lock() {
+                write_progress(&conn, &job_id, &state);
+            }
+        }
+    }
+}
+
+/// 入口类失败（被跳到诱饵域名 / 403 / 503 / 网络错误）：值得换入口重试。
+fn is_entry_failure(outcome: &Result<DownloadOutcome, dailybooks_net::zlib::NetError>) -> bool {
+    match outcome {
+        Ok(result) => !result.ok && is_entry_error(&result.error),
+        Err(_) => true,
+    }
+}
+
+type DownloadOutcome = dailybooks_net::zlib::DownloadResult;
+
+/// 用指定入口新建一个客户端（沿用原客户端的账号与格式偏好）。
+fn client_for(job: &DownloadJob, current: &ZlibClient, base: &str) -> Arc<ZlibClient> {
+    let next = Arc::new(ZlibClient::new(
+        base.to_string(),
+        current.email().to_string(),
+        job.password.clone(),
+    ));
+    next.set_format_priority(&job.format_order, &job.disabled_formats);
+    next
+}
+
+fn set_session(session: &Arc<Mutex<Option<Arc<ZlibClient>>>>, client: &Arc<ZlibClient>) {
+    if let Ok(mut guard) = session.lock() {
+        *guard = Some(client.clone());
+    }
+}
+
+/// 重新探测一个可用的 Z-Library 入口；探测不到返回 `None`。
+fn refresh_entry(conn: &Connection) -> Option<String> {
+    let settings = store::load_settings(conn).ok()?;
+    let found = crate::handlers_net::discover_zlib_address(conn, &settings, "auto", true).ok()?;
+    let base = found
+        .get("address")
+        .and_then(Value::as_str)?
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base)
+    }
+}
+
+fn run_job(job: DownloadJob) {
     let conn = store::open(&job.db_path).ok();
     let mut client = job.client.clone();
     let mut fallback_index = 0usize;
@@ -178,7 +248,7 @@ fn run(job: DownloadJob) {
         // 整批限时：一本卡满 600 秒时，后面的书不再一本本硬等。
         if started.elapsed().as_secs() >= MAX_JOB_SECS {
             let remaining = job.titles.len() - index;
-            results.push(Ok(dailybooks_net::zlib::DownloadResult {
+            results.push(Ok(DownloadOutcome {
                 ok: false,
                 title: title.clone(),
                 error: format!(
@@ -201,28 +271,28 @@ fn run(job: DownloadJob) {
                 }
             })
             .or_else(|| job.prefer.clone());
+        if let Ok(mut state) = job.handle.lock() {
+            state.note.clear();
+        }
         let mut outcome = client.download_title(title, &job.dest_dir, prefer.as_deref());
-        // 入口类失败（被跳到诱饵域名 / 403 / 503）：换一个已知入口再试一次。
-        let entry_error = match &outcome {
-            Ok(result) => !result.ok && is_entry_error(&result.error),
-            Err(_) => true,
-        };
-        if entry_error {
-            while fallback_index < job.fallback_bases.len() {
+        // 入口类失败：先换备用入口（最多 3 个，避免界面长时间转圈）。
+        if is_entry_failure(&outcome) {
+            if let Ok(mut state) = job.handle.lock() {
+                state.note = "当前入口被拦截或连不上，正在换入口重试…".to_string();
+            }
+            let mut tries = 0usize;
+            while tries < MAX_FALLBACK_TRIES && fallback_index < job.fallback_bases.len() {
                 let base = job.fallback_bases[fallback_index].clone();
                 fallback_index += 1;
                 if base.trim_end_matches('/') == client.base_url().trim_end_matches('/') {
                     continue;
                 }
-                let next = Arc::new(ZlibClient::new(
-                    base.clone(),
-                    client.email().to_string(),
-                    job.password.clone(),
-                ));
-                next.set_format_priority(&job.format_order, &job.disabled_formats);
+                tries += 1;
+                let next = client_for(&job, &client, &base);
                 match next.download_title(title, &job.dest_dir, prefer.as_deref()) {
                     Ok(result) if result.ok => {
                         record_last_good(conn.as_ref(), &base);
+                        set_session(&job.session, &next);
                         client = next;
                         outcome = Ok(result);
                         break;
@@ -232,15 +302,39 @@ fn run(job: DownloadJob) {
                 }
             }
         }
+        // 备用入口都失败或没有备用入口：重新探测一次最新网址，换过去再试一次。
+        if is_entry_failure(&outcome) {
+            if let Ok(mut state) = job.handle.lock() {
+                state.note = "备用入口都不行，正在重新探测最新网址…".to_string();
+            }
+            if let Some(conn) = conn.as_ref() {
+                if let Some(base) = refresh_entry(conn) {
+                    if base.trim_end_matches('/') != client.base_url().trim_end_matches('/') {
+                        let next = client_for(&job, &client, &base);
+                        if let Ok(result) = next.download_title(title, &job.dest_dir, prefer.as_deref()) {
+                            if result.ok {
+                                record_last_good(Some(conn), &base);
+                                set_session(&job.session, &next);
+                                client = next;
+                            }
+                            outcome = Ok(result);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut state) = job.handle.lock() {
+            state.note.clear();
+        }
         results.push(outcome);
     }
     // 把硬错误也转成一条「失败结果」，界面上能看到具体原因。
-    let normalized: Vec<dailybooks_net::zlib::DownloadResult> = results
+    let normalized: Vec<DownloadOutcome> = results
         .into_iter()
         .enumerate()
         .map(|(index, outcome)| match outcome {
             Ok(item) => item,
-            Err(err) => dailybooks_net::zlib::DownloadResult {
+            Err(err) => DownloadOutcome {
                 ok: false,
                 title: job.titles.get(index).cloned().unwrap_or_default(),
                 error: err.to_string(),
@@ -423,11 +517,17 @@ fn is_entry_error(message: &str) -> bool {
 /// 换入口成功后记住新地址（下次搜索 / 同步直接用它）。
 fn record_last_good(conn: Option<&Connection>, base: &str) {
     let Some(conn) = conn else { return };
+    // 保留原来的官方域名清单，换入口以后下次还能用它们兜底。
+    let domains = store::get_state(conn, "last_good")
+        .ok()
+        .flatten()
+        .and_then(|value| value.get("domains").cloned())
+        .unwrap_or_else(|| json!([]));
     let value = json!({
         "address": base.trim_end_matches('/'),
         "source": "mirror",
         "candidates": [base],
-        "domains": [],
+        "domains": domains,
         "checked_at": "",
         "checked_ts": store::now_secs(),
     });
@@ -646,6 +746,7 @@ mod tests {
             handle: insert_job(&new_job_map(), "job-offline", 1),
             quota_stamp: "2026-12-27 09:00".to_string(),
             fallback_bases: Vec::new(),
+            session: Arc::new(Mutex::new(None)),
             format_order: Vec::new(),
             disabled_formats: Vec::new(),
         };
@@ -839,5 +940,55 @@ mod tests {
         assert_eq!(entries[0].cover, "", "书架封皮留空，不编造");
         let (_origin, cover) = catalog_row(&conn, "纯文本");
         assert_eq!(cover, "", "书库封皮同样留空");
+    }
+
+    #[test]
+    fn entry_failure_detects_blocked_errors_only() {
+        let blocked = Ok(DownloadOutcome {
+            ok: false,
+            title: "某书".to_string(),
+            error: "搜索被拦截：当前入口被人机验证拦截（HTTP 503）".to_string(),
+            ..Default::default()
+        });
+        assert!(is_entry_failure(&blocked), "503 人机验证应算入口失败");
+        let not_found = Ok(DownloadOutcome {
+            ok: false,
+            title: "某书".to_string(),
+            error: "没找到《某书》的可下载版本（0 条结果）".to_string(),
+            ..Default::default()
+        });
+        assert!(!is_entry_failure(&not_found), "搜不到书不算入口失败");
+        let network = Err(dailybooks_net::zlib::NetError::Other("连接超时".to_string()));
+        assert!(is_entry_failure(&network), "网络错误应算入口失败");
+        let ok = Ok(DownloadOutcome { ok: true, ..Default::default() });
+        assert!(!is_entry_failure(&ok));
+    }
+
+    #[test]
+    fn record_last_good_keeps_existing_domains() {
+        let _home = TestHome::new();
+        let conn = dailybooks_store::in_memory().unwrap();
+        dailybooks_store::set_state(
+            &conn,
+            "last_good",
+            &json!({
+                "address": "https://old.example",
+                "source": "mirror",
+                "candidates": ["https://old.example"],
+                "domains": ["https://a.example", "https://b.example"],
+                "checked_ts": 1.0,
+            }),
+        )
+        .unwrap();
+        record_last_good(Some(&conn), "https://new.example/");
+        let state = dailybooks_store::get_state(&conn, "last_good")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state["address"], "https://new.example");
+        assert_eq!(
+            state["domains"],
+            json!(["https://a.example", "https://b.example"]),
+            "换入口后原来的备用域名清单不能丢"
+        );
     }
 }

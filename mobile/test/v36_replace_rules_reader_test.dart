@@ -3,9 +3,9 @@
 /// 本地 TXT 用原文重算不重读文件、EPUB 规则下发（假 JS 调用）、PDF 取文替换、
 /// 仿真折角交点不合法时退化为整页直出。
 import 'dart:convert';
-import 'dart:ui' as ui show Canvas;
 
 import 'package:daily_books/reader/epub_pdf_view.dart';
+import 'package:daily_books/reader/legado_curl.dart';
 import 'package:daily_books/reader/page_turn.dart';
 import 'package:daily_books/reader/reader_theme.dart';
 import 'package:daily_books/reader/replace_rules.dart';
@@ -395,130 +395,34 @@ void main() {
     });
   });
 
-  group('仿真翻页：折角交点不合法退化为整页直出', () {
-    test('交点合法：折角边缘从上边框穿到下边框', () {
-      final List<Offset>? hits = simulationFoldBorderIntersections(
-        const Offset(100, 0),
-        const Offset(90, 240),
-        const Offset(100, 480),
-        const Size(320, 480),
-      );
-      expect(hits, isNotNull);
-      expect(hits!.length, 2);
-      expect(hits.first.dx, moreOrLessEquals(100, epsilon: 0.5));
-      expect(hits.first.dy, moreOrLessEquals(0, epsilon: 0.5));
-      expect(hits.last.dx, moreOrLessEquals(100, epsilon: 0.5));
-      expect(hits.last.dy, moreOrLessEquals(480, epsilon: 0.5));
-    });
-
-    test('交点落在页外（起点在页外）不合法', () {
-      expect(
-        simulationFoldBorderIntersections(
-          const Offset(-16, 0),
-          const Offset(-16, 240),
-          const Offset(-16, 480),
-          const Size(320, 480),
-        ),
-        isNull,
-      );
-    });
-
-    test('曲线跑出页面不合法（控制点把弧线拉出左边框）', () {
-      expect(
-        simulationFoldBorderIntersections(
-          const Offset(10, 0),
-          const Offset(-200, 240),
-          const Offset(10, 480),
-          const Size(320, 480),
-        ),
-        isNull,
-      );
-    });
-
-    test('曲线整段在页内（边框上凑不出两个交点）不合法', () {
-      expect(
-        simulationFoldBorderIntersections(
-          const Offset(100, 100),
-          const Offset(110, 240),
-          const Offset(100, 380),
-          const Size(320, 480),
-        ),
-        isNull,
-      );
-    });
-
-    test('SimulationFold.compute：进度两端折角出界返回 null，中途合法', () {
-      expect(
-        SimulationFold.compute(
-            size: const Size(320, 480), progress: 0, direction: 1),
-        isNull,
-        reason: '刚开始翻（折角还在页外）应判为不合法',
-      );
-      expect(
-        SimulationFold.compute(
-            size: const Size(320, 480), progress: 0, direction: -1),
-        isNull,
-      );
-      final SimulationFold? mid = SimulationFold.compute(
-          size: const Size(320, 480), progress: 0.5, direction: 1);
-      expect(mid, isNotNull);
-      expect(mid!.intersections.length, 2);
-      expect(
-        SimulationFold.compute(
-            size: const Size(320, 480), progress: 0.5, direction: -1),
-        isNotNull,
-      );
-    });
-
-    test('交点不合法：绘制器什么都不画（退化为整页直出）', () {
-      final _RecordingCanvas canvas = _RecordingCanvas();
-      SimulationPainter(progress: 0, direction: 1).paint(canvas, const Size(320, 480));
-      expect(canvas.ops, isEmpty, reason: '不合法时不画折角 / 阴影 / 背面');
-    });
-
-    test('交点合法：绘制器画出折角', () {
-      final _RecordingCanvas canvas = _RecordingCanvas();
-      SimulationPainter(progress: 0.5, direction: 1, background: const Color(0xFFF4EFE4))
-          .paint(canvas, const Size(320, 480));
-      expect(canvas.ops, isNotEmpty);
-    });
-
-    testWidgets('仿真拖到折角出界时：不画折角，整页直接铺开', (WidgetTester tester) async {
+  group('仿真翻页（v3.8：移植自开源阅读 Legado 的折页）', () {
+    testWidgets('拖到一半：旧页在上、新页在下都在树上，折页位图截好后画出折页',
+        (WidgetTester tester) async {
       await tester.pumpWidget(_harness(PageTurnPage(
         child: const Text('旧页'),
         turn: ReaderPageTurn.simulation,
         pageId: 0,
         background: const Color(0xFFF6F0E4),
         dragging: true,
-        dragProgress: 0,
+        dragProgress: 0.5,
         layoutWidth: 320,
         previewId: 1,
         previewChild: const Text('新页'),
       )));
+      expect(find.text('旧页'), findsOneWidget);
+      expect(find.text('新页'), findsOneWidget);
+      // 位图快照是异步截的：真实异步里等截完再推一帧，折页画布应出现在树上。
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
+      await tester.pump();
       final Finder painterFinder = find.descendant(
         of: find.byType(PageTurnPage),
         matching: find.byWidgetPredicate(
-            (Widget w) => w is CustomPaint && w.painter is SimulationPainter),
+            (Widget w) => w is CustomPaint && w.painter is CurlPagePainter),
       );
-      expect(painterFinder, findsOneWidget);
-      final SimulationPainter painter =
-          tester.widget<CustomPaint>(painterFinder).painter! as SimulationPainter;
-      expect(painter.computeFold(const Size(320, 480)), isNull,
-          reason: '进度 0 时折角在页外，交点不合法');
-      // 整页直出：两页整页都在树上（不画折角）。
-      expect(find.text('旧页'), findsOneWidget);
-      expect(find.text('新页'), findsOneWidget);
+      expect(painterFinder, findsOneWidget, reason: '位图截好后应画出 Legado 折页');
     });
   });
 }
 
-/// 只记录调用、不真画的画布：用来验证「交点不合法时绘制器不画任何东西」。
-class _RecordingCanvas implements ui.Canvas {
-  final List<String> ops = <String>[];
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) {
-    ops.add(invocation.memberName.toString());
-    return null;
-  }
-}

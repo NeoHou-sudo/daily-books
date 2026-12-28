@@ -12,9 +12,9 @@ members = [
 ]
 
 [workspace.package]
-version = "3.7.0"
+version = "3.8.0"
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-only"
 authors = ["NeoHou"]
 repository = "https://github.com/NeoHou-sudo/daily-books"
 

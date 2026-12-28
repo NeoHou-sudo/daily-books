@@ -8,6 +8,7 @@
 mod covers;
 mod download_jobs;
 mod douban_cold;
+mod card_enrich;
 mod douban_enrich;
 mod feed;
 mod handlers_backup;
@@ -179,7 +180,7 @@ pub struct AppService {
     pub(crate) db_path: PathBuf,
     pub(crate) tts: TtsManager,
     /// Z-Library 会话客户端（登录后缓存；退出登录 / 刷新入口时清空）。
-    pub(crate) zlib: Mutex<Option<Arc<dailybooks_net::zlib::ZlibClient>>>,
+    pub(crate) zlib: Arc<Mutex<Option<Arc<dailybooks_net::zlib::ZlibClient>>>>,
     /// 最近一次成功读取的下载额度（避免 `zlib.status` 联网）。
     pub(crate) zlib_quota: Arc<Mutex<Option<dailybooks_net::zlib::Quota>>>,
     /// 推荐流会话（一次浏览一个，按 session_id 找）。
@@ -220,7 +221,7 @@ impl AppService {
             data_home: home,
             db_path,
             tts: TtsManager::new(),
-            zlib: Mutex::new(None),
+            zlib: Arc::new(Mutex::new(None)),
             zlib_quota: Arc::new(Mutex::new(None)),
             feed_sessions: Mutex::new(std::collections::HashMap::new()),
             zlib_sync: Arc::new(zlib_sync::SyncState::default()),

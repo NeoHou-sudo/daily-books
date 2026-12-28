@@ -469,8 +469,14 @@ fn search_keywords_for_sync(conn: &Connection, library: &[Value]) -> Vec<String>
         .filter(|t| !t.is_empty())
         .collect();
     let liked = dailybooks_core::feedback::liked_authors(conn).unwrap_or_default();
-    let mut words: Vec<String> =
-        recommender::search_keywords(&library_titles, &liked, &[], recommender::SEARCH_MAX_QUERIES);
+    // v3.8 AC9：搜索词按多维口味派生（与推荐流用同一个函数，缓存键才对得上）。
+    let mut words = recommender::taste_search_keywords(
+        conn,
+        &library_titles,
+        &liked,
+        &[],
+        recommender::SEARCH_MAX_QUERIES,
+    );
     for query in taxonomy::COMPLETE_QUERIES.iter().chain(taxonomy::HOT_QUERIES.iter()) {
         let word = (*query).to_string();
         if !words.contains(&word) {

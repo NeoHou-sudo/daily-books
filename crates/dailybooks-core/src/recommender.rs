@@ -16,7 +16,7 @@ use crate::model::{
 use crate::taxonomy::{
     COLLECTION_AUTHORS, DOUBAN_MIN_RATING, DOUBAN_MIN_VOTES, FAMILY_ORDER, INTEREST_WEIGHTS,
 };
-use crate::{catalog, config, feedback, ratings, tags, taste, taxonomy};
+use crate::{catalog, config, feedback, ratings, tags, taste, taste_graph, taxonomy};
 use chrono::{Datelike, Local, NaiveDate};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -41,6 +41,12 @@ pub const COUNT_MAX: i64 = 50;
 
 /// 每次生成最多搜几个词：Z-Library 搜索慢，必须限量。
 pub const SEARCH_MAX_QUERIES: usize = 6;
+/// 图传播分对候选分的权重（v3.8 AC9）：最终分 = 原分 × (1 - w + w × 图分)。
+pub const GRAPH_WEIGHT: f64 = 0.45;
+/// 同页多样性上限（v3.8 AC9）：同一细分类型最多 2 本。
+pub const MAX_PER_SUBCATEGORY: i64 = 2;
+/// 同页多样性上限（v3.8 AC9）：同一作者最多 1 本。
+pub const MAX_PER_AUTHOR: i64 = 1;
 /// 搜索结果缓存可跨天复用：7 天内都算有效。
 pub const SEARCH_CACHE_DAYS: i64 = 7;
 /// 搜索结果的评分门槛（与中文热门搜索一致）。
@@ -499,6 +505,15 @@ pub const ZREC_SEED_MAX: usize = 30;
 /// [`ZREC_SEED_MAX`] 个；`book_id` 为空的行跳过（不编造 id）。
 pub fn library_seed_ids(rows: &[LibrarySeedRow]) -> Vec<String> {
     let mut rows: Vec<&LibrarySeedRow> = rows.iter().filter(|row| !row.book_id.trim().is_empty()).collect();
+    // 有中文书就用中文书当种子（Z-Recommend 会照着种子出推荐，英文种子会带出一堆英文书）。
+    let chinese: Vec<&LibrarySeedRow> = rows
+        .iter()
+        .copied()
+        .filter(|row| row.title.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+        .collect();
+    if !chinese.is_empty() {
+        rows = chinese;
+    }
     let weight_of = |title: &str| -> f64 {
         taxonomy::family_weight(&taxonomy::primary_category(&taxonomy::category_title(title)))
     };
@@ -589,6 +604,111 @@ pub fn search_keywords(
     }
     out.truncate(limit.max(1));
     out
+}
+
+/// 按多维口味派生搜索词（v3.8 AC9）。
+///
+/// 顺序：① 图传播分最高的题材标签（来自书库 / 下载记录里的书）；
+/// ② 旧的缺口 / 家族方向词（[`search_keywords`]）；③ 书库高频作者。
+/// 书库和下载记录都没有书时退回旧逻辑（冷启动）。
+pub fn taste_search_keywords(
+    conn: &Connection,
+    library_titles: &[String],
+    liked_authors: &HashSet<String>,
+    wanted_families: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let limit = limit.max(1);
+    let mut words: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |word: &str, words: &mut Vec<String>, seen: &mut HashSet<String>| {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            words.push(trimmed.to_string());
+        }
+    };
+    let library = catalog::library_rows(conn).unwrap_or_default();
+    let downloads = catalog::snapshot_downloads(conn).unwrap_or_default();
+    let mut seed_keys: HashSet<String> = HashSet::new();
+    let mut seeds: Vec<taste_graph::GraphBook> = Vec::new();
+    for (rows, weight) in [(&library, 1.0), (&downloads, 0.8)] {
+        for row in rows {
+            let key = taxonomy::core_key(&row.title);
+            if key.is_empty() || !seed_keys.insert(key.clone()) {
+                continue;
+            }
+            seeds.push(taste_graph::GraphBook {
+                key,
+                title: row.title.clone(),
+                author: row.author.clone(),
+                category: String::new(),
+                weight,
+            });
+        }
+    }
+    if !seeds.is_empty() {
+        let graph = taste_graph::propagate(&seeds);
+        for tag in &graph.top_tags {
+            push(tag, &mut words, &mut seen);
+        }
+    }
+    for word in search_keywords(library_titles, liked_authors, wanted_families, limit * 2) {
+        push(&word, &mut words, &mut seen);
+    }
+    words.truncate(limit);
+    words
+}
+
+/// 把图传播分乘进候选的当前分（书库 + 下载记录当种子）。
+fn apply_graph_scores(
+    library: &[BookSeed],
+    downloads: &[BookSeed],
+    personalized: &mut [Candidate],
+    douban: &mut [Candidate],
+) {
+    let mut seed_keys: HashSet<String> = HashSet::new();
+    let mut seeds: Vec<taste_graph::GraphBook> = Vec::new();
+    for (rows, weight) in [(library, 1.0), (downloads, 0.8)] {
+        for row in rows {
+            let key = taxonomy::core_key(&row.title);
+            if key.is_empty() || !seed_keys.insert(key.clone()) {
+                continue;
+            }
+            seeds.push(taste_graph::GraphBook {
+                key,
+                title: row.title.clone(),
+                author: row.author.clone(),
+                category: String::new(),
+                weight,
+            });
+        }
+    }
+    if seeds.is_empty() {
+        return;
+    }
+    let mut candidates: Vec<taste_graph::GraphBook> = Vec::new();
+    for item in personalized.iter().chain(douban.iter()) {
+        if item.key.is_empty() {
+            continue;
+        }
+        candidates.push(taste_graph::GraphBook {
+            key: item.key.clone(),
+            title: item.title.clone(),
+            author: item.author.clone(),
+            category: item.category.clone(),
+            weight: 0.0,
+        });
+    }
+    let graph = taste_graph::score_candidates(&seeds, &candidates);
+    if graph.scores.is_empty() {
+        return;
+    }
+    for item in personalized.iter_mut().chain(douban.iter_mut()) {
+        if let Some(score) = graph.scores.get(&item.key) {
+            let factor = 1.0 - GRAPH_WEIGHT + GRAPH_WEIGHT * score;
+            item.score = round3(item.score * factor);
+        }
+    }
 }
 
 fn search_cache_get(conn: &Connection, keyword: &str) -> Option<Vec<Value>> {
@@ -1599,6 +1719,55 @@ fn try_take_douban(
     true
 }
 
+/// 同页多样性计数：同一细分类型 / 同一作者最多选几本（v3.8 AC9）。
+#[derive(Default)]
+struct DiversityCaps {
+    subcategories: HashMap<String, i64>,
+    authors: HashMap<String, i64>,
+}
+
+impl DiversityCaps {
+    fn allows(&self, item: &Candidate) -> bool {
+        if let Some(sub) = subcategory_key(item) {
+            if self.subcategories.get(&sub).copied().unwrap_or(0) >= MAX_PER_SUBCATEGORY {
+                return false;
+            }
+        }
+        let author = taxonomy::author_key(&item.author);
+        if !author.is_empty()
+            && self.authors.get(&author).copied().unwrap_or(0) >= MAX_PER_AUTHOR
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record(&mut self, item: &Candidate) {
+        if let Some(sub) = subcategory_key(item) {
+            *self.subcategories.entry(sub).or_insert(0) += 1;
+        }
+        let author = taxonomy::author_key(&item.author);
+        if !author.is_empty() {
+            *self.authors.entry(author).or_insert(0) += 1;
+        }
+    }
+}
+
+/// 细分类型键（分类优先，没有分类就从书名里的【类型】取）；取不到返回 `None`。
+fn subcategory_key(item: &Candidate) -> Option<String> {
+    let category = if item.category.trim().is_empty() {
+        taxonomy::category_title(&item.title)
+    } else {
+        item.category.clone()
+    };
+    let primary = taxonomy::primary_category(&category);
+    if primary.is_empty() || primary == "其他" {
+        None
+    } else {
+        Some(primary)
+    }
+}
+
 /// 按偏好家族配额选书：个性化来源优先，豆瓣只补缺口。
 ///
 /// 1. 每个家族先按配额从个性化来源里取；
@@ -1659,6 +1828,8 @@ pub fn choose_books(
     let mut chosen_keys: HashSet<String> = HashSet::new();
     let mut used_families: HashMap<String, i64> = HashMap::new();
     let mut douban_left = douban_quota(want);
+    // v3.8 AC9：同页多样性上限（同一细分类型最多 2 本、同一作者最多 1 本）。
+    let mut caps = DiversityCaps::default();
 
     for family in family_order {
         let need = quota.get(family.as_str()).copied().unwrap_or(0);
@@ -1667,8 +1838,9 @@ pub fn choose_books(
                 if used_families.get(family.as_str()).copied().unwrap_or(0) >= need {
                     break;
                 }
-                if !chosen_keys.contains(&item.key) {
+                if !chosen_keys.contains(&item.key) && caps.allows(item) {
                     take_candidate(item, &mut chosen, &mut chosen_keys, &mut used_families);
+                    caps.record(item);
                 }
             }
         }
@@ -1682,19 +1854,57 @@ pub fn choose_books(
                     {
                         break;
                     }
-                    try_take_douban(
-                        item,
-                        &mut chosen,
-                        &mut chosen_keys,
-                        &mut used_families,
-                        &mut douban_left,
-                    );
+                    if caps.allows(item)
+                        && try_take_douban(
+                            item,
+                            &mut chosen,
+                            &mut chosen_keys,
+                            &mut used_families,
+                            &mut douban_left,
+                        )
+                    {
+                        caps.record(item);
+                    }
                 }
             }
         }
     }
 
-    // 仍有缺口：个性化来源跨家族补满。
+    // 仍有缺口：个性化来源跨家族补满（仍受多样性上限约束）。
+    if (chosen.len() as i64) < want {
+        for item in &personalized_sorted {
+            if (chosen.len() as i64) >= want {
+                break;
+            }
+            if !chosen_keys.contains(&item.key) && caps.allows(item) {
+                take_candidate(item, &mut chosen, &mut chosen_keys, &mut used_families);
+                caps.record(item);
+            }
+        }
+    }
+
+    // 最后才动用豆瓣余量（仍受总量上限约束，且不碰 webnovel）。
+    if (chosen.len() as i64) < want {
+        for item in &douban_sorted {
+            if (chosen.len() as i64) >= want || douban_left <= 0 {
+                break;
+            }
+            if caps.allows(item)
+                && try_take_douban(
+                    item,
+                    &mut chosen,
+                    &mut chosen_keys,
+                    &mut used_families,
+                    &mut douban_left,
+                )
+            {
+                caps.record(item);
+            }
+        }
+    }
+
+    // 候选不够（多样性上限卡住了）：放宽「同类型 / 同作者」上限重跑补缺，别让书单缺本。
+    // 家族配额与豆瓣总量上限照旧遵守。
     if (chosen.len() as i64) < want {
         for item in &personalized_sorted {
             if (chosen.len() as i64) >= want {
@@ -1705,8 +1915,6 @@ pub fn choose_books(
             }
         }
     }
-
-    // 最后才动用豆瓣余量（仍受总量上限约束，且不碰 webnovel）。
     if (chosen.len() as i64) < want {
         for item in &douban_sorted {
             if (chosen.len() as i64) >= want || douban_left <= 0 {
@@ -2161,13 +2369,9 @@ pub fn build_with_pool(
     {
         let library_titles: Vec<String> = library.iter().map(|row| row.title.clone()).collect();
         let liked = feedback::liked_authors(conn)?;
-        let mut keywords = search_keywords(&library_titles, &liked, &gaps, SEARCH_MAX_QUERIES);
-        for query in taxonomy::HOT_QUERIES {
-            let word = (*query).to_string();
-            if !keywords.contains(&word) {
-                keywords.push(word);
-            }
-        }
+        // v3.8 AC9：搜索词按多维口味派生，不再无条件塞写死的热门词。
+        let keywords =
+            taste_search_keywords(conn, &library_titles, &liked, &gaps, SEARCH_MAX_QUERIES);
         let mut known_keys: HashSet<String> =
             personalized.iter().map(|item| item.key.clone()).collect();
         let extra = build_search_candidates(
@@ -2205,6 +2409,10 @@ pub fn build_with_pool(
     for item in douban.iter_mut() {
         item.composite = taste::composite_score(&candidate_ratings(item, &douban_pool));
     }
+
+    // v3.8 AC9：多维口味图传播。书库 / 下载记录当种子，候选当待打分，
+    // 图传播分（0~1）按 GRAPH_WEIGHT 乘进当前分 —— 同作者 / 同标签簇的候选被「传染」加分。
+    apply_graph_scores(&library, &downloads, &mut personalized, &mut douban);
 
     // 口味建模：标签 + Thompson 采样打分。书库与下载记录一起算先验。
     let taste_map = taste::load_taste(conn)?;
@@ -4882,14 +5090,23 @@ mod tests {
     #[test]
     fn build_with_pool_uses_search_cache_for_gaps_without_network() {
         let conn = seeded_conn();
-        // 男频家族只有 4 本（都已在热门榜单里），配额远多于供给 → 产生缺口，
-        // 缺口搜索去读缓存，命中「无限流新书」后应补进候选池。
+        // v3.8 AC9：搜索词由书库口味派生（图传播分最高的题材标签在前），不再写死热门词。
+        let titles: Vec<String> = catalog::library_rows(&conn)
+            .unwrap()
+            .iter()
+            .map(|row| row.title.clone())
+            .collect();
+        let keywords = taste_search_keywords(&conn, &titles, &HashSet::new(), &[], SEARCH_MAX_QUERIES);
+        assert!(!keywords.is_empty(), "书库有书时应能派生出搜索词");
+        let keyword = keywords[0].clone();
+        // 缺口搜索去读缓存，命中这本书后应补进候选池。
+        let new_title = format!("{keyword}新书");
         search_cache_put(
             &conn,
-            "无限流",
+            &keyword,
             "2026-01-10",
             &[json!({
-                "title": "无限流新书",
+                "title": new_title,
                 "author": "测试作者",
                 "rating": 5.0,
                 "language": "chinese"
@@ -4903,8 +5120,8 @@ mod tests {
             .map(|b| b.key.as_str())
             .collect();
         assert!(
-            all_keys.contains("无限流新书"),
-            "缺口搜索命中缓存的书应进入候选池（实际 {} 本）：{all_keys:?}",
+            all_keys.contains(new_title.as_str()),
+            "口味派生搜索词（{keyword}）命中缓存的书应进入候选池（实际 {} 本）：{all_keys:?}",
             books.len()
         );
         assert!(books.len() + pool.len() <= 30);
@@ -4932,5 +5149,91 @@ mod tests {
         assert_eq!(books.len(), 1);
         assert_eq!(books[0].key, "三体");
         approx(books[0].composite, 9.0);
+    }
+
+    // ------------------------------------------------------------------ v3.8 AC9：图传播 + 多样性
+
+    #[test]
+    fn choose_books_caps_same_author_and_subcategory() {
+        let mk = |key: &str, author: &str, category: &str| Candidate {
+            title: key.to_string(),
+            key: key.to_string(),
+            author: author.to_string(),
+            category: category.to_string(),
+            family: "webnovel".to_string(),
+            score: 5.0,
+            source: "zrec".to_string(),
+            rec_rank: 999,
+            ..Default::default()
+        };
+        let personalized = vec![
+            mk("玄幻甲", "作者一", "玄幻"),
+            mk("玄幻乙", "作者二", "玄幻"),
+            mk("玄幻丙", "作者三", "玄幻"),
+            mk("悬疑甲", "作者四", "悬疑"),
+            mk("科幻甲", "作者五", "科幻"),
+            mk("历史甲", "作者六", "历史"),
+        ];
+        let chosen = choose_books(
+            &personalized,
+            &[],
+            &HashMap::new(),
+            "2026-01-01",
+            4,
+            None,
+            &empty_bias(),
+            &empty_counts(),
+        );
+        assert_eq!(chosen.len(), 4, "候选够时不应触发放宽上限");
+        let fantasy = chosen.iter().filter(|c| c.category == "玄幻").count();
+        assert_eq!(fantasy, 2, "同一细分类型一页最多 2 本：{chosen:?}");
+        let authors: HashSet<&str> = chosen.iter().map(|c| c.author.as_str()).collect();
+        assert_eq!(authors.len(), 4, "同一作者一页最多 1 本");
+    }
+
+    #[test]
+    fn apply_graph_scores_prefers_same_author() {
+        let library = vec![BookSeed {
+            title: "三体".to_string(),
+            author: "刘慈欣".to_string(),
+        }];
+        let mk = |key: &str, title: &str, author: &str| Candidate {
+            key: key.to_string(),
+            title: title.to_string(),
+            author: author.to_string(),
+            family: "scifi".to_string(),
+            score: 5.0,
+            source: "zrec".to_string(),
+            rec_rank: 999,
+            ..Default::default()
+        };
+        let mut personalized = vec![
+            mk("球状闪电", "球状闪电", "刘慈欣"),
+            mk("活着", "活着", "余华"),
+        ];
+        apply_graph_scores(&library, &[], &mut personalized, &mut []);
+        let same = personalized.iter().find(|c| c.key == "球状闪电").unwrap();
+        let other = personalized.iter().find(|c| c.key == "活着").unwrap();
+        assert!(same.score > other.score, "同作者图分应更高：{} vs {}", same.score, other.score);
+        assert!(same.score <= 5.0 + 1e-9 && other.score >= 5.0 * (1.0 - GRAPH_WEIGHT) - 1e-9);
+    }
+
+    #[test]
+    fn taste_search_keywords_use_library_genre_tags_not_hardcoded_words() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::init(&conn).unwrap();
+        let library: Vec<Value> = ["盗墓笔记", "鬼吹灯", "沙海", "盗墓王", "古墓迷踪"]
+            .iter()
+            .map(|title| json!({"title": title, "author": format!("作者{title}")}))
+            .collect();
+        catalog::import_snapshot(&conn, &library, &[], Some(&Snapshot::default())).unwrap();
+        let titles: Vec<String> = library
+            .iter()
+            .map(|v| v["title"].as_str().unwrap().to_string())
+            .collect();
+        let words = taste_search_keywords(&conn, &titles, &HashSet::new(), &[], 6);
+        assert_eq!(words.first().map(String::as_str), Some("悬疑"), "图传播最高的是题材标签：{words:?}");
+        assert!(!words.contains(&"文学".to_string()), "书库没有文学书就不该推「文学」：{words:?}");
+        assert!(!words.contains(&"无限流".to_string()), "书库没有无限流就不该推「无限流」：{words:?}");
     }
 }

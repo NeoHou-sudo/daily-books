@@ -373,7 +373,8 @@ fn sync_runs_in_background_and_fills_feed() {
         .iter()
         .map(|b| b["title"].as_str().unwrap_or(""))
         .collect();
-    assert_eq!(titles, vec!["三体", "热门中文书", "Dune"]);
+    // v3.8：Z-Library 推荐栏只留中文书（Dune 是英文书，不显示）。
+    assert_eq!(titles, vec!["三体", "热门中文书"]);
     let labels: Vec<&str> = feed["books"]
         .as_array()
         .unwrap()

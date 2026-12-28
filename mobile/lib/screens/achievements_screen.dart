@@ -312,7 +312,7 @@ class _AchievementsScreenState extends State<AchievementsScreen> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Text(
-              '字数自 v3.2 起统计，PDF 不计入；已节约金额按豆瓣定价，取不到用当当价，都取不到不计入。',
+              '字数自 v3.2 起统计，PDF 不计入；已节约金额按豆瓣定价，取不到用当当价，都取不到按 30 元计。',
               style: TextStyle(fontSize: 11, color: kMuted, height: 1.6),
             ),
           ),

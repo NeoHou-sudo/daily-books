@@ -5,11 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/taxonomy.dart' show authorsMatch;
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/download_wait.dart';
-import '../widgets/feed_card.dart' show FeedItem, feedTextOf;
+import '../widgets/feed_card.dart' show FeedItem, feedItemFromJson, feedTextOf;
 
 /// 书籍详情页：推荐理由 + 豆瓣简介/出版信息 + 当当价格 + 从 Z-Library 下载。
 ///
@@ -71,8 +72,19 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// 引擎返回的豆瓣短评（`books.detail` 的 `reviews`）。
   List<Map<String, dynamic>> _reviews = const <Map<String, dynamic>>[];
 
+  /// 豆瓣有条目（有简介 / 短评 / 评分 / 出版信息之一就算）；v3.8 AC5。
+  bool _foundDouban = false;
+
+  /// 详情页底部「相似书籍」（v3.8 AC8）。
+  List<Map<String, dynamic>> _related = const <Map<String, dynamic>>[];
+  bool _loadingRelated = true;
+
   String get _title => widget.item.title;
-  /// 豆瓣条目地址：优先用书单里的「豆瓣」购买链接，其次用豆瓣搜索建议接口查。
+  /// 豆瓣条目地址：优先用书单里的「豆瓣」购买链接，其次用卡片自带的条目地址。
+  ///
+  /// v3.8：只认 `book.douban.com/subject` 的地址。Z-Library 搜索卡片的 `url` 是
+  /// Z-Library 自己的详情页地址，以前会被当成豆瓣条目去抓，结果永远「没找到豆瓣条目」；
+  /// 不是豆瓣地址就交给 [_lookupDoubanUrl] 按书名 + 作者去豆瓣搜。
   String get _doubanUrl {
     final Object? links = widget.item.raw['buy_links'];
     if (links is List) {
@@ -83,7 +95,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         }
       }
     }
-    return feedTextOf(widget.item.raw['url']);
+    final String url = feedTextOf(widget.item.raw['url']);
+    if (url.contains('book.douban.com/subject')) return url;
+    return '';
   }
 
   /// 没有豆瓣条目地址时，用 subject_suggest 查一条。
@@ -105,6 +119,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     return url;
   }
 
+  /// v3.8 AC4：书名相同、作者不同时按作者挑；作者对不上就不认（不张冠李戴）。
   Future<String> _suggestDoubanUrl(String query) async {
     if (query.isEmpty) return '';
     try {
@@ -120,10 +135,34 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         return '';
       }
       final Object? data = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
-      if (data is List && data.isNotEmpty && data.first is Map) {
-        final String url = feedTextOf((data.first as Map)['url']);
-        if (url.contains('book.douban.com/subject')) return url;
+      if (data is! List) return '';
+      final List<Map<String, dynamic>> books = data
+          .whereType<Map>()
+          .map((Map m) => Map<String, dynamic>.from(m))
+          .where((Map<String, dynamic> m) =>
+              feedTextOf(m['url']).contains('book.douban.com/subject'))
+          .toList();
+      if (books.isEmpty) return '';
+      final String author = widget.item.author.trim();
+      Map<String, dynamic>? pick;
+      if (author.isNotEmpty) {
+        for (final Map<String, dynamic> book in books) {
+          final String a = feedTextOf(book['author_name']);
+          if (a.isNotEmpty && authorsMatch(author, a)) {
+            pick = book;
+            break;
+          }
+        }
+        // 只有一条且没写作者：接受；否则宁可不要，也不给错的书。
+        if (pick == null &&
+            books.length == 1 &&
+            feedTextOf(books.first['author_name']).isEmpty) {
+          pick = books.first;
+        }
+      } else {
+        pick = books.first;
       }
+      if (pick != null) return feedTextOf(pick['url']);
     } catch (e) {
       _doubanError = '豆瓣搜索建议请求失败：$e';
     }
@@ -137,6 +176,41 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     super.initState();
     _loadDetail();
     _loadQuota();
+    _loadRelated();
+  }
+
+  /// 相似书籍：同作者 / 同标签 / 同类型优先（引擎 `books.related`，本地豆瓣池）。
+  Future<void> _loadRelated() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) {
+      if (mounted) setState(() => _loadingRelated = false);
+      return;
+    }
+    try {
+      final Map<String, dynamic> res = await bridge.call(
+        'books.related',
+        <String, dynamic>{
+          'title': _title,
+          'author': widget.item.author,
+          'limit': 10,
+        },
+      );
+      if (!mounted) return;
+      final Object? items = res['ok'] == true ? res['items'] : null;
+      final List<Map<String, dynamic>> engine = items is List
+          ? items
+              .whereType<Map>()
+              .map((Map m) => Map<String, dynamic>.from(m))
+              .toList()
+          : const <Map<String, dynamic>>[];
+      setState(() {
+        // 引擎（本地豆瓣池）没找到时，保留已从豆瓣页面拿到的「喜欢读的人也喜欢」。
+        if (engine.isNotEmpty || _related.isEmpty) _related = engine;
+        _loadingRelated = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingRelated = false);
+    }
   }
 
   Future<void> _loadDetail() async {
@@ -156,6 +230,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             .then((http.Response r) {
           if (r.statusCode == 200) {
             douban = _parseDouban(utf8.decode(r.bodyBytes, allowMalformed: true));
+            if (douban['found'] == true) _foundDouban = true;
           } else {
             _doubanError = '豆瓣条目 HTTP ${r.statusCode}';
           }
@@ -185,6 +260,16 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       _douban = douban;
       _dangdang = dangdang;
       _loadingDetail = false;
+      // 本地豆瓣池里没有这本书（例如 Z-Library 搜索结果）时，用豆瓣条目页自带的
+      // 「喜欢读"X"的人也喜欢」当相似书籍。
+      final Object? related = douban['related'];
+      if (_related.isEmpty && related is List && related.isNotEmpty) {
+        _related = related
+            .whereType<Map>()
+            .map((Map m) => Map<String, dynamic>.from(m))
+            .toList();
+        _loadingRelated = false;
+      }
     });
   }
 
@@ -196,7 +281,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     try {
       final Map<String, dynamic> res = await bridge.call(
         'books.detail',
-        <String, dynamic>{'title': _title, 'url': url},
+        <String, dynamic>{'title': _title, 'url': url, 'author': widget.item.author},
       );
       if (res['ok'] != true) return;
       final String summary = '${res['summary'] ?? ''}'.trim();
@@ -209,6 +294,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         _engineDoubanRating = _numOf(douban['rating']);
         final double? votes = _numOf(douban['votes']);
         if (votes != null && votes > 0) _engineDoubanVotes = votes.toInt();
+        if (douban['found'] == true) _foundDouban = true;
       }
       final Object? raw = res['reviews'];
       if (raw is List) {
@@ -216,6 +302,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             .whereType<Map>()
             .map((Map e) => Map<String, dynamic>.from(e))
             .toList();
+        if (_reviews.isNotEmpty) _foundDouban = true;
       }
     } catch (_) {
       // 引擎没有 books.detail 或调用失败：只用页面抓取的内容。
@@ -453,9 +540,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             else
               Text(
                 _realIntro().isEmpty
-                    ? (_doubanError.isNotEmpty
-                        ? '简介获取失败：$_doubanError'
-                        : '没有找到这本书的豆瓣条目，暂时看不到简介与短评')
+                    ? (_foundDouban
+                        // v3.8 AC5：有条目（有短评 / 评分 / 出版信息）只是豆瓣没收录简介。
+                        ? '豆瓣没有收录这本书的简介'
+                        : (_doubanError.isNotEmpty
+                            ? '简介获取失败：$_doubanError'
+                            : '没有找到这本书的豆瓣条目，暂时看不到简介与短评'))
                     : _realIntro(),
                 style: TextStyle(
                     fontSize: 13,
@@ -564,6 +654,90 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             const SizedBox(height: 10),
             Text(_downloadMsg, style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
           ],
+          const SizedBox(height: 4),
+          _block('相似书籍', <Widget>[
+            if (_loadingRelated)
+              Row(
+                children: <Widget>[
+                  const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: kPrimary)),
+                  const SizedBox(width: 8),
+                  Text('正在找相似的书…', style: TextStyle(fontSize: 12, color: kMuted)),
+                ],
+              )
+            else if (_related.isEmpty)
+              Text('暂时没有找到相似的书', style: TextStyle(fontSize: 12.5, color: kMuted))
+            else
+              ..._related.map((Map<String, dynamic> book) {
+                final String title = feedTextOf(book['title']);
+                final String author = feedTextOf(book['author']);
+                final String cover = feedTextOf(book['cover']);
+                final double rating = book['douban_rating'] is num
+                    ? (book['douban_rating'] as num).toDouble()
+                    : 0.0;
+                final String why = feedTextOf(book['why']);
+                final String sub = <String>[
+                  if (author.isNotEmpty) author,
+                  if (rating > 0) '豆瓣 ${rating.toStringAsFixed(1)}',
+                  if (why.isNotEmpty) why,
+                ].join(' · ');
+                return InkWell(
+                  key: ValueKey<String>('detail-related-$title'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (BuildContext context) => BookDetailScreen(
+                        item: feedItemFromJson(book),
+                        bridge: widget.bridge,
+                      ),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      children: <Widget>[
+                        SizedBox(
+                          width: 42,
+                          height: 58,
+                          child: CoverImage(
+                            src: cover,
+                            title: title,
+                            author: author,
+                            radius: 6,
+                            shadows: false,
+                            bridge: widget.bridge,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 13,
+                                      color: kInk,
+                                      fontWeight: FontWeight.w600)),
+                              if (sub.isNotEmpty) ...<Widget>[
+                                const SizedBox(height: 2),
+                                Text(sub,
+                                    style: TextStyle(
+                                        fontSize: 11, color: kMuted, height: 1.4)),
+                              ],
+                            ],
+                          ),
+                        ),
+                        Icon(Icons.chevron_right_rounded, size: 18, color: kMuted),
+                      ],
+                    ),
+                  ),
+                );
+              }),
+          ]),
         ],
       ),
     );
@@ -692,14 +866,58 @@ Map<String, dynamic> parseDoubanHtml(String html) {
   // 豆瓣有的书用「出版年」，有的用「出版时间」，两个都认。
   String pubdate = bookInfoField(info, '出版年');
   if (pubdate.isEmpty) pubdate = bookInfoField(info, '出版时间');
+  // 简介：页面上可能有多个 <div class="intro">（第一个常是空的），取有内容且最长的那段。
+  String intro = '';
+  for (final RegExpMatch m in RegExp(
+          r'<div class="intro">\s*(.*?)\s*</div>',
+          dotAll: true,
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String text = stripBookHtml(m.group(1) ?? '');
+    if (text.length > intro.length) intro = text;
+  }
+  final String publisher = bookInfoField(info, '出版社');
+  final String isbn = bookInfoField(info, 'ISBN');
+  final bool found = intro.isNotEmpty ||
+      (rating != null && rating > 0) ||
+      publisher.isNotEmpty ||
+      isbn.isNotEmpty;
+  // 「喜欢读"X"的人也喜欢」（豆瓣自己的相关推荐）：本地豆瓣池里没有这本书时当相似书籍。
+  final List<Map<String, dynamic>> related = <Map<String, dynamic>>[];
+  final int recStart = html.indexOf('id="db-rec-section"');
+  if (recStart >= 0) {
+    final String rec = html.substring(recStart);
+    for (final RegExpMatch m in RegExp(
+            r'<dl>.*?<a href="(https://book\.douban\.com/subject/\d+/?)[^"]*"[^>]*>\s*<img[^>]*src="([^"]+)"[^>]*/>.*?<a href="https://book\.douban\.com/subject/\d+/?[^"]*"[^>]*>\s*([^<]+?)\s*</a>(?:\s*<span class="subject-rate">\s*([\d.]+)\s*</span>)?',
+            dotAll: true)
+        .allMatches(rec)) {
+      final String relatedTitle = stripBookHtml(m.group(3) ?? '');
+      if (relatedTitle.isEmpty) continue;
+      final double relatedRating = double.tryParse(m.group(4) ?? '') ?? 0.0;
+      related.add(<String, dynamic>{
+        'title': relatedTitle,
+        'author': '',
+        'cover': m.group(2) ?? '',
+        'url': m.group(1),
+        'rating': relatedRating,
+        'douban_rating': relatedRating,
+        'source': 'douban',
+        'source_label': '相似书籍',
+        'why': '喜欢读这本书的人也喜欢',
+        'why_source': 'template',
+      });
+    }
+  }
   return <String, dynamic>{
     'rating': rating,
-    'intro': first(r'<div class="intro">\s*(.*?)\s*</div>'),
-    'publisher': bookInfoField(info, '出版社'),
+    'intro': intro,
+    'publisher': publisher,
     'pubdate': pubdate,
     'pages': bookInfoField(info, '页数'),
-    'isbn': bookInfoField(info, 'ISBN'),
+    'isbn': isbn,
     'price': bookInfoField(info, '定价'),
+    'found': found,
+    'related': related,
   };
 }
 

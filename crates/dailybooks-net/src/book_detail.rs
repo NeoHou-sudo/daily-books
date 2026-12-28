@@ -125,6 +125,17 @@ fn strip_tags(s: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 简介：页面上可能有多个 `<div class="intro">`（第一个常是空的或被折叠的版本），
+/// 取有内容且最长的那一段（v3.8 AC5）。
+fn extract_intro(html: &str) -> String {
+    INTRO_RE
+        .captures_iter(html)
+        .map(|c| strip_tags(&c[1]))
+        .filter(|t| !t.is_empty())
+        .max_by_key(|t| t.chars().count())
+        .unwrap_or_default()
+}
+
 /// 从「标签: 值」的信息块里取一个字段。
 fn info_field(info: &str, label: &str) -> String {
     let pat = format!(r#"(?is){label}[:：]?\s*</span>\s*(?:<[^>]+>\s*)*([^<]+)"#);
@@ -148,10 +159,7 @@ pub fn parse_douban_subject(html: &str) -> Value {
         .captures(html)
         .and_then(|c| c[1].parse::<i64>().ok())
         .unwrap_or(0);
-    let intro = INTRO_RE
-        .captures(html)
-        .map(|c| strip_tags(&c[1]))
-        .unwrap_or_default();
+    let intro = extract_intro(html);
     let info = INFO_RE
         .captures(html)
         .map(|c| c[1].to_string())
@@ -229,6 +237,18 @@ mod tests {
         assert_eq!(v["rating"], 8.9);
         let v2 = parse_douban_subject(r#"<span property="v:itemreviewed">无人数</span>"#);
         assert_eq!(v2["votes"], 0);
+    }
+
+    #[test]
+    fn intro_picks_the_longest_non_empty_block() {
+        let html = r#"
+        <div class="intro"> </div>
+        <div class="intro"><p>短的简介。</p></div>
+        <div class="intro"><p>这是完整的简介，内容比前一段更长一些。</p></div>
+        "#;
+        let v = parse_douban_subject(html);
+        assert_eq!(v["intro"], "这是完整的简介，内容比前一段更长一些。");
+        assert_eq!(v["summary"], "这是完整的简介，内容比前一段更长一些。");
     }
 
     #[test]

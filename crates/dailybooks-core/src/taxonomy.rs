@@ -478,6 +478,63 @@ pub fn clean_author(author: &str) -> String {
     first.chars().take(60).collect()
 }
 
+/// 国籍 / 译者之类的括号补充：`（英）`、`(美)`、`【日】`、`〔波〕`。
+static AUTHOR_NATION_BRACKETS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[（(【〔\[][^）)】〕\]]{1,8}[）)】〕\]]").expect("AUTHOR_NATION_BRACKETS 正则无法编译")
+});
+
+/// 作者匹配用的键（v3.8 AC4）：去掉国籍括号、只取第一位作者、去空白与标点、转小写。
+pub fn author_key(author: &str) -> String {
+    let text = clean_author(author);
+    let text = AUTHOR_NATION_BRACKETS.replace_all(&text, "");
+    let first = text
+        .split(|c: char| matches!(c, '/' | '、' | ',' | '，' | ';' | '；' | '&' | '和'))
+        .next()
+        .unwrap_or("")
+        .trim();
+    first
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 两个作者名是不是同一个人（书名相同、作者不同时用来区分，v3.8 AC4）。
+///
+/// 判据：规范化后的键相等、互相包含（「刘慈欣」vs「刘慈欣 著」）、
+/// 或者拉丁名的词集合相同（「J.K. Rowling」vs「Rowling J.K.」）。
+pub fn authors_match(a: &str, b: &str) -> bool {
+    let ka = author_key(a);
+    let kb = author_key(b);
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    if ka.chars().count() >= 2 && kb.chars().count() >= 2 && (ka.contains(&kb) || kb.contains(&ka)) {
+        return true;
+    }
+    let wa = author_words(a);
+    let wb = author_words(b);
+    wa.len() >= 2 && wa == wb
+}
+
+/// 按「词」拆的作者键（拉丁名用：「J.K. Rowling」和「Rowling J.K.」词集合相同）。
+fn author_words(author: &str) -> std::collections::BTreeSet<String> {
+    let text = clean_author(author);
+    let text = AUTHOR_NATION_BRACKETS.replace_all(&text, "").to_lowercase();
+    let first = text
+        .split(|c: char| matches!(c, '/' | '、' | ',' | '，' | ';' | '；' | '&' | '和'))
+        .next()
+        .unwrap_or("");
+    first
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+
 /// 标题是否命中（略）用词（这类书不进书单、不进目录标签）。
 pub fn is_explicit_adult(title: &str) -> bool {
     ADULT_WORDS.is_match(title)
@@ -680,6 +737,18 @@ mod tests {
     fn core_key_distinguishes_different_books() {
         assert_eq!(core_key("三体"), "三体");
         assert_ne!(core_key("三体"), core_key("三体Ⅱ黑暗森林"));
+    }
+
+    #[test]
+    fn authors_match_handles_nationality_and_aliases() {
+        assert!(authors_match("刘慈欣", "刘慈欣 著"));
+        assert!(authors_match("[波] 雷沙德·卡普希钦斯基", "雷沙德·卡普希钦斯基"));
+        assert!(authors_match("（英）阿加莎·克里斯蒂", "阿加莎·克里斯蒂"));
+        assert!(authors_match("J.K. Rowling", "Rowling J.K."));
+        assert!(authors_match("阿加莎·克里斯蒂 阿加莎·克里斯蒂]", "阿加莎·克里斯蒂"));
+        assert!(!authors_match("刘慈欣", "余华"));
+        assert!(!authors_match("", "刘慈欣"));
+        assert!(!authors_match("三体", ""));
     }
 
     #[test]

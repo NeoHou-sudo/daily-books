@@ -54,6 +54,8 @@ pub(crate) struct Subject {
     pub votes: i64,
     pub summary: String,
     pub reviews: Value,
+    /// 豆瓣条目作者（联想接口的 `author_name`，可能为空）；用来生成「书名|作者」缓存键。
+    pub author: String,
 }
 
 /// 一轮补齐的节奏参数（测试里可注入更短的间隔）。
@@ -144,8 +146,8 @@ pub(crate) fn candidate_titles(conn: &Connection) -> Vec<String> {
     out
 }
 
-fn has_rating(conn: &Connection, key: &str) -> bool {
-    matches!(store::get_douban_content(conn, key), Ok(Some(c)) if c.rating > 0.0)
+fn has_rating(conn: &Connection, title: &str) -> bool {
+    store::has_douban_rating(conn, title).unwrap_or(false)
 }
 
 fn load_backoff(conn: &Connection) -> HashMap<String, f64> {
@@ -199,7 +201,7 @@ where
             break;
         }
         let key = taxonomy::core_key(title);
-        if key.is_empty() || has_rating(conn, &key) {
+        if key.is_empty() || has_rating(conn, title) {
             continue;
         }
         if let Some(ts) = backoff.get(&key) {
@@ -211,9 +213,11 @@ where
         let outcome = resolve(title);
         let ok = match outcome {
             Ok(Some(subject)) if subject.rating > 0.0 => {
+                // v3.8 AC4：知道作者就按「书名|作者」存，同名不同作者互不串内容。
+                let save_key = store::content_key(title, &subject.author);
                 let saved = store::save_douban_content(
                     conn,
-                    &key,
+                    &save_key,
                     &subject.url,
                     &subject.summary,
                     &subject.reviews,
@@ -261,9 +265,10 @@ where
 
 /// 真实抓取：书名 → 豆瓣联想地址 → 条目页评分 / 简介 / 短评。
 fn real_resolve(title: &str) -> Result<Option<Subject>, NetError> {
-    let Some(url) = dailybooks_net::douban::suggest_url(title)? else {
+    let Some(hit) = dailybooks_net::douban::suggest_book(title, "")? else {
         return Ok(None);
     };
+    let url = hit.url;
     let fetched = dailybooks_net::book_detail::fetch_douban(&url, 8.0);
     if let Some(err) = fetched.get("error").and_then(Value::as_str) {
         return Err(NetError::Network(err.to_string()));
@@ -281,6 +286,7 @@ fn real_resolve(title: &str) -> Result<Option<Subject>, NetError> {
             .get("reviews")
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new())),
+        author: hit.author,
     }))
 }
 
@@ -345,6 +351,7 @@ mod tests {
             votes,
             summary: "简介".into(),
             reviews: json!([]),
+            author: String::new(),
         }
     }
 
