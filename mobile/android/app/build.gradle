@@ -10,17 +10,27 @@ android {
     compileSdk = 36
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        // 开源阅读（legado）用了 java.nio 等 Java 8+ API 的反糖库（desugar_jdk_libs_nio 2.1.5），
+        // AAR 元数据要求宿主模块也打开 core library desugaring，否则 checkReleaseAarMetadata 失败。
+        coreLibraryDesugaringEnabled = true
+        // 开源阅读（legado）的 kotlin { jvmToolchain(21) } 是硬前提，
+        // 宿主侧的 Java 兼容级别也要跟着抬到 21，否则跨模块字节码级别不一致。
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
 
     defaultConfig {
         applicationId = "com.neo.dailybooks"
-        // Flutter 3.50 起最低支持 API 24（低于 23 会直接构建失败），故不能再设 21。
-        minSdk = 24
+        // v3.9：整包嵌入开源阅读后抬到 26。
+        // 原因：开源阅读自带的 htmlunit-core-js 用了 MethodHandle，
+        // D8 要求 --min-api 26（实测 minSdk 23 / 24 都挂在 mergeExtDexAppDebug）。
+        minSdk = 26
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // legado 的 AndroidManifest 里有 meta-data channel="${APP_CHANNEL_VALUE}"；
+        // 它转成库模块后占位符要由宿主补上（该值在本 fork 里没有读取方，仅满足清单合并）。
+        manifestPlaceholders["APP_CHANNEL_VALUE"] = "dailybooks"
         // 可选：只打某个架构（如 DAILYBOOKS_ABI=arm64-v8a），安装包从 157MB 降到约 60MB。
         def abiEnv = System.getenv("DAILYBOOKS_ABI")
         if (abiEnv) {
@@ -29,6 +39,14 @@ android {
     }
 
     packaging {
+        // 开源阅读带进来的 hutool 等 jar 里重复的元数据文件（META-INF/INDEX.LIST 等），
+        // 与 Flutter 插件依赖合并时冲突，按 Android 常见做法排除。
+        resources {
+            // 开源阅读的依赖（hutool、bouncycastle 等）里重复的 META-INF 元数据文件；
+            // 与 legado 自己的库配置一致整目录排除，但 ServiceLoader 清单保留（同名取第一个）。
+            excludes += ['META-INF/*']
+            pickFirsts += ['META-INF/services/*']
+        }
         jniLibs {
             // 两份 27MB 的同一份原生库：Dart 只加载 libdailybooks.so，_ffi 副本不打进包
             excludes += ["**/libdailybooks_ffi.so"]
@@ -62,10 +80,23 @@ android {
 
 kotlin {
     compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
     }
 }
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // 开源阅读整包（app 已转 library）：本地书打开走它的原生阅读器。
+    implementation project(':legado')
+    implementation project(':modules:book')
+    // 桥接层直接访问开源阅读的 Room 库（io.legado.app.data.appDb）；它的 room 是 implementation
+    // 依赖不会传递到宿主，这里显式补同一版本（legado/gradle/libs.versions.toml: room = 2.8.4）。
+    implementation 'androidx.room:room-runtime:2.8.4'
+    // 与 :legado 模块同一份反糖库（版本取 legado/gradle/libs.versions.toml 的 desugar = 2.1.5）。
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
+    // 桥接层纯逻辑单测（进度换算口径）。
+    testImplementation 'junit:junit:4.13.2'
 }

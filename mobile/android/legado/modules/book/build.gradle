@@ -1,0 +1,32 @@
+// 插件版本由宿主 settings.gradle 统一给，见 :legado 模块的同样说明。
+plugins {
+    id 'com.android.library'
+}
+
+kotlin {
+    jvmToolchain(21)
+}
+
+android {
+    compileSdk = rootProject.ext.compile_sdk_version
+    namespace = 'me.ag2s'
+    defaultConfig {
+        minSdk = 26
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        consumerProguardFiles "consumer-rules.pro"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
+    }
+    lint {
+        checkDependencies = true
+    }
+}
+
+dependencies {
+    implementation(libs.androidx.annotation)
+    //implementation 'androidx.annotation:annotation:1.7.1'
+}

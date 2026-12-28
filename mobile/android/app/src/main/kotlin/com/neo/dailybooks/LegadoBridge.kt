@@ -1,0 +1,153 @@
+package com.neo.dailybooks
+
+import android.content.Context
+import android.content.Intent
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import io.legado.app.constant.BookType
+import io.legado.app.data.appDb
+import io.legado.app.data.entities.Book
+import io.legado.app.ui.book.read.ReadBookActivity
+import java.io.File
+import kotlin.math.floor
+
+/**
+ * 开源阅读（Legado）桥接层：Dart 通过 [LEGADO_CHANNEL] 把本地书交给它的原生阅读器。
+ *
+ * 三个方法：
+ * - `openBook`  写一行 Book 进开源阅读的 Room 库，然后按它自己的 `startActivityForBook()`
+ *   同款 intent 拉起 `ReadBookActivity`。
+ * - `getProgress` 读回 `durChapterIndex` / `durChapterPos` / `durChapterTitle` /
+ *   `durChapterTime` / `totalChapterNum`（百分比由 Dart 侧按同口径算）。
+ * - `setProgress` 把进度写回那行 Book。
+ *
+ * 注意：开源阅读的 `readProgress()` 是 `internal` 扩展函数，跨模块不可见，
+ * 所以百分比口径在这里用 [readProgressPct] 复刻（`BookExtensions.kt:480`）：
+ * `total <= 1 → 1.0`；`index == 0 && pos == 0 → 未读(null)`；否则 `index / (total - 1)`。
+ */
+object LegadoBridge {
+
+    const val LEGADO_CHANNEL = "dailybooks/legado"
+
+    class Handler(private val context: Context) : MethodChannel.MethodCallHandler {
+        override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+            when (call.method) {
+                "openBook" -> result.success(openBook(call, context))
+                "getProgress" -> result.success(getProgress(call))
+                "setProgress" -> result.success(setProgress(call))
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    /** 把本地书登记进开源阅读的书架行，返回写入/沿用的 `bookUrl`（失败返回 null）。 */
+    fun openBook(call: MethodCall, context: Context): String? {
+        return try {
+            val path = call.argument<String>("path") ?: return "缺少参数 path"
+            val file = File(path)
+            if (!file.exists()) return "文件不存在: $path"
+            val title = call.argument<String>("title")?.ifBlank { null }
+                ?: file.nameWithoutExtension
+            val author = call.argument<String>("author")?.ifBlank { "" } ?: ""
+            val fileName = call.argument<String>("fileName")?.ifBlank { null } ?: file.name
+            val progressPercent = (call.argument<Double>("progressPercent") ?: 0.0).toFloat()
+
+            val bookUrl = ensureBook(file, fileName, title, author, progressPercent)
+            // 权威启动写法：utils/ContextExtensions.kt:64 startActivityForBook()
+            // 只多一个 extra "bookUrl"，`ReadBookViewModel.initData()` 按它查库。
+            val intent = Intent(context, ReadBookActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("bookUrl", bookUrl)
+            context.startActivity(intent)
+            // Dart 侧约定：null = 成功，字符串 = 失败原因。
+            // （之前这里返回的是 bookUrl，Dart 当成失败 → 又弹提示又回退自带阅读器，实测踩到。）
+            null
+        } catch (e: Exception) {
+            e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    /** 读回阅读进度；行不存在返回 null。 */
+    fun getProgress(call: MethodCall): Map<String, Any?>? {
+        val bookUrl = call.argument<String>("bookUrl") ?: return null
+        val book = appDb.bookDao.getBook(bookUrl) ?: return null
+        return mapOf(
+            "durChapterIndex" to book.durChapterIndex,
+            "durChapterPos" to book.durChapterPos,
+            "durChapterTitle" to book.durChapterTitle,
+            "durChapterTime" to book.durChapterTime,
+            "totalChapterNum" to book.totalChapterNum,
+        )
+    }
+
+    /** 把进度写回那行 Book（Dart 侧把我们的进度带过去时用）。 */
+    fun setProgress(call: MethodCall): Boolean {
+        val bookUrl = call.argument<String>("bookUrl") ?: return false
+        val book = appDb.bookDao.getBook(bookUrl) ?: return false
+        val index = call.argument<Int>("durChapterIndex")
+        val pos = call.argument<Int>("durChapterPos")
+        if (index == null && pos == null) return false
+        val updated = book.copy(
+            durChapterIndex = index ?: book.durChapterIndex,
+            durChapterPos = pos ?: book.durChapterPos,
+            durChapterTime = System.currentTimeMillis(),
+        )
+        appDb.bookDao.update(updated)
+        return true
+    }
+
+    private fun ensureBook(
+        file: File,
+        fileName: String,
+        title: String,
+        author: String,
+        progressPercent: Float,
+    ): String {
+        val dao = appDb.bookDao
+        val existing = dao.getBook(file.absolutePath)
+        if (existing != null) {
+            // 已登记过：只补进度（首次打开），避免把已有目录解析结果覆盖掉。
+            if (progressPercent > 0f && existing.totalChapterNum > 1) {
+                val index = (progressPercent * (existing.totalChapterNum - 1)).roundToInt()
+                dao.update(existing.copy(durChapterIndex = index))
+            }
+            return existing.bookUrl
+        }
+        val book = Book(
+            // 主键：绝对路径（不带 file://）。`Book.getLocalUri()` 对非 URI 走 Uri.fromFile。
+            bookUrl = file.absolutePath,
+            tocUrl = "",
+            origin = BookType.localTag,            // "loc_book"
+            originName = fileName,                  // ★ 后缀决定解析器（txt/epub/mobi/azw3/pdf）
+            name = title,
+            author = author,
+            type = BookType.text or BookType.local,
+            latestChapterTime = file.lastModified(), // ★ 必须 ≥ mtime，否则每次打开都重解析目录
+            order = dao.minOrder - 1,
+        )
+        // 不能拿 preview=null 去撞 (name, author) 唯一索引（LocalBook.kt:301 会抛异常），
+        // 所以先按主键判空，这里必然不存在。
+        dao.insertIgnore(book)
+        return book.bookUrl
+    }
+}
+
+private fun Float.roundToInt(): Int = when {
+    this >= 0f -> floor(this + 0.5f).toInt()
+    else -> kotlin.math.ceil(this - 0.5f).toInt()
+}
+
+/**
+ * 开源阅读口径的阅读进度百分比（0~1）。
+ * 与 `help/book/BookExtensions.kt:480` 的 `readProgress()` 一致：
+ * 未读（index==0 && pos==0）返回 null；`total <= 1` 返回 1.0；否则 `index / (total - 1)`。
+ */
+fun readProgressPct(
+    durChapterIndex: Int,
+    durChapterPos: Int,
+    totalChapterNum: Int,
+): Float? {
+    if (durChapterIndex == 0 && durChapterPos == 0) return null
+    if (totalChapterNum <= 1) return 1f
+    return (durChapterIndex.toFloat() / (totalChapterNum - 1)).coerceIn(0f, 1f)
+}
