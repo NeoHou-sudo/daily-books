@@ -99,4 +99,7 @@ dependencies {
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
     // 桥接层纯逻辑单测（进度换算口径）。
     testImplementation 'junit:junit:4.13.2'
+    // 扫描版 PDF 的中文 OCR（AC5）：ML Kit Text Recognition v2 / 中文 / bundled，
+    // 离线、中文模型内置、GPL 无冲突，APK 增量约 +4~6 MB。
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
 }

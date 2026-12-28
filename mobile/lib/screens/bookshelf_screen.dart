@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../reader/legado_channel.dart';
+import '../reader/ocr_channel.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_prefs.dart';
 import '../theme/app_theme.dart';
@@ -344,6 +345,11 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     final String title = _textOf(entry['title'], fallback: '未命名');
     final String author = _textOf(entry['author']);
     final RatingPreload rating = ratingPreloadOf(entry);
+    // 本地 PDF + `reader.pdf_ocr` 开关开 → 显示「OCR 重排」（AC5）。
+    final String format = _textOf(entry['format']).toLowerCase();
+    final String filePath = _textOf(entry['file_path']);
+    final bool isLocalPdf = filePath.isNotEmpty && format == 'pdf';
+    final bool ocrOn = isLocalPdf && await ocrEnabled();
     final String? action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: kCard,
@@ -385,6 +391,12 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
               title: const Text('书籍详情'),
               onTap: () => Navigator.of(sheet).pop('info'),
             ),
+            if (ocrOn)
+              ListTile(
+                leading: Icon(Icons.text_fields_rounded, color: kInk),
+                title: const Text('OCR 重排'),
+                onTap: () => Navigator.of(sheet).pop('ocr'),
+              ),
             ListTile(
               leading: Icon(Icons.star_rounded, color: kInk),
               title: Text('改评分（当前：${_shelfRatingText(rating)}）'),
@@ -404,6 +416,8 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
       await _openBook(entry);
     } else if (action == 'info') {
       await _showBookInfo(entry);
+    } else if (action == 'ocr') {
+      await _startOcr(entry);
     } else if (action == 'rate') {
       await _showRatingDialog(entry, rating);
     } else if (action == 'delete') {
@@ -418,7 +432,10 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     final String source = _textOf(entry['source_name']);
     final String file = _textOf(entry['file_path']);
     final double percent = _percentOf(entry);
-    await showDialog<void>(
+    // 本地 PDF + `reader.pdf_ocr` 开关开 → 详情里也有「OCR 重排」（AC5）。
+    final bool isLocalPdf = file.isNotEmpty && _textOf(entry['format']).toLowerCase() == 'pdf';
+    final bool ocrOn = isLocalPdf && await ocrEnabled();
+    final String? action = await showDialog<String>(
       context: context,
       builder: (BuildContext dialog) => AlertDialog(
         title: Text(title, style: const TextStyle(fontSize: 16)),
@@ -434,6 +451,11 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
           ],
         ),
         actions: <Widget>[
+          if (ocrOn)
+            TextButton(
+              onPressed: () => Navigator.of(dialog).pop('ocr'),
+              child: const Text('OCR 重排'),
+            ),
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(),
             child: const Text('知道了'),
@@ -441,6 +463,8 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         ],
       ),
     );
+    if (!mounted || action == null) return;
+    if (action == 'ocr') await _startOcr(entry);
   }
 
   void _enterSelection(int id) {
@@ -665,6 +689,130 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         'chapter_title': _textOf(progress['durChapterTitle']),
       });
     } catch (_) {}
+  }
+
+  /// 扫描版 PDF 的「OCR 重排」（AC5）：逐页识别 → 拼 TXT → 交给开源阅读读。
+  ///
+  /// 弹一个不可关闭的进度对话框；完成后用 [LegadoBridge.openBook] 打开识别出的
+  /// TXT（开源阅读按 TXT 解析并重排），返回后用 txt 路径同步进度。
+  Future<void> _startOcr(Map<String, dynamic> entry) async {
+    final String filePath = _textOf(entry['file_path']);
+    if (filePath.isEmpty || !filePath.toLowerCase().endsWith('.pdf')) {
+      _showSnack('OCR 重排只支持本地 PDF 文件');
+      return;
+    }
+    final OcrService service = OcrService();
+    bool cancelled = false;
+    final ValueNotifier<String> progressText = ValueNotifier<String>('正在准备识别…');
+    final ValueNotifier<double> progressValue = ValueNotifier<double>(0);
+
+    // 先挂进度对话框（不可关闭），识别在后台跑。
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('OCR 重排'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            ValueListenableBuilder<String>(
+              valueListenable: progressText,
+              builder: (BuildContext _, String text, Widget? __) =>
+                  Text(text, style: const TextStyle(fontSize: 13)),
+            ),
+            const SizedBox(height: 12),
+            ValueListenableBuilder<double>(
+              valueListenable: progressValue,
+              builder: (BuildContext _, double value, Widget? __) =>
+                  LinearProgressIndicator(
+                value: value <= 0 ? null : value,
+                minHeight: 6,
+              ),
+            ),
+          ],
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => cancelled = true,
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+
+    String? txtPath;
+    String? error;
+    try {
+      txtPath = await service.reflow(
+        pdfPath: filePath,
+        onProgress: (int done, int total) {
+          progressText.value = '正在识别第 $done/$total 页…';
+          progressValue.value = total <= 0 ? 0 : done / total;
+        },
+        isCancelled: () => cancelled,
+      );
+    } on OcrCancelled {
+      error = '已取消识别，已识别的页会保留，下次接着识别';
+    } on OcrException catch (e) {
+      error = e.message;
+    } catch (e) {
+      error = 'OCR 重排失败：$e';
+    } finally {
+      progressText.dispose();
+      progressValue.dispose();
+    }
+    if (!mounted) return;
+    // 关掉进度对话框。
+    Navigator.of(context, rootNavigator: true).pop();
+    if (error != null) {
+      _showSnack(error);
+      return;
+    }
+    await _openOcrWithLegado(entry, txtPath!);
+    await _loadItems();
+  }
+
+  /// 用开源阅读打开 OCR 识别出的 TXT（它就是「重排」后的书），
+  /// 返回后用 txt 路径读进度写回书架（AC6 同款模式）。
+  Future<void> _openOcrWithLegado(
+    Map<String, dynamic> entry,
+    String txtPath,
+  ) async {
+    try {
+      final File txt = File(txtPath);
+      if (!txt.existsSync()) {
+        _showSnack('OCR 结果文件不存在：$txtPath');
+        return;
+      }
+      final String originalName = _textOf(entry['file_path'])
+          .split(Platform.pathSeparator)
+          .last;
+      final LegadoBridge legado = LegadoBridge();
+      // 先挂上「等它回来」：读完、按返回、App 回到前台才同步进度。
+      final Completer<void> returned = Completer<void>();
+      _legadoReturn = returned;
+      final String? error = await legado.openBook(
+        path: txtPath,
+        // 后缀决定开源阅读的解析器：`<原名>.txt` 的最后一个后缀是 .txt → TXT 解析。
+        fileName: '$originalName.txt',
+        title: _textOf(entry['title']),
+        author: _textOf(entry['author']),
+      );
+      if (error != null) {
+        _legadoReturn = null;
+        _showSnack('开源阅读打不开识别结果：$error');
+        return;
+      }
+      await returned.future.timeout(const Duration(hours: 3), onTimeout: () {});
+      _legadoReturn = null;
+      // 注意：bookUrl 必须是 txt 路径（不是 pdf 路径）。
+      await _syncLegadoProgress(entry, txtPath);
+    } catch (e) {
+      _legadoReturn = null;
+      debugPrint('OCR 重排后打开失败：$e');
+      if (mounted) _showSnack('OCR 重排后打开失败：$e');
+    }
   }
 
   Future<void> _toggleStar(Map<String, dynamic> entry) async {
