@@ -42,14 +42,16 @@ Copyright (C) 2026 NeoHou
   - 未嵌入的部分：开源阅读的书源 / 在线书 / WebDAV / 自动任务体系照旧不用，
     它只当本地书阅读器用；开源阅读自己的书架界面不作为主界面。
 
-二、待定的 ML Kit（扫描版 PDF 的中文 OCR，尚未引入）
+二、ML Kit（扫描版 PDF 的中文 OCR —— v3.9 起已引入）
 
-  - 计划依赖：com.google.mlkit:text-recognition-chinese:16.0.1（bundled，离线）
-  - **本次（v3.9）没有引入这个依赖**，所以当前安装包不含 ML Kit 二进制；
-    扫描版 PDF 的「OCR 重排」尚未实现，见 docs/ship/2026-12-28-v39-evidence/README.md。
-  - 将来引入时的合规口径：它是 Google 提供的**预编译二进制依赖**，受 ML Kit 服务条款约束，
+  - 依赖：com.google.mlkit:text-recognition-chinese:16.0.1（Text Recognition v2 / 中文，
+    bundled，**预编译二进制**，离线中文模型内置）。
+  - 用途：扫描版 PDF（无文字层）逐页识别文字 → 生成 TXT → 交给开源阅读重排阅读（AC5）。
+  - 合规口径：它是 Google 提供的**预编译二进制依赖**，受 ML Kit 服务条款约束，
     不是 GPL 兼容的自由软件，本仓库不修改其源码。按 GPL-3.0 第 3 条，该条只要求提供
     **我们自己的**程序源码（即本仓库），第三方预编译库不在其范围内。
+  - 注意：ML Kit 按其条款**可能上报使用指标**（见 ML Kit ToS），与「离线优先」口径的差异
+    已在 v3.9 方案中确认接受。
 
 三、移植自开源阅读的翻页代码 —— v3.8 记录（仍在线上书使用）
 

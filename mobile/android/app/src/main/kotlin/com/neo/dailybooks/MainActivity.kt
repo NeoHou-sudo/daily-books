@@ -90,6 +90,11 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             LegadoBridge.LEGADO_CHANNEL,
         ).setMethodCallHandler(LegadoBridge.Handler(this))
+        // 扫描版 PDF 的 OCR 桥接：逐页识别文字，产物是 TXT（AC5）。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            OcrPlugin.OCR_CHANNEL,
+        ).setMethodCallHandler(OcrPlugin.Handler(this))
     }
 
     override fun onDestroy() {
