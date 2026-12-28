@@ -455,7 +455,7 @@ enum RatingSource {
   /// 豆瓣 10 分制（引擎 `douban_rating` 或 `douban.rating`）。
   douban,
 
-  /// Z-Library 5 分制（引擎 `rating` / `composite`），显示时 ×2 换成 10 分制。
+  /// Z-Library 5 分制（引擎 `rating` / `composite`），按原样显示（5.0 就写 5.0）。
   zlib,
 }
 
@@ -470,13 +470,13 @@ String ratingSourceLabel(RatingSource source) {
   }
 }
 
-/// 卡片实际显示的评分（10 分制）与它的来源。
+/// 卡片实际显示的评分与它的来源。
 ///
-/// 规则（方案 §4.2）：优先豆瓣 10 分制；没有豆瓣分才用 zlib 5 分制 ×2。
+/// 规则：优先豆瓣 10 分制；没有豆瓣分才用 Z-Library 的 5 分制，且按原样显示。
 class RatingDisplay {
   const RatingDisplay({this.value, this.source = RatingSource.none});
 
-  /// 10 分制评分；无评分时为 null。
+  /// 评分（豆瓣 10 分制 / Z-Library 5 分制，各按自己的分制）；无评分时为 null。
   final double? value;
   final RatingSource source;
 
@@ -489,12 +489,11 @@ class RatingDisplay {
 /// 从一条书单 JSON 里解出评分显示。
 ///
 /// 字段口径：
-/// - `douban_rating`（v3.4 新字段）或 `douban.rating`（嵌套）：10 分制；
-/// - `rating` / `composite`：量纲要看 `rating_scale`（v3.10 AC6-a1）——
-///   明确标 `rating_scale == 5` 的（书库栏 / 下载记录栏 / Z-Library 卡片）×2 归一到
-///   10 分制；明确标 `rating_scale >= 10` 的已是 10 分制，不再 ×2；
-///   没标时按老口径当 5 分制 ×2（保持与 v3.4 一致）。
-///   之前无条件 ×2 会让书库栏的 5.0 显示成 10.0。
+/// - `douban_rating`（v3.4 新字段）或 `douban.rating`（嵌套）：10 分制，原样显示；
+/// - `rating` / `composite`：`rating_scale >= 10` 的按 10 分制（豆瓣来源）原样显示，
+///   其余按 Z-Library 的 5 分制原样显示。
+///   v3.10 起不再把 Z-Library 的 5 分制 ×2：5.0 分显示成「10.0 zlib」是用户点名的毛刺，
+///   也和详情页的「zlib 5.0」对不上。
 /// `preferDouban` 为 false 时跳过豆瓣字段（用于「只有 zlib 分」的兜底判定）。
 RatingDisplay ratingDisplayOf(
   Map<String, dynamic> json, {
@@ -511,11 +510,9 @@ RatingDisplay ratingDisplayOf(
   if (score != null && score > 0) {
     final double? scale = _numOf(json['rating_scale']);
     final bool isTenScale = scale != null && scale >= 10.0;
-    final double normalized = isTenScale
-        ? score.clamp(0.0, 10.0).toDouble()
-        : (score * (10.0 / (scale ?? 5.0))).clamp(0.0, 10.0).toDouble();
+    final double cap = isTenScale ? 10.0 : 5.0;
     return RatingDisplay(
-      value: normalized,
+      value: score.clamp(0.0, cap).toDouble(),
       source: isTenScale ? RatingSource.douban : RatingSource.zlib,
     );
   }

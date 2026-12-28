@@ -169,4 +169,51 @@ void main() {
     final RatingPreload unset = ratingPreloadOf(<String, dynamic>{'id': 1});
     expect(unset.ratingSet, isFalse);
   });
+
+  testWidgets('手机宽度（360dp）的评分对话框里「清除」在卡片内、点得到',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360 * 3, 640 * 3);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final _FakeBridge bridge = _FakeBridge();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AlertDialog(
+            title: const Text('1984'),
+            content: BookRating(
+              bookId: 7,
+              ratingSet: true,
+              userRating: 3.0,
+              bridge: bridge,
+              starSize: 24,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 没有溢出报错。
+    expect(tester.takeException(), isNull);
+
+    // 「清除」按钮必须整个落在对话框卡片范围内。
+    final Rect dialog = tester.getRect(find.byType(AlertDialog));
+    final Rect chip = tester.getRect(_chip('清除'));
+    expect(
+      chip.left >= dialog.left &&
+          chip.right <= dialog.right &&
+          chip.top >= dialog.top &&
+          chip.bottom <= dialog.bottom,
+      isTrue,
+      reason: '「清除」按钮 $chip 应在对话框 $dialog 内',
+    );
+
+    await tester.tap(_chip('清除'));
+    await tester.pump();
+    expect(bridge.rateParams.single['clear'], true);
+    expect(find.text('未评分'), findsOneWidget);
+  });
 }

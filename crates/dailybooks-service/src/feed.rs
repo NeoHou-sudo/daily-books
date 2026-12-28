@@ -363,10 +363,10 @@ fn catalog_item(conn: &Connection, book: &CatalogBook) -> Value {
         "title": book.title,
         "author": book.author,
         "category": book.category,
-        // v3.10 AC6-a1：书库评分是 5 分制，前端会按 5 分制 ×2 显示，5.0 会显示成
-        // 10.0。这里归一到 10 分制并带上 `rating_scale`，量纲前后一致。
-        "rating": (book.rating * 2.0).min(10.0),
-        "rating_scale": 10.0,
+        // v3.10 AC6-a1：书库评分是 Z-Library 的 5 分制，按原样下发（5.0 就显示 5.0），
+        // 带上 `rating_scale = 5` 让前端知道这是 5 分制，不再 ×2 成 10.0。
+        "rating": book.rating,
+        "rating_scale": 5.0,
         "year": book.year,
         "publisher": book.publisher,
         "extension": book.extension,
@@ -391,9 +391,9 @@ fn download_item(conn: &Connection, row: &store::DownloadRecord) -> Value {
         "author": "",
         "category": "",
         // v3.10 AC6-a1：与书库栏同一口径 —— 下载记录里的评分来自 Z-Library 卡片（5 分制），
-        // 归一到 10 分制并标 `rating_scale`，前端不再重复 ×2。
-        "rating": (row.rating * 2.0).min(10.0),
-        "rating_scale": 10.0,
+        // 按原样下发并标 `rating_scale = 5`，前端不再 ×2。
+        "rating": row.rating,
+        "rating_scale": 5.0,
         "extension": row.ext,
         "language": "",
         "file": row.file,
@@ -1738,22 +1738,20 @@ mod tests {
         assert_eq!(hidden, 1, "被过滤掉的书要计入 hidden：{hidden}");
     }
 
-    /// v3.10 AC6-a1：书库 / 下载记录栏的评分要归一到 10 分制并标 `rating_scale`，
+    /// v3.10 AC6-a1：书库 / 下载记录栏的评分是 5 分制，要原样下发并标 `rating_scale = 5`，
     /// 前端才不会把 5 分制的 5.0 显示成 10.0。
     #[test]
-    fn catalog_and_download_items_normalize_rating_to_ten_scale() {
+    fn catalog_and_download_items_keep_five_scale_rating() {
         let conn = memory_conn();
         insert_catalog(&conn, &["书库甲"]);
+        conn.execute("UPDATE catalog_books SET rating = 5.0 WHERE title = '书库甲'", [])
+            .unwrap();
         let mut session = FeedSession::new(false);
         let (books, _, _, _, _, _) =
             take_column(&conn, &mut session, Column::Catalog, 10, false, true, None).unwrap();
         assert_eq!(books.len(), 1, "{books:?}");
-        // insert_catalog 写的是 5 分制的 8.0 → 归一化成 16.0 会被夹到 10.0。
-        assert_eq!(books[0]["rating_scale"], 10.0, "书库栏要标 10 分制：{books:?}");
-        assert!(
-            books[0]["rating"].as_f64().unwrap() <= 10.0,
-            "评分不能超过 10 分制上限：{books:?}"
-        );
+        assert_eq!(books[0]["rating_scale"], 5.0, "书库栏要标 5 分制：{books:?}");
+        assert_eq!(books[0]["rating"], 5.0, "5.0 不能被 ×2 成 10.0：{books:?}");
 
         // 下载记录栏同口径。
         store::insert_download(
@@ -1774,8 +1772,8 @@ mod tests {
         let (dl, _, _, _, _, _) =
             take_column(&conn, &mut session2, Column::Downloads, 10, false, true, None).unwrap();
         assert_eq!(dl.len(), 1, "{dl:?}");
-        assert_eq!(dl[0]["rating_scale"], 10.0, "下载记录栏也要标 10 分制：{dl:?}");
-        assert_eq!(dl[0]["rating"], 10.0, "5.0 ×2 = 10.0：{dl:?}");
+        assert_eq!(dl[0]["rating_scale"], 5.0, "下载记录栏也要标 5 分制：{dl:?}");
+        assert_eq!(dl[0]["rating"], 5.0, "5.0 不能被 ×2 成 10.0：{dl:?}");
     }
 
     /// v3.10 H2：换一批要真的换书 —— `today` 栏的池子合上书单本体后足够大，

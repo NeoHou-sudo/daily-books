@@ -1373,6 +1373,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
             onLongPressBook: (Map<String, dynamic> entry) =>
                 _showBookActions(entry),
             progressOf: _percentOf,
+            overlayOf: _shelfRatingBadge,
           ),
         ),
       );

@@ -11,7 +11,8 @@ import '../theme/app_theme.dart';
 import '../widgets/book_rating.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/download_wait.dart';
-import '../widgets/feed_card.dart' show FeedItem, feedItemFromJson, feedTextOf;
+import '../widgets/feed_card.dart'
+    show FeedItem, RatingDisplay, RatingSource, feedItemFromJson, feedTextOf, ratingDisplayOf;
 
 /// 书籍详情页：推荐理由 + 豆瓣简介/出版信息 + 当当价格 + 从 Z-Library 下载。
 ///
@@ -538,12 +539,16 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final String ddPrice = feedTextOf(_dangdang['price']);
     final String ddUrl = feedTextOf(_dangdang['url']);
     // 三个评分口径分开显示（都标来源）：
-    // 豆瓣 10 分制（引擎缓存 douban.rating 优先，其次页面抓到的 v:average）；
-    // 评分人数 douban.votes；zlib 5 分制（recommendation 接口原始 rating）。
+    // 豆瓣 10 分制（引擎缓存 douban.rating 优先，其次页面抓到的 v:average，再次卡片自带的豆瓣分）；
+    // 评分人数 douban.votes；zlib 5 分制（v3.10：只有卡片本来就是 Z-Library 评分时才显示，
+    // 不然豆瓣来源的 9.0 会被误标成「zlib 9.0」）。
+    final RatingDisplay cardRating = ratingDisplayOf(item.raw);
     final double? doubanRating = _engineDoubanRating ??
-        (_douban['rating'] is num ? (_douban['rating'] as num).toDouble() : null);
+        (_douban['rating'] is num ? (_douban['rating'] as num).toDouble() : null) ??
+        (cardRating.source == RatingSource.douban ? cardRating.value : null);
     final int doubanVotes = _engineDoubanVotes;
-    final double? zlibRating = _numOf(item.raw['rating']) ?? _numOf(item.raw['composite']);
+    final double? zlibRating =
+        cardRating.source == RatingSource.zlib ? cardRating.value : null;
     return Scaffold(
       backgroundColor: kPaper,
       appBar: AppBar(title: const Text('书籍详情')),
@@ -618,16 +623,22 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               _block('编辑推荐', <Widget>[
                 Text(_note, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
               ]),
-          // v3.10：我的评分（只在书架条目读到时显示；没入架也照常评分）。
+          // v3.10：我的评分（评分按书架条目存，所以只有已入架的书才能打分）。
           if (_rating != null)
             _block('我的评分', <Widget>[
-              BookRating(
-                key: const ValueKey<String>('detail-my-rating'),
-                bookId: _rating!.bookId,
-                ratingSet: _rating!.ratingSet,
-                userRating: _rating!.userRating,
-                onChanged: _loadRating,
-              ),
+              if (_rating!.bookId > 0)
+                BookRating(
+                  key: const ValueKey<String>('detail-my-rating'),
+                  bookId: _rating!.bookId,
+                  ratingSet: _rating!.ratingSet,
+                  userRating: _rating!.userRating,
+                  onChanged: _loadRating,
+                )
+              else
+                Text(
+                  '这本书还没加入书架，加入书架后才能评分。',
+                  style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6),
+                ),
             ]),
           _block('简介', <Widget>[
             if (_loadingDetail)

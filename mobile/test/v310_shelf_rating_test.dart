@@ -1,6 +1,9 @@
 import 'package:daily_books/rust/native_bridge.dart';
+import 'package:daily_books/screens/book_detail_screen.dart';
 import 'package:daily_books/screens/bookshelf_screen.dart';
 import 'package:daily_books/widgets/book_rating.dart';
+import 'package:daily_books/widgets/cover_image.dart';
+import 'package:daily_books/widgets/feed_card.dart' show FeedItem, RatingSource;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -76,6 +79,15 @@ Map<String, dynamic> _entry({
   };
 }
 
+/// 把测试画布设成手机尺寸（360×800dp）：默认 800×600 的横屏画布会让仿真书架
+/// 每格封面过大而溢出，测的不是真机上的样子。
+void _usePhoneSurface(WidgetTester tester) {
+  tester.view.physicalSize = const Size(360 * 3, 800 * 3);
+  tester.view.devicePixelRatio = 3;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+}
+
 void main() {
   test('bookRatingLabel：未评分与「我给了 0 星」是两种不同的文案', () {
     expect(bookRatingLabel(false, 0.0), '未评分');
@@ -100,8 +112,98 @@ void main() {
     expect(rated.userRating, 5.0);
   });
 
+  testWidgets('仿真书架：封面右下角显示评分角标（0 星也要看得见）',
+      (WidgetTester tester) async {
+    _usePhoneSurface(tester);
+    final FakeShelfBridge bridge = FakeShelfBridge(items: <Map<String, dynamic>>[
+      _entry(id: 1, userRating: 0.0, ratingSet: true),
+      _entry(id: 2, title: '《茶馆》', userRating: 0.0, ratingSet: false),
+    ]);
+    await tester.pumpWidget(MaterialApp(home: BookshelfScreen(bridge: bridge)));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    // 打过 0 星的书：角标显示「0」，且落在封面范围内；没评分的书不显示角标。
+    final Finder badge = find.text('0');
+    expect(badge, findsOneWidget);
+    final Rect coverRect = tester.getRect(find.byType(CoverImage).first);
+    final Rect badgeRect = tester.getRect(badge);
+    expect(coverRect.contains(badgeRect.center), isTrue);
+  });
+
+  testWidgets('详情页：没入架的书不打分，改为提示「加入书架后才能评分」',
+      (WidgetTester tester) async {
+    _usePhoneSurface(tester);
+    final FakeShelfBridge bridge = FakeShelfBridge(items: <Map<String, dynamic>>[
+      _entry(id: 3, title: '别的书', ratingSet: true, userRating: 2.0),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+      home: BookDetailScreen(
+        item: const FeedItem(title: '《茶馆》', author: '老舍'),
+        bridge: bridge,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.dragUntilVisible(
+      find.textContaining('加入书架后才能评分'),
+      find.byType(ListView),
+      const Offset(0, -200),
+    );
+    await tester.pumpAndSettle();
+
+    // 不显示可点的星级（避免点了报「书架里没有 id=0 的书」），只给一句提示。
+    expect(find.byType(BookRating), findsNothing);
+    expect(find.textContaining('加入书架后才能评分'), findsOneWidget);
+    expect(bridge.rateParams, isEmpty);
+  });
+
+  testWidgets('详情页：豆瓣来源的 9.0 不会被误标成「zlib 9.0」',
+      (WidgetTester tester) async {
+    _usePhoneSurface(tester);
+    final FakeShelfBridge bridge = FakeShelfBridge();
+    await tester.pumpWidget(MaterialApp(
+      home: BookDetailScreen(
+        item: const FeedItem(
+          title: '早安，怪物',
+          author: '凯瑟琳·吉尔迪纳',
+          rating: 9.0,
+          ratingSource: RatingSource.douban,
+          raw: <String, dynamic>{'rating': 9.0, 'rating_scale': 10.0, 'source': 'douban'},
+        ),
+        bridge: bridge,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('zlib '), findsNothing);
+    expect(find.textContaining('豆瓣 9.0'), findsWidgets);
+  });
+
+  testWidgets('详情页：Z-Library 5 分制的 4.6 显示成「zlib 4.6」',
+      (WidgetTester tester) async {
+    _usePhoneSurface(tester);
+    final FakeShelfBridge bridge = FakeShelfBridge();
+    await tester.pumpWidget(MaterialApp(
+      home: BookDetailScreen(
+        item: const FeedItem(
+          title: '我在无限游戏里封神',
+          author: '壶鱼辣椒',
+          rating: 5.0,
+          ratingSource: RatingSource.zlib,
+          raw: <String, dynamic>{'rating': 4.6, 'rating_scale': 5.0, 'source': 'zsearch'},
+        ),
+        bridge: bridge,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('zlib 4.6'), findsWidgets);
+    expect(find.textContaining('豆瓣 '), findsNothing);
+  });
+
   testWidgets('长按菜单有「改评分」，点开评分对话框能打到 0 星',
       (WidgetTester tester) async {
+    _usePhoneSurface(tester);
     final FakeShelfBridge bridge = FakeShelfBridge(items: <Map<String, dynamic>>[
       _entry(id: 1, userRating: 4.0, ratingSet: true),
     ]);

@@ -154,28 +154,42 @@ class _BookRatingState extends State<BookRating> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Row(
+        // 星星 + 「打 0 分」「清除」：窄屏（对话框里 360dp 宽）放不下时按钮换行，
+        // 不能溢出到对话框外面（溢出后按钮点不到，点上去只会关掉对话框）。
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 2,
+          runSpacing: 2,
           children: <Widget>[
-            for (int i = 1; i <= 5; i++)
-              IconButton(
-                key: ValueKey<String>('rating-star-$i'),
-                icon: Icon(
-                  stars != null && i <= stars
-                      ? Icons.star_rounded
-                      : Icons.star_border_rounded,
-                  size: size,
-                  color: stars != null && i <= stars ? kPrimary : kMuted,
-                ),
-                onPressed: _pending ? () {} : () => _rate(i.toDouble()),
-                tooltip: '$i 星',
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(width: 26, height: 26),
-              ),
-            const SizedBox(width: 8),
-            if (_ratingSet) ...<Widget>[
-              _chipButton('打 0 分', () => _rate(0.0)),
-              _chipButton('清除', _clear),
-            ],
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                for (int i = 1; i <= 5; i++)
+                  IconButton(
+                    key: ValueKey<String>('rating-star-$i'),
+                    icon: Icon(
+                      stars != null && i <= stars
+                          ? Icons.star_rounded
+                          : Icons.star_border_rounded,
+                      size: size,
+                      color: stars != null && i <= stars ? kPrimary : kMuted,
+                    ),
+                    onPressed: _pending ? () {} : () => _rate(i.toDouble()),
+                    tooltip: '$i 星',
+                    padding: EdgeInsets.zero,
+                    // Material 3 的 IconButton 默认会撑到 48×48（点击热区），5 颗星就是
+                    // 240dp，超过手机对话框的内容宽度（约 232dp）。这里收紧成 32×32。
+                    constraints:
+                        const BoxConstraints.tightFor(width: 32, height: 32),
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(32, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+              ],
+            ),
+            if (_ratingSet) _chipButton('打 0 分', () => _rate(0.0)),
+            if (_ratingSet) _chipButton('清除', _clear),
           ],
         ),
         const SizedBox(height: 6),
