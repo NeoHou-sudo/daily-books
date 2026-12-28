@@ -5,7 +5,7 @@ use crate::{
     AppService,
 };
 use dailybooks_core::config::{self, SECRET_ZLIB_EMAIL, SECRET_ZLIB_PASSWORD};
-use dailybooks_net::{door, llm, mail, zlib};
+use dailybooks_net::{book_detail, door, llm, mail, zlib};
 use dailybooks_store as store;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -23,6 +23,8 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "zlib.sync" => zlib_sync_start(svc, params),
         "zlib.sync_status" => zlib_sync_status(svc),
         "zlib.search_history" => zlib_search_history(svc, params),
+        // v3.10 AC2 / AC4：Z-Library 兜底简介 / 评论 / 在线试读链接。
+        "books.zlib_info" => books_zlib_info(svc, params),
         "download.run" => download_run(svc, params),
         "download.status" => download_status(svc, params),
         "download.history" => download_history(svc, params),
@@ -709,11 +711,174 @@ fn finish_search(
     {
         let _ = store::add_search_history(conn, keyword);
     }
+    // v3.10 AC6：搜索结果和 `feed.column` 同口径补真封面与豆瓣评分，
+    // 否则卡片只有 title/author/extension/rating，封面全靠前端设计封面兜底。
+    let mut kept = kept;
+    crate::card_enrich::enrich_cards(conn, &mut kept);
     let mut out = json!({"ok": true, "cards": kept, "hidden": hidden});
     if switched {
         out["switched"] = json!(true);
     }
     out
+}
+
+// ------------------------------------------------------------------ 书籍详情兜底
+
+/// `books.zlib_info`：Z-Library 的书页简介 + 评论 + 在线试读链接（v3.10 AC2 / AC4）。
+///
+/// 豆瓣没有简介 / 短评的书用这条兜底。参数 `{title, author, book_id?}`：
+/// - 已有 `book_id` 就直接抓书页；没有就按书名 + 作者搜一次（搜索结果卡片的
+///   `<z-bookcard id=…>` 带 id）；
+/// - 结果按「书名|作者」键缓存 30 天（`zlib_content`）；
+/// - 试读链接**不缓存**：签名 7 天过期，每次调用现取。
+fn books_zlib_info(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let title = require_str(params, "title", "请输入书名")?;
+    let author = get_opt_str(params, "author")?.unwrap_or_default();
+    let book_id_in = get_opt_str(params, "book_id")?.unwrap_or_default();
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let client = get_client(svc, &conn, &settings, true)?;
+
+    // 缓存命中（30 天内）就不联网；试读链接永远现取。
+    if let Some(cached) = store::get_zlib_content_for(&conn, &title, &author)
+        .map_err(|e| e.to_string())?
+    {
+        if cached.is_fresh() {
+            let mut reader_url = String::new();
+            if !cached.book_id.is_empty() {
+                reader_url = fetch_reader_url(&client, &conn, &cached.book_id)?;
+            }
+            return Ok(json!({
+                "ok": true,
+                "cached": true,
+                "book_id": cached.book_id,
+                "description": cached.description,
+                "comments": cached.comments,
+                "reader_url": reader_url,
+            }));
+        }
+    }
+
+    // 没有现成 book_id：按书名 + 作者搜一次，取最匹配的一张卡。
+    let book_id = if book_id_in.trim().is_empty() {
+        let cards = client
+            .search(&title)
+            .map_err(|e| e.to_string())?;
+        pick_book_id(&cards, &title, &author)
+    } else {
+        book_id_in.trim().to_string()
+    };
+    if book_id.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "cached": false,
+            "book_id": "",
+            "description": "",
+            "comments": Value::Array(Vec::new()),
+            "reader_url": "",
+        }));
+    }
+
+    let page_url = format!(
+        "{}/book/{}",
+        client.base_url().trim_end_matches('/'),
+        book_id
+    );
+    let page_html = client
+        .fetch_page_text(&page_url)
+        .map_err(|e| e.to_string())?;
+    let description = book_detail::parse_zlib_description(&page_html);
+    let reader_url = book_detail::parse_zlib_reader_url(&page_html);
+
+    // 评论接口：失败静默退回空列表，不弹错误。
+    let comments: Vec<Value> = client
+        .fetch_page_text(&format!(
+            "{}/papi/comments/book/{}",
+            client.base_url().trim_end_matches('/'),
+            book_id
+        ))
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .map(|value| book_detail::parse_zlib_comments(&value))
+        .unwrap_or_default();
+
+    let key = store::content_key(&title, &author);
+    if !key.is_empty() {
+        let _ = store::save_zlib_content(
+            &conn,
+            &key,
+            &book_id,
+            &description,
+            &Value::from(comments.clone()),
+        );
+    }
+
+    Ok(json!({
+        "ok": true,
+        "cached": false,
+        "book_id": book_id,
+        "description": description,
+        "comments": comments,
+        "reader_url": reader_url,
+    }))
+}
+
+/// 从搜索结果卡片里挑一本：先按作者匹配（同名不同作者不能张冠李戴），
+/// 都匹配不上就退回第一张。
+fn pick_book_id(cards: &[Value], title: &str, author: &str) -> String {
+    let _ = title;
+    let cards: Vec<&Value> = cards.iter().collect();
+    if !author.trim().is_empty() {
+        if let Some(card) = cards.iter().find(|card| {
+            let card_author = card
+                .get("author")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            !card_author.is_empty() && authors_match(card_author, author)
+        }) {
+            let id = card_id(card);
+            if !id.is_empty() {
+                return id;
+            }
+        }
+    }
+    cards.first().map(|card| card_id(card)).unwrap_or_default()
+}
+
+/// 卡片上的 book id（`<z-bookcard id=…>`）。
+fn card_id(card: &Value) -> String {
+    card.get("book_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// 作者是否算同一个（去空白、去常见分隔符后整串比较）。
+fn authors_match(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| -> String {
+        raw.chars()
+            .filter(|c| !matches!(c, ' ' | '\u{3000}' | '.' | '-' | '/' | '|' | '·'))
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+/// 现取在线试读链接（签名 7 天过期，不当长期数据存）。
+fn fetch_reader_url(client: &Arc<zlib::ZlibClient>, _conn: &Connection, book_id: &str) -> Result<String, String> {
+    let page_url = format!(
+        "{}/book/{}",
+        client.base_url().trim_end_matches('/'),
+        book_id
+    );
+    Ok(match client.fetch_page_text(&page_url) {
+        Ok(html) => book_detail::parse_zlib_reader_url(&html),
+        Err(_) => String::new(),
+    })
 }
 
 // ------------------------------------------------------------------ 同步

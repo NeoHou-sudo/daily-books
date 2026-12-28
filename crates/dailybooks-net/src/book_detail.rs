@@ -10,7 +10,8 @@ use crate::http;
 
 /// `summary` 最长字符数；`reviews` 最多条数。
 const SUMMARY_MAX_CHARS: usize = 1500;
-const MAX_REVIEWS: usize = 3;
+// 豆瓣条目页的「热门短评」一屏最多 6 条；只取 3 条会让 4 条短评的书少一条（v3.10 AC3）。
+const MAX_REVIEWS: usize = 6;
 
 static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<span[^>]*property="v:itemreviewed"[^>]*>(.*?)</span>"#).unwrap()
@@ -364,5 +365,278 @@ mod tests {
         assert_eq!(v["price"], "¥23.00");
         assert_eq!(v["url"], "http://product.dangdang.com/123.html");
         assert_eq!(v["title"], "三体");
+    }
+}
+
+
+// ================================================================== v3.10 AC2
+// Z-Library 兜底：书页简介（`#bookDescriptionBox`，id 不是 class，且有的书没有）
+// + 评论接口（`/papi/comments/book/{id}`）+ 在线试读链接（`reader-link`，
+// `href` 可能没有引号，取不到就返回空串，不编造）。
+
+/// 书页上的简介块。真实标记是 `div id="bookDescriptionBox"`（**id** 选择器）。
+static ZLIB_DESC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<div\b[^>]*\bid="bookDescriptionBox"[^>]*>(.*?)</div>"#).unwrap()
+});
+
+/// ld+json 里的 `description`（书页上 `bookDescriptionBox` 缺失时的兜底）。
+static ZLIB_LDJSON_DESC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)"description"\s*:\s*"([^"]*)""#).unwrap());
+
+/// 在线试读链接：`<a class="... reader-link ..." href=<url> data-book_id="...">`。
+///
+/// 注意：真实页面上 `href` **没有引号**（`href=https://reader.z-lib.by/...`），
+/// `href="([^"]+)"` 会直接匹配失败；这里两种写法都认，并在 ` data-` 处截断。
+static ZLIB_READER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r###"(?is)<a\b[^>]*\bclass="[^"]*\breader-link\b[^"]*"[^>]*\bhref="?(https?://[^"\x27>]+)"?\s*(?:data-|/?>)"###,
+    )
+    .unwrap()
+});
+
+/// 书页上的 `data-book_id`（搜索结果页没有这个属性）。
+static ZLIB_BOOK_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)data-book_id="(\d+)""#).unwrap());
+
+/// Z-Library 评论最多取几条（接口返回全量，前端只展示前 20）。
+pub const ZLIB_MAX_COMMENTS: usize = 20;
+
+/// 从 Z-Library 书页 HTML 取简介；该 `div` 缺失时返回空串（不编造）。
+///
+/// 优先 `#bookDescriptionBox`，缺失时用 ld+json 的 `description` 兜底。
+pub fn parse_zlib_description(html: &str) -> String {
+    if let Some(c) = ZLIB_DESC_RE.captures(html) {
+        let text = strip_tags(&c[1]);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    let from_ldjson = ZLIB_LDJSON_DESC_RE
+        .captures(html)
+        .map(|c| c[1].replace("\\u003C", "<").replace("\\u003E", ">"))
+        .unwrap_or_default();
+    let from_ldjson = from_ldjson.replace("\\/", "/");
+    from_ldjson.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 从书页 HTML 取在线试读链接（7 天有效的签名 URL，每次现取）。
+///
+/// 取不到（没有 `reader-link`、或 `href` 被截断后为空）时返回空串。
+pub fn parse_zlib_reader_url(html: &str) -> String {
+    let mut raw = match ZLIB_READER_RE.captures(html) {
+        Some(c) => c[1].to_string(),
+        None => String::new(),
+    };
+    // 双保险：任何情况下都不允许把 ` data-*` 粘进来。
+    for marker in [" data-", " ", "\n", "\r", "\t", "\"", "'", ">"] {
+        if let Some(i) = raw.find(marker) {
+            raw.truncate(i);
+            break;
+        }
+    }
+    raw.trim().to_string()
+}
+
+/// 从书页 HTML 取 `data-book_id`。
+pub fn parse_zlib_book_id(html: &str) -> String {
+    ZLIB_BOOK_ID_RE
+        .captures(html)
+        .map(|c| c[1].to_string())
+        .unwrap_or_default()
+}
+
+/// 解析评论接口返回的 JSON（`/papi/comments/book/{id}`）。
+///
+/// 结构：`{"success":1,"comments":[{id,parent_id,text,date,user:{name,...}}]}`。
+/// 跳过 `parent_id` 非空的回复（避免评论区串进二级回复），最多取前
+/// [`ZLIB_MAX_COMMENTS`] 条，字段收敛成 `{user, date, text}`。
+pub fn parse_zlib_comments(value: &Value) -> Vec<Value> {
+    let Some(list) = value.get("comments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for item in list.iter().take(ZLIB_MAX_COMMENTS) {
+        // 二级回复（`parent_id` 非空）不展示。
+        if item
+            .get("parent_id")
+            .is_some_and(|v| !v.is_null() && v != &json!(0))
+        {
+            continue;
+        }
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        let user = item
+            .pointer("/user/name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        // 接口给的是 `2024-11-23 05:13:08`，展示只要日期。
+        let date = item
+            .get("date")
+            .and_then(Value::as_str)
+            .and_then(|d| d.split_whitespace().next())
+            .unwrap_or("");
+        out.push(json!({
+            "user": user,
+            "date": date,
+            "text": text,
+        }));
+    }
+    out
+}
+
+
+// ------------------------------------------------------------------ v3.10 AC2 测试
+
+#[cfg(test)]
+mod tests_zlib {
+    use super::*;
+
+    /// 《地煞七十二变》真实豆瓣页：0 个 `intro` div、4 条 `comment-item`、无评分。
+    const DOUBAN_DISHA: &str = include_str!("../tests/fixtures/douban_disha.html");
+    /// 《茶馆》书页：有 `#bookDescriptionBox`。
+    const ZL_CHAGUAN: &str = include_str!("../tests/fixtures/zl_chaguan.html");
+    /// 《地煞七十二变》书页：**没有** `#bookDescriptionBox`。
+    const ZL_DISHA: &str = include_str!("../tests/fixtures/zl_disha.html");
+    const ZL_DISHA_COMMENTS: &str =
+        include_str!("../tests/fixtures/zl_disha_comments.json");
+
+    // ------------------------------------------------------------ AC3：豆瓣页短评
+
+    #[test]
+    fn douban_disha_page_yields_four_reviews() {
+        // v3.10 AC3：《地煞七十二变》豆瓣页有 4 条 `comment-item`，
+        // 解析器必须把它们带出来（以前 `parseDoubanHtml` 的返回值里没有 `reviews`）。
+        let v = parse_douban_subject(DOUBAN_DISHA);
+        let reviews = v["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 4, "豆瓣页上的 4 条短评都要解析出来");
+        // 首条带 5 星与作者名。
+        assert_eq!(reviews[0]["author"], "战场原怜");
+        assert_eq!(reviews[0]["rating"], 5);
+        assert!(reviews[0]["text"].as_str().unwrap().contains("作者脑洞不小"));
+        // 后三条没有星级 → 星级为 0，不能编造成 5 星。
+        assert_eq!(reviews[1]["author"], "炳");
+        assert_eq!(reviews[1]["rating"], 0);
+        assert_eq!(reviews[2]["author"], "白学家");
+        assert_eq!(reviews[2]["rating"], 0);
+        assert_eq!(reviews[3]["author"], "栗子有毒");
+        assert_eq!(reviews[3]["rating"], 0);
+        // 这本书确实没有简介，也没有评分。
+        assert_eq!(v["intro"].as_str().unwrap(), "");
+        assert_eq!(v["rating"], Value::Null);
+    }
+
+    // ------------------------------------------------------------ AC2：Z-Library 简介
+
+    #[test]
+    fn zlib_description_from_book_page() {
+        let text = parse_zlib_description(ZL_CHAGUAN);
+        assert!(
+            !text.is_empty(),
+            "《茶馆》书页有 `#bookDescriptionBox`，简介不能为空"
+        );
+        assert!(text.contains("三幕话剧"), "actual: {text:?}");
+    }
+
+    #[test]
+    fn zlib_description_missing_box_is_empty() {
+        // 《地煞七十二变》书页没有这个 div，ld+json 的 description 也是空的
+        // → 必须返回空串，不 panic、不编造。
+        assert_eq!(parse_zlib_description(ZL_DISHA), "");
+    }
+
+    #[test]
+    fn zlib_reader_url_handles_unquoted_href() {
+        // 真实页面上 `href` 没有引号，后面紧跟着 ` data-book_id=`。
+        let url = parse_zlib_reader_url(ZL_DISHA);
+        assert!(
+            url.starts_with("https://reader.z-lib.by/read/"),
+            "actual: {url:?}"
+        );
+        assert!(
+            !url.contains("data-book_id"),
+            "取到的链接不能粘上 data-book_id：{url:?}"
+        );
+        // 带引号的写法同样要认。
+        let quoted = parse_zlib_reader_url(
+            r#"<a class="btn dlButton reader-link" href="https://reader.z-lib.by/read/x/book/y.html?sig=1" data-book_id="9">"#,
+        );
+        assert_eq!(quoted, "https://reader.z-lib.by/read/x/book/y.html?sig=1");
+        // 没有 reader-link 时返回空串。
+        assert_eq!(parse_zlib_reader_url("<html></html>"), "");
+    }
+
+    #[test]
+    fn zlib_book_id_from_page() {
+        assert_eq!(parse_zlib_book_id(ZL_DISHA), "28147214");
+    }
+
+    // ------------------------------------------------------------ AC2：评论
+
+    #[test]
+    fn zlib_comments_parsed_from_fixture() {
+        let value: Value = serde_json::from_str(ZL_DISHA_COMMENTS).unwrap();
+        let comments = parse_zlib_comments(&value);
+        // 接口回了 5 条，其中第 4 条是二级回复（`parent_id` 非空），按设计跳过 → 4 条。
+        assert_eq!(comments.len(), 4, "5 条里有 1 条是二级回复，跳过");
+        assert_eq!(comments[0]["user"], "popopop525");
+        assert_eq!(comments[0]["date"], "2024-11-23");
+        assert_eq!(comments[0]["text"], "不错，是没有删减的");
+    }
+
+    #[test]
+    fn zlib_comments_capped_at_twenty() {
+        // 构造 25 条 → 只回前 20 条。
+        let items: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "parent_id": null,
+                    "text": format!("评论{i}"),
+                    "date": "2024-01-01 00:00:00",
+                    "user": { "name": format!("用户{i}") },
+                })
+            })
+            .collect();
+        let value = json!({ "success": 1, "comments": items });
+        let comments = parse_zlib_comments(&value);
+        assert_eq!(comments.len(), ZLIB_MAX_COMMENTS);
+        assert_eq!(comments[0]["user"], "用户0");
+        assert_eq!(comments.last().unwrap()["user"], "用户19");
+    }
+
+    #[test]
+    fn zlib_comments_skip_replies_and_empty() {
+        let value = json!({
+            "success": 1,
+            "comments": [
+                { "id": 1, "parent_id": 99, "text": "二级回复",
+                  "user": { "name": "某人" } },
+                { "id": 2, "parent_id": null, "text": "  ",
+                  "user": { "name": "空评论" } },
+                { "id": 3, "parent_id": null, "text": "  真正的内容  ",
+                  "date": "2024-05-05 08:00:00",
+                  "user": { "name": "读者" } },
+            ],
+        });
+        let comments = parse_zlib_comments(&value);
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0]["text"], "真正的内容");
+        assert_eq!(comments[0]["date"], "2024-05-05");
+        assert_eq!(comments[0]["user"], "读者");
+    }
+
+    #[test]
+    fn zlib_comments_tolerate_bad_payload() {
+        assert!(parse_zlib_comments(&json!({"success": 1})).is_empty());
+        assert!(parse_zlib_comments(&json!("oops")).is_empty());
+        assert!(parse_zlib_comments(&Value::Null).is_empty());
     }
 }

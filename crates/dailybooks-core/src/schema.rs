@@ -218,6 +218,15 @@ CREATE TABLE IF NOT EXISTS douban_content (
     fetched_at REAL NOT NULL DEFAULT 0
 );
 
+-- v3.10 AC2: Z-Library 兜底内容（简介 / 评论 / book_id，按「书名|作者」键，30 天）
+CREATE TABLE IF NOT EXISTS zlib_content (
+    book_key    TEXT PRIMARY KEY,
+    book_id      TEXT NOT NULL DEFAULT '',
+    description  TEXT NOT NULL DEFAULT '',
+    comments     TEXT NOT NULL DEFAULT '[]',
+    fetched_at   REAL NOT NULL DEFAULT 0
+);
+
 -- v3.8 AC2 / AC3 / AC4: 推荐卡片补全缓存（封面 / 豆瓣评分，按「书名|作者」键）
 CREATE TABLE IF NOT EXISTS card_cache (
     key        TEXT PRIMARY KEY,
@@ -303,6 +312,16 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         "catalog_books",
         "dedupe_key",
         "TEXT NOT NULL DEFAULT ''",
+    )?;
+    // v3.10 AC2：Z-Library 兜底内容缓存表（旧库补建，幂等）。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS zlib_content (
+            book_key    TEXT PRIMARY KEY,
+            book_id      TEXT NOT NULL DEFAULT '',
+            description  TEXT NOT NULL DEFAULT '',
+            comments     TEXT NOT NULL DEFAULT '[]',
+            fetched_at   REAL NOT NULL DEFAULT 0
+        );",
     )?;
     // v3.4：目录封皮 + 豆瓣评分/评分人数（旧库增量补列，不清库）。
     ensure_column(conn, "catalog_books", "cover", "TEXT NOT NULL DEFAULT ''")?;

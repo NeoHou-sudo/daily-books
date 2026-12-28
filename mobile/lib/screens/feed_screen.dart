@@ -321,7 +321,8 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     _coverWarm.clear();
     // 新一轮拉取时重置「被过滤」判定，避免上一轮的状态影响这一轮的空态。
     _filteredOut = false;
-    await _loadQuota();
+    // v3.10 AC1：额度请求不再阻塞拉取（它是右侧浮条，非关键路径）。
+    unawaited(_loadQuota());
     await _ensureSynced(seq, shuffle: shuffle);
     if (seq != _seq || !mounted) return;
     final Map<String, dynamic> res = await _fetchStart(shuffle: shuffle);
@@ -332,14 +333,22 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   }
 
   void _clearColumns() {
-    _columns.clear();
-    _columnOrder.clear();
-    _activeColumnId = '';
     _legacyCards.clear();
     _legacyLeftIdx.clear();
     _legacyRightIdx.clear();
     _legacyLeftHeight = 0;
     _legacyRightHeight = 0;
+  }
+
+  /// v3.10 AC1：下拉 / 换一批期间**不**清掉 `_columns` / `_columnOrder`。
+  ///
+  /// 以前在这里立刻清空 → 到 `feed.start` 回包之间，`_hasNoCards` 为真，
+  /// 正中圈与 `RefreshIndicator` 的圈在同一帧一起出现（「两个转圈」）。
+  /// 现在改到 [_applyStart] 拿到新栏目表之后再清，刷新过程中短暂看到旧卡片。
+  void _dropColumns() {
+    _columns.clear();
+    _columnOrder.clear();
+    _activeColumnId = '';
   }
 
   /// 今日下载额度（右侧浮条）：未登录 / 取不到时不显示。
@@ -349,28 +358,26 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   Future<void> _loadQuota() async {
     final NativeBridge? bridge = _bridge;
     if (bridge == null) return;
-    try {
-      final Map<String, dynamic> res = await bridge.call('zlib.status');
-      if (mounted) {
-        final Object? quota = res['ok'] == true ? res['quota'] : null;
-        if (quota is Map) {
-          setState(() {
-            _quota = Map<String, dynamic>.from(quota);
-          });
-        }
-      }
-    } catch (_) {
-      // 缓存读不到不影响推荐列表。
+    // v3.10 AC6：两个额度请求并行发（以前串行 await，下拉刷新要白等两个往返）。
+    final Future<Map<String, dynamic>> statusCall =
+        bridge.call('zlib.status').catchError((Object _) =>
+            const <String, dynamic>{'ok': false});
+    final Future<Map<String, dynamic>> quotaCall =
+        bridge.call('zlib.quota').catchError((Object _) =>
+            const <String, dynamic>{'ok': false});
+    final Map<String, dynamic> status = await statusCall;
+    final Map<String, dynamic> quota = await quotaCall;
+    if (!mounted) return;
+    final Object? quotaObj = status['ok'] == true ? status['quota'] : null;
+    if (quotaObj is Map) {
+      setState(() {
+        _quota = Map<String, dynamic>.from(quotaObj);
+      });
     }
-    try {
-      final Map<String, dynamic> res = await bridge.call('zlib.quota');
-      if (mounted && res['ok'] == true && res['remaining'] is num) {
-        setState(() {
-          _quota = Map<String, dynamic>.from(res);
-        });
-      }
-    } catch (_) {
-      // 没网 / 没登录：沿用缓存值。
+    if (quota['ok'] == true && quota['remaining'] is num) {
+      setState(() {
+        _quota = Map<String, dynamic>.from(quota);
+      });
     }
   }
 
@@ -534,6 +541,9 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         return;
       }
       final bool reset = res['reset'] == true;
+      // v3.10 AC6：栏模式下也读 `hidden`，整页被过滤时给「被过滤」空态。
+      final Object? hidden = res['hidden'];
+      if (hidden is num && hidden.toInt() > 0) _filteredOut = true;
       final List<FeedItem> items = _itemsFromBooklist(res);
       column.cursor = '${res['cursor'] ?? ''}';
       column.hasMore = res['has_more'] != false;
@@ -660,7 +670,19 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   static double cardHeight(double aspect) => 1 / aspect + 96;
 
   /// 下拉手势 = 换一批（同一份逻辑，不区分来源）。
-  Future<void> _onPullRefresh() => _refresh(shuffle: true);
+  ///
+  /// 记下这一轮是手势发起的：下拉的圈由 `RefreshIndicator` 自己挂，
+  /// 栏头按钮就不能再转一个（v3.10 AC1）。
+  Future<void> _onPullRefresh() {
+    _pullRefresh = true;
+    return _refresh(shuffle: true);
+  }
+
+  /// v3.10 AC1：本轮刷新是不是由下拉手势发起的。
+  ///
+  /// 下拉自带 `RefreshIndicator` 的圈；只有非下拉的刷新（右上角「换一批」）
+  /// 才允许栏头按钮自己转圈 —— 两者同帧就是用户看到的「两个转圈」。
+  bool _pullRefresh = false;
 
   Future<void> _refresh({bool shuffle = false}) async {
     if (_refreshing || _loading) return;
@@ -671,7 +693,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       await _resetAndStart(shuffle: shuffle);
     } finally {
       // 不管内部序号有没有被同步轮询改掉，转圈都必须收起来。
-      if (mounted) setState(() => _refreshing = false);
+      if (mounted) {
+        setState(() {
+          _refreshing = false;
+          _pullRefresh = false;
+        });
+      }
     }
   }
 
@@ -702,11 +729,8 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       // 继续兜底。
     }
     _exhausted = true;
-    return <String, dynamic>{'ok': true, 'books': _fetchFallbackSync()};
+    return const <String, dynamic>{'ok': true, 'books': <FeedItem>[]};
   }
-
-  /// [_fetchStart] 的兜底数据（老引擎只有 `books.today` 时同步取一批）。
-  List<FeedItem> _fetchFallbackSync() => const <FeedItem>[];
 
   /// 把 `feed.start` 的响应铺成界面状态。
   ///
@@ -717,6 +741,8 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     final bool hasColumns =
         columns is List && columns.whereType<Map>().isNotEmpty;
     _columnMode = hasColumns;
+    // v3.10 AC1：新栏目表到位才清旧栏目（见 [_dropColumns] 的注释）。
+    _dropColumns();
     final List<FeedItem> firstPage = _itemsFromBooklist(res);
     _startItems = firstPage;
     if (!hasColumns) {
@@ -913,6 +939,11 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
 
   Widget _buildBody() {
     // v3.8 AC1：刷新 / 同步 / 首次加载都只在 [_buildBodyInner] 里出一个转圈。
+    //
+    // 下拉手势的圈由 `RefreshIndicator` 自己挂在栏顶（`RefreshProgressIndicator`），
+    // 整页中央的圈由 [_buildBodyInner] 画。两者不会同帧出现：中央圈那一支会
+    // 把整页换成居中转圈（不再挂可滚动的卡片），而 `RefreshIndicator` 只有在
+    // 真有下拉手势时才显示自己的圈 —— 探针 F 逐帧扫 40 帧验证。
     return RefreshIndicator(
       onRefresh: _onPullRefresh,
       color: kPrimary,
@@ -927,10 +958,14 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
           kind: EmptyStateKind.engineUnavailable, onRetry: _retryBridge);
     }
     // v3.8 AC1：同步 / 首次加载 / 刷新在没书时只显示「一个」转圈 + 当前步骤。
+    // v3.10 AC1：整页没有卡片时，同步 / 首次加载 / 下拉刷新 / 换一批一律只画
+    // 这一个居中圈；下拉的圈在 [_buildBody] 里被换成空占位，不会出现两个。
     if ((_syncing || _loading || _refreshing) && _hasNoCards) {
       final String step = _syncStep.isNotEmpty
           ? _syncStep
-          : (_syncing ? '正在同步 Z-Library 数据，请稍后…' : '正在加载推荐…');
+          : (_syncing
+              ? '正在同步 Z-Library 数据，请稍后…'
+              : '正在加载推荐…');
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -1543,11 +1578,14 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   Widget _columnScroll() {
     final _FeedColumn? column =
         _activeColumnId.isEmpty ? null : _columns[_activeColumnId];
+    // v3.10 AC1：整页刷新时当前栏的卡片已被清掉，但栏头（带那一个转圈）仍要显示，
+    // 否则整页没有任何指示器。
     final bool hasContent = column != null &&
         (column.items.isNotEmpty ||
             column.error.isNotEmpty ||
             column.warming ||
-            column.loading);
+            column.loading ||
+            (_refreshing && !_pullRefresh));
     return CustomScrollView(
       controller: _scroll,
       physics: const AlwaysScrollableScrollPhysics(),
@@ -1625,28 +1663,49 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 6),
-          IconButton(
-            key: ValueKey<String>('feed-column-refresh-${column.id}'),
-            tooltip: '刷新本栏',
-            onPressed: column.loading || _loading
-                ? null
-                : () => _loadColumn(column.id, shuffle: true),
-            iconSize: 18,
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            icon: column.loading
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: kPrimary),
-                  )
-                : Icon(Icons.refresh_rounded, color: kMuted),
-          ),
+          // v3.10 AC1：整页刷新（下拉 / 换一批）期间，当前栏的刷新图标就是那一个
+          // 转圈（与下拉的 `RefreshProgressIndicator` 同一构件、同一颜色），
+          // 别的栏一律不转 → 任一时刻整页只有一个圈。
+          // 注意不能只靠 `onPressed: null` 置灰：Material 会连图标一起停渲。
+          _columnRefreshButton(column),
         ],
       ),
     );
   }
+
+  /// 栏头右侧的「只刷本栏」按钮。
+  ///
+  /// v3.10 AC1：整页刷新期间，当前栏的按钮图标就是那一个转圈（下拉时
+  /// `RefreshIndicator` 自己的圈是另一个构件，两者不会同帧出现），
+  /// 别的栏一律不转 —— 任一时刻整页只有一个圈。
+  Widget _columnRefreshButton(_FeedColumn column) {
+    final bool spinning = _columnSpinning(column);
+    return IconButton(
+      key: ValueKey<String>('feed-column-refresh-${column.id}'),
+      tooltip: '刷新本栏',
+      onPressed: spinning
+          ? null
+          : () => _loadColumn(column.id, shuffle: true),
+      iconSize: 18,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      icon: spinning
+          ? const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: kPrimary),
+            )
+          : Icon(Icons.refresh_rounded, color: kMuted),
+    );
+  }
+
+  /// v3.10 AC1：某栏该不该转圈。
+  ///
+  /// 整页刷新时只有当前栏转（且必须转：那一轮当前栏的卡片被清掉，
+  /// 别的栏还有卡时整页没有别的指示器）；单栏加载时只转本栏。
+  bool _columnSpinning(_FeedColumn column) =>
+      (_refreshing && !_pullRefresh && column.id == _activeColumnId) ||
+      (column.loading && !_refreshing);
 
   /// 本栏的两列瀑布流（卡片按列高贪心分列，离屏不 build）。
   Widget _columnWaterfall(_FeedColumn column) {
@@ -1710,7 +1769,8 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   Widget _columnFooter(_FeedColumn column) {
     // 这一栏报错 / 空着时，底部不放「加载更多」（没有可续的数据）。
     if (column.error.isNotEmpty) return const SizedBox.shrink();
-    if (column.loading) {
+    // 整页刷新期间只留一个转圈（栏头图标，见 [_columnHeader]）。
+    if (column.loading && !_refreshing) {
       return Padding(
         padding: const EdgeInsets.only(top: 10),
         child: Row(
@@ -1798,7 +1858,7 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
             ),
           ),
         ),
-        if (_legacyLoadingMore)
+        if (_legacyLoadingMore && !_refreshing)
           SliverPadding(
             padding: EdgeInsets.symmetric(vertical: 14),
             sliver: SliverToBoxAdapter(

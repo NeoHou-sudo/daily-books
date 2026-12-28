@@ -30,6 +30,7 @@ pub mod search_history;
 pub mod secrets;
 pub mod settings;
 pub mod sources;
+pub mod zlib_content;
 
 pub use backups::*;
 pub use bookshelf::*;
@@ -46,6 +47,7 @@ pub use secrets::{
 };
 pub use settings::{get_raw, load_settings, save_settings, set_raw};
 pub use sources::*;
+pub use zlib_content::*;
 
 /// 存储层统一错误。
 #[derive(Debug, thiserror::Error)]

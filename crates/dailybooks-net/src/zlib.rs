@@ -1070,7 +1070,7 @@ fn build_card(attrs: &HashMap<String, String>, inner: &str) -> Option<Value> {
         "cover": first_cover_src(inner),
         "href": href,
         "url": href,
-        "book_id": book_id_from_href(&href),
+        "book_id": card_book_id(attrs, &href),
     }))
 }
 
@@ -1297,6 +1297,16 @@ fn book_id_from_href(href: &str) -> String {
         .captures(href)
         .map(|c| c[1].to_string())
         .unwrap_or_default()
+}
+
+/// 卡片上的 book id：优先 `id` 属性（搜索结果页写的是数字 id，
+/// 例如 `28147214`），取不到才退回从 `href` 里抠（href 里往往只有 slug）。
+fn card_book_id(attrs: &HashMap<String, String>, href: &str) -> String {
+    let id = attr_first(attrs, &["id", "data-item_id", "data-item-id"]);
+    if !id.trim().is_empty() {
+        return id.trim().to_string();
+    }
+    book_id_from_href(href)
 }
 
 /// 解析下载历史页的 `<tr class="dstats-row">` 行。
@@ -2554,6 +2564,21 @@ impl ZlibClient {
         }
     }
 
+    /// 取一个绝对地址的页面文本（书页 / 评论接口用）。
+    ///
+    /// 走与下载同一套请求路径：503 浏览器检查自动解题、Cookie 只发给本站、
+    /// 手动跟随重定向。调用方拿到的是最终响应的字节（UTF-8 lossy）。
+    pub fn fetch_page_text(&self, url: &str) -> Result<String, NetError> {
+        let resp = self.send_request(Method::GET, url, None, SEARCH_TIMEOUT)?;
+        if resp.status >= 400 {
+            return Err(NetError::HttpStatus {
+                status: resp.status,
+                message: format!("请求失败：{url}"),
+            });
+        }
+        Ok(String::from_utf8_lossy(&resp.body).into_owned())
+    }
+
     // -- 搜索 ------------------------------------------------------------
 
     /// 搜索书名，返回卡片列表（`title` / `author` / `extension` / `rating` /
@@ -3148,6 +3173,28 @@ mod tests {
         assert!(is_template_card(&json!({"title": "${book.title}", "book_id": ""})));
         assert!(!is_template_card(&json!({"title": "三体", "book_id": "12"})));
         assert!(!is_template_card(&json!({"title": "三体"})));
+    }
+
+    #[test]
+    fn parse_search_cards_prefers_numeric_id_attribute() {
+        // v3.10 AC2：搜索结果卡的 book id 在 `id=` 属性上（数字），
+        // `href` 里只有 slug —— 必须优先取 `id`，否则详情页地址会是错的。
+        let html = r#"<z-bookcard
+            id="28147214"
+            isbn=""
+            href="/book/xy0m68k89N/%E5%9C%B0%E7%85%9E%E4%B8%83%E5%8D%81%E4%BA%8C%E5%8F%98.html"
+            download="/dl/vXJbdp1pXy"
+            extension="epub"
+            rating="5.0"
+            language="chinese">
+            <div slot="title">地煞七十二变</div>
+            <div slot="author">合阳祭酒</div>
+        </z-bookcard>"#;
+        let cards = parse_search_cards(html);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["book_id"], "28147214");
+        assert_eq!(cards[0]["title"], "地煞七十二变");
+        assert_eq!(cards[0]["author"], "合阳祭酒");
     }
 
     #[test]
