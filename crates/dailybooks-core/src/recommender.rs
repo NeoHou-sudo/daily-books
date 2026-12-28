@@ -89,9 +89,10 @@ fn search_genres(family: &str) -> &'static [&'static str] {
 
 fn source_label(source: &str) -> &'static str {
     match source {
-        "zhot" => "Z-热门",
-        "zrec" => "Z-推荐",
-        "zsearch" => "Z-搜索",
+        "zhot" => "Z-Library 热门",
+        "zrec" => "Z-Library 推荐",
+        // v3.10 AC6-a4：搜索卡片的来源写全称，不再靠前端拼搜索词。
+        "zsearch" => "Z-Library 搜索",
         "douban" => "豆瓣热榜",
         _ => "",
     }
@@ -280,23 +281,17 @@ pub fn owned_keys(library: &[BookSeed], downloads: &[BookSeed]) -> HashSet<Strin
     keys
 }
 
-/// 判断一本书是否已在书库里（含子串包含的近似写法）。
+/// 判断一本书是否已在书库里（v3.10 AC6-M4：归一化键**整词相等**）。
+///
+/// 之前用子串包含（`other.contains(key) || key.contains(other)`），书库里有
+/// 「活着的人」就会把「活着」误杀。现在只比 `core_key` 整词：同书不同版本仍然
+/// 靠 `core_key` 的括号 / 冒号 / 卷号归一化合并，不会再误杀别的书。
 pub fn is_owned(title: &str, owned: &HashSet<String>) -> bool {
     let key = taxonomy::core_key(title);
     if key.is_empty() {
         return true;
     }
-    if owned.contains(&key) {
-        return true;
-    }
-    for other in owned {
-        if other.chars().count() >= 3
-            && (other.contains(key.as_str()) || key.contains(other.as_str()))
-        {
-            return true;
-        }
-    }
-    false
+    owned.contains(&key)
 }
 
 /// 用户点过「不感兴趣」的书：任何来源都要剔除。
@@ -387,7 +382,9 @@ pub fn build_online_candidates(
 
     let mut zhot: Vec<Candidate> = Vec::new();
     let mut seen_hot: HashSet<String> = HashSet::new();
-    for (query, allowed, label) in taxonomy::hot_query_plan(hot_queries) {
+    // v3.10 AC6-a4：搜索词的「家族标签」不再拼进来源名（`Z-热门·玄幻` 会把搜索词
+    // 当书名来源展示），所以这里只取 query 与允许的分类，标签不用。
+    for (query, allowed, _label) in taxonomy::hot_query_plan(hot_queries) {
         let Some(items) = hot_queries.get(&query) else {
             continue;
         };
@@ -446,18 +443,20 @@ pub fn build_online_candidates(
                 + rank_bonus
                 + (if rating >= 4.9 { 0.15 } else { 0.0 })
                 + author_bonus;
-            let source_label_text = format!("{}·{}", source_label("zhot"), label);
             let note = format!(
                 "Z-Library 搜索「{}」按热度排第 {}；对口方向：{}",
                 query, raw_rank, cat
             );
+            // v3.10 AC6-a4：来源只写「Z-Library 热门」，搜索词 / 热度排名收进 `why`
+            // （之前 `Z-热门·{query}` 会把搜索词当书名来源展示）。
+            let why = format!("Z-Library 搜索「{}」按热度排第 {}", query, raw_rank);
             let family = taxonomy::family_of(&cat);
             zhot.push(Candidate {
                 title,
                 raw_title,
                 author,
                 source: "zhot".to_string(),
-                source_label: source_label_text,
+                source_label: source_label("zhot").to_string(),
                 category: cat,
                 family,
                 score: round3(score),
@@ -467,6 +466,7 @@ pub fn build_online_candidates(
                 votes: 0,
                 url: String::new(),
                 note,
+                why,
                 ..Default::default()
             });
         }
@@ -611,13 +611,16 @@ pub fn search_keywords(
 /// 按多维口味派生搜索词（v3.8 AC9）。
 ///
 /// 顺序：① 图传播分最高的题材标签（来自书库 / 下载记录里的书）；
-/// ② 旧的缺口 / 家族方向词（[`search_keywords`]）；③ 书库高频作者。
-/// 书库和下载记录都没有书时退回旧逻辑（冷启动）。
+/// ② 旧的缺口 / 家族方向词（[`search_keywords`]，家族从书库标题自算）；
+/// ③ 书库高频作者。书库和下载记录都没有书时退回旧逻辑（冷启动）。
+///
+/// v3.10 AC6：删掉了 `wanted_families` 参数 —— 两处调用（`zlib_sync` 与
+/// `build_with_pool`）都传 `&[]`，是死参数；家族方向词本来就由 `search_keywords`
+/// 从书库标题算出来。
 pub fn taste_search_keywords(
     conn: &Connection,
     library_titles: &[String],
     liked_authors: &HashSet<String>,
-    wanted_families: &[String],
     limit: usize,
 ) -> Vec<String> {
     let limit = limit.max(1);
@@ -654,7 +657,7 @@ pub fn taste_search_keywords(
             push(tag, &mut words, &mut seen);
         }
     }
-    for word in search_keywords(library_titles, liked_authors, wanted_families, limit * 2) {
+    for word in search_keywords(library_titles, liked_authors, &[], limit * 2) {
         push(&word, &mut words, &mut seen);
     }
     words.truncate(limit);
@@ -984,12 +987,16 @@ fn card_to_candidate(
         "Z-Library 搜索「{}」第 {} 条；对口方向：{}",
         keyword, rank, cat
     );
+    // v3.10 AC6-a4：`source_label` 只放来源名，不再带搜索词 —— 之前是
+    // 「Z-搜索·斗破苍穹」，前端把搜索词当书名来源展示，用户读成「这本书叫『玄幻·斗破苍穹』」。
+    // 搜索词 / 排名收进 `why`（推荐理由区），来源展示区保持干净。
+    let why = format!("Z-Library 搜索「{}」第 {} 条", keyword, rank);
     Some(Candidate {
         title,
         raw_title,
         author,
         source: "zsearch".to_string(),
-        source_label: format!("{}·{}", source_label("zsearch"), keyword),
+        source_label: source_label("zsearch").to_string(),
         category: cat,
         family,
         score: round3(score),
@@ -999,6 +1006,7 @@ fn card_to_candidate(
         votes: 0,
         url: String::new(),
         note,
+        why,
         ..Default::default()
     })
 }
@@ -2438,8 +2446,26 @@ pub fn build_with_pool(
         let library_titles: Vec<String> = library.iter().map(|row| row.title.clone()).collect();
         let liked = feedback::liked_authors(conn)?;
         // v3.8 AC9：搜索词按多维口味派生，不再无条件塞写死的热门词。
-        let keywords =
-            taste_search_keywords(conn, &library_titles, &liked, &gaps, SEARCH_MAX_QUERIES);
+        // v3.10 AC6：缺口家族的方向词放在最前 —— 之前 `wanted_families` 是死参数
+        // （两处调用都传 `&[]`），缺口信息实际没进搜索词；现在真的用上。
+        let mut keywords = gaps
+            .iter()
+            .flat_map(|family| search_genres(family).iter().cloned())
+            .collect::<Vec<&'static str>>()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<String>>();
+        keywords.extend(taste_search_keywords(
+            conn,
+            &library_titles,
+            &liked,
+            SEARCH_MAX_QUERIES,
+        ));
+        let keywords: Vec<String> = keywords
+            .into_iter()
+            .filter(|word| !word.trim().is_empty())
+            .take(SEARCH_MAX_QUERIES)
+            .collect();
         let mut known_keys: HashSet<String> =
             personalized.iter().map(|item| item.key.clone()).collect();
         let extra = build_search_candidates(
@@ -2967,14 +2993,31 @@ mod tests {
         assert!(is_owned("", &owned));
         assert!(!is_owned("三体", &owned));
 
-        // 短 key（<3）不参与子串匹配；长 key 才按包含关系判断。
+        // 整词口径（v3.10 AC6-M4）：书库有「围城」不再误杀「围城之外」，
+        // 书库有「活着的人」也不再误杀「活着」。
         let mut short = HashSet::new();
         short.insert("围城".to_string());
         assert!(!is_owned("围城之外", &short));
 
         let mut long = HashSet::new();
         long.insert("斗罗大陆系列".to_string());
-        assert!(is_owned("斗罗大陆系列之龙王传说", &long));
+        assert!(!is_owned("斗罗大陆系列之龙王传说", &long), "整词不相等就不算已拥有");
+        // 归一化后确实同键的书仍然合并（版本 / 卷号差异由 core_key 处理）。
+        let mut same = HashSet::new();
+        same.insert(taxonomy::core_key("斗破苍穹：典藏版").to_string());
+        assert!(is_owned("斗破苍穹", &same), "同书不同版本仍应合并");
+    }
+
+    #[test]
+    fn is_owned_whole_word_does_not_kill_substring_titles() {
+        // v3.10 AC6-M4 的真实反例：书库有「活着的人」时，「活着」不该被误杀。
+        let mut owned = HashSet::new();
+        owned.insert(taxonomy::core_key("活着的人").to_string());
+        assert!(!is_owned("活着", &owned), "书库有「活着的人」不能误杀「活着」");
+        // 书库确实有「活着」时仍然排除。
+        owned.insert(taxonomy::core_key("活着").to_string());
+        assert!(is_owned("活着", &owned));
+        assert!(is_owned("活着（余华）", &owned), "括号版本归一化后仍算已拥有");
     }
 
     #[test]
@@ -3667,7 +3710,7 @@ mod tests {
         assert_eq!(first.raw_title, "三体");
         assert_eq!(first.author, "刘慈欣");
         assert_eq!(first.source, "zrec");
-        assert_eq!(first.source_label, "Z-推荐");
+        assert_eq!(first.source_label, "Z-Library 推荐");
         assert_eq!(first.category, "科幻");
         assert_eq!(first.family, "scifi");
         assert_eq!(first.rec_rank, 0);
@@ -3731,7 +3774,7 @@ mod tests {
         );
 
         assert_eq!(zhot[0].source, "zhot");
-        assert_eq!(zhot[0].source_label, "Z-热门·玄幻");
+        assert_eq!(zhot[0].source_label, "Z-Library 热门");
         assert_eq!(zhot[0].category, "男频网文");
         assert_eq!(zhot[0].family, "webnovel");
         assert_eq!(zhot[0].rec_rank, 1);
@@ -3747,7 +3790,7 @@ mod tests {
         assert_eq!(zhot[2].rec_rank, 7);
         approx(zhot[2].score, 5.7);
 
-        assert_eq!(zhot[3].source_label, "Z-热门·心理学");
+        assert_eq!(zhot[3].source_label, "Z-Library 热门");
         assert_eq!(zhot[3].category, "心理学自助");
         assert_eq!(zhot[3].family, "psychology");
         assert_eq!(zhot[3].rec_rank, 1);
@@ -4005,7 +4048,7 @@ mod tests {
         let item = &out[0];
         assert_eq!(item.title, "道诡异仙");
         assert_eq!(item.source, "zsearch");
-        assert_eq!(item.source_label, "Z-搜索·玄幻");
+        assert_eq!(item.source_label, "Z-Library 搜索");
         assert_eq!(item.category, "男频网文");
         assert_eq!(item.family, "webnovel");
         assert_eq!(item.rec_rank, 1);
@@ -4160,7 +4203,7 @@ mod tests {
         approx(out[1].score, 5.67);
         approx(out[2].score, 4.019);
         approx(out[3].score, 3.553);
-        assert_eq!(out[1].source_label, "Z-搜索·玄幻");
+        assert_eq!(out[1].source_label, "Z-Library 搜索");
         assert_eq!(
             out[2].note,
             "Z-Library 搜索「玄幻」第 7 条；对口方向：悬疑盗墓推理"
@@ -5168,14 +5211,29 @@ mod tests {
             .iter()
             .map(|row| row.title.clone())
             .collect();
-        let keywords = taste_search_keywords(&conn, &titles, &HashSet::new(), &[], SEARCH_MAX_QUERIES);
-        assert!(!keywords.is_empty(), "书库有书时应能派生出搜索词");
-        let keyword = keywords[0].clone();
-        // 缺口搜索去读缓存，命中这本书后应补进候选池。
-        let new_title = format!("{keyword}新书");
+        let taste_words =
+            taste_search_keywords(&conn, &titles, &HashSet::new(), SEARCH_MAX_QUERIES);
+        assert!(!taste_words.is_empty(), "书库有书时应能派生出搜索词");
+        // v3.10 AC6：缺口家族的方向词排在口味词前面，所以测试也按同一个顺序拼。
+        let mut candidates: Vec<String> = taxonomy::FAMILY_ORDER
+            .iter()
+            .flat_map(|family| search_genres(family).iter().map(|s| (*s).to_string()))
+            .chain(taste_words)
+            .collect();
+        candidates.dedup();
+        assert!(
+            !candidates.is_empty(),
+            "应有可搜索的词（缺口家族方向词 + 口味词）"
+        );
+        // 缺口搜索去读缓存：命中这本书后应补进候选池。
+        // 书名要能被 `primary_category` 认成真实类型（否则候选会被过滤掉），
+        // 也不能和书库里已有的书同键（`is_owned` 会把它当「已拥有」剔除）。
+        let new_title = "系统流实录";
+        let new_key = taxonomy::core_key(new_title);
+        assert!(!new_key.is_empty(), "测试书名应能归一化出键：{new_key}");
         search_cache_put(
             &conn,
-            &keyword,
+            &candidates[0],
             "2026-01-10",
             &[json!({
                 "title": new_title,
@@ -5192,8 +5250,9 @@ mod tests {
             .map(|b| b.key.as_str())
             .collect();
         assert!(
-            all_keys.contains(new_title.as_str()),
-            "口味派生搜索词（{keyword}）命中缓存的书应进入候选池（实际 {} 本）：{all_keys:?}",
+            all_keys.contains(new_key.as_str()),
+            "派生搜索词（{}）命中缓存的书应进入候选池（实际 {} 本）：{all_keys:?}",
+            candidates[0],
             books.len()
         );
         assert!(books.len() + pool.len() <= 30);
@@ -5389,7 +5448,7 @@ mod tests {
             .iter()
             .map(|v| v["title"].as_str().unwrap().to_string())
             .collect();
-        let words = taste_search_keywords(&conn, &titles, &HashSet::new(), &[], 6);
+        let words = taste_search_keywords(&conn, &titles, &HashSet::new(), 6);
         assert_eq!(words.first().map(String::as_str), Some("悬疑"), "图传播最高的是题材标签：{words:?}");
         assert!(!words.contains(&"文学".to_string()), "书库没有文学书就不该推「文学」：{words:?}");
         assert!(!words.contains(&"无限流".to_string()), "书库没有无限流就不该推「无限流」：{words:?}");

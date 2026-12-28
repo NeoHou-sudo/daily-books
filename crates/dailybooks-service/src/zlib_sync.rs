@@ -474,7 +474,6 @@ fn search_keywords_for_sync(conn: &Connection, library: &[Value]) -> Vec<String>
         conn,
         &library_titles,
         &liked,
-        &[],
         recommender::SEARCH_MAX_QUERIES,
     );
     for query in taxonomy::COMPLETE_QUERIES.iter().chain(taxonomy::HOT_QUERIES.iter()) {

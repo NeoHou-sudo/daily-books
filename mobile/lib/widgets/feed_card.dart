@@ -490,7 +490,11 @@ class RatingDisplay {
 ///
 /// 字段口径：
 /// - `douban_rating`（v3.4 新字段）或 `douban.rating`（嵌套）：10 分制；
-/// - `rating` / `composite`：Z-Library 5 分制，显示时 ×2。
+/// - `rating` / `composite`：量纲要看 `rating_scale`（v3.10 AC6-a1）——
+///   明确标 `rating_scale == 5` 的（书库栏 / 下载记录栏 / Z-Library 卡片）×2 归一到
+///   10 分制；明确标 `rating_scale >= 10` 的已是 10 分制，不再 ×2；
+///   没标时按老口径当 5 分制 ×2（保持与 v3.4 一致）。
+///   之前无条件 ×2 会让书库栏的 5.0 显示成 10.0。
 /// `preferDouban` 为 false 时跳过豆瓣字段（用于「只有 zlib 分」的兜底判定）。
 RatingDisplay ratingDisplayOf(
   Map<String, dynamic> json, {
@@ -503,12 +507,16 @@ RatingDisplay ratingDisplayOf(
       return RatingDisplay(value: douban, source: RatingSource.douban);
     }
   }
-  final double? zlib = _numOf(json['rating']) ?? _numOf(json['composite']);
-  if (zlib != null && zlib > 0) {
-    // zlib 是 5 分制，卡片与其它页面统一按 10 分制显示。
+  final double? score = _numOf(json['rating']) ?? _numOf(json['composite']);
+  if (score != null && score > 0) {
+    final double? scale = _numOf(json['rating_scale']);
+    final bool isTenScale = scale != null && scale >= 10.0;
+    final double normalized = isTenScale
+        ? score.clamp(0.0, 10.0).toDouble()
+        : (score * (10.0 / (scale ?? 5.0))).clamp(0.0, 10.0).toDouble();
     return RatingDisplay(
-      value: (zlib * 2).clamp(0.0, 10.0).toDouble(),
-      source: RatingSource.zlib,
+      value: normalized,
+      source: isTenScale ? RatingSource.douban : RatingSource.zlib,
     );
   }
   return const RatingDisplay();

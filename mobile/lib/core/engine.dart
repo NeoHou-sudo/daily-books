@@ -41,9 +41,10 @@ const Map<String, List<String>> searchGenres = <String, List<String>>{
 };
 
 const Map<String, String> sourceLabel = <String, String>{
-  'zhot': 'Z-热门',
-  'zrec': 'Z-推荐',
-  'zsearch': 'Z-搜索',
+  // v3.10 AC6-a4：来源写全称（搜索卡片不再拼搜索词）。
+  'zhot': 'Z-Library 热门',
+  'zrec': 'Z-Library 推荐',
+  'zsearch': 'Z-Library 搜索',
   'douban': '豆瓣热榜',
 };
 
@@ -492,10 +493,11 @@ class LocalEngine {
         final double score = 3.3 + 2.1 * familyWeight(cat) + rankBonus + (rating >= 4.9 ? 0.15 : 0.0) + authorBonus;
         zhot.add(<String, dynamic>{
           'title': title, 'raw_title': rawTitle, 'author': author,
-          'source': 'zhot', 'source_label': '${sourceLabel['zhot']}·$label', 'category': cat,
+          'source': 'zhot', 'source_label': sourceLabel['zhot'], 'category': cat,
           'family': familyOf(cat), 'score': double.parse(score.toStringAsFixed(3)), 'key': key,
           'rec_rank': rawRank, 'rating': rating, 'votes': 0, 'url': '',
           'note': 'Z-Library 搜索「$query」按热度排第 $rawRank；对口方向：$cat',
+          'why': 'Z-Library 搜索「$query」按热度排第 $rawRank',
         });
       }
     }
@@ -600,10 +602,12 @@ class LocalEngine {
         final double score = 3.2 + 2.1 * familyWeight(cat) + math.max(0.0, 0.3 - 0.02 * (rank - 1)) + (rating >= 4.9 ? 0.15 : 0.0);
         out.add(<String, dynamic>{
           'title': title, 'raw_title': rawTitle, 'author': author,
-          'source': 'zsearch', 'source_label': '${sourceLabel['zsearch']}·$keyword',
+          // v3.10 AC6-a4：来源只写「Z-Library 搜索」，搜索词收进 why，不当来源展示。
+          'source': 'zsearch', 'source_label': sourceLabel['zsearch'],
           'category': cat, 'family': familyOf(cat), 'score': double.parse(score.toStringAsFixed(3)),
           'key': key, 'rec_rank': rank, 'rating': rating, 'votes': 0, 'url': '',
           'note': 'Z-Library 搜索「$keyword」第 $rank 条；对口方向：$cat',
+          'why': 'Z-Library 搜索「$keyword」第 $rank 条',
         });
       }
     }

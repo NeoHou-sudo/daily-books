@@ -36,6 +36,9 @@ const MAX_SESSIONS: usize = 64;
 const POOL_CAP: usize = 240;
 /// 「换一批」时保留在环里的最近展示书名数量。
 const RECENT_RING_CAP: usize = 300;
+/// v3.10 H1：「为你推荐」混合池里同一作者最多几本（对齐 `recommender::MAX_PER_AUTHOR`
+/// 的思路，但作用在池子层，因为 `DiversityCaps` 只约束书单本体）。
+const TODAY_MAX_PER_AUTHOR: i64 = 2;
 
 /// 换一批的「最近展示环」：**进程内共享**（跨会话、跨 feed.start），重启后允许重复。
 /// 换一批时新会话也要知道上一批展示了什么，否则每次都是同一批。
@@ -109,12 +112,16 @@ impl Column {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Column::Today => "按你的书库口味",
+            // v3.10 H1：副标题如实描述池子的构成（豆瓣高分 + Z-Library 搜索 +
+            // 书库 / 下载历史，按口味排序），不再含糊成「按你的书库口味」。
+            Column::Today => "豆瓣高分 + Z-Library 搜索 + 我的书库，按口味排",
             Column::Zrec => "按书库种子算的新书",
-            Column::Douban => "历史 / 小说 / 文学",
+            Column::Douban => "中文高分（历史 / 小说 / 文学）",
             Column::Complete => "全本 / 全集 / 完结",
-            Column::Catalog => "你的 Z-Library 书库",
-            Column::Downloads => "",
+            // v3.10 H3：书库 / 下载记录不是推荐，标签上写明「我的」，
+            // 避免用户点「推荐」的标签却翻到自己有的书。
+            Column::Catalog => "我的书库",
+            Column::Downloads => "我的下载记录",
         }
     }
 
@@ -356,7 +363,10 @@ fn catalog_item(conn: &Connection, book: &CatalogBook) -> Value {
         "title": book.title,
         "author": book.author,
         "category": book.category,
-        "rating": book.rating,
+        // v3.10 AC6-a1：书库评分是 5 分制，前端会按 5 分制 ×2 显示，5.0 会显示成
+        // 10.0。这里归一到 10 分制并带上 `rating_scale`，量纲前后一致。
+        "rating": (book.rating * 2.0).min(10.0),
+        "rating_scale": 10.0,
         "year": book.year,
         "publisher": book.publisher,
         "extension": book.extension,
@@ -380,7 +390,10 @@ fn download_item(conn: &Connection, row: &store::DownloadRecord) -> Value {
         "title": row.title,
         "author": "",
         "category": "",
-        "rating": row.rating,
+        // v3.10 AC6-a1：与书库栏同一口径 —— 下载记录里的评分来自 Z-Library 卡片（5 分制），
+        // 归一到 10 分制并标 `rating_scale`，前端不再重复 ×2。
+        "rating": (row.rating * 2.0).min(10.0),
+        "rating_scale": 10.0,
         "extension": row.ext,
         "language": "",
         "file": row.file,
@@ -564,8 +577,12 @@ fn online_item(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // v3.10 AC6-a8：`zsearch` 卡片之前落进 else 分支，被标成「Z-Library 热门」——
+    // 搜索缓存派生的书顶着「热门榜单」的标签，用户读不到来源。
     let (source_label, why) = if source == "zrec" {
         ("Z-Library 推荐", "Z-Library 首页推荐给你")
+    } else if source == "zsearch" {
+        ("Z-Library 搜索", "Z-Library 搜索派生")
     } else {
         ("Z-Library 热门", "Z-Library 热门榜单")
     };
@@ -639,19 +656,44 @@ fn column_pool(
 }
 
 /// 「为你推荐」：最新书单候选池（按生成时的口味分）。
+///
+/// v3.10 H2：池子把 `list.pool` 与 `list.books` 合起来（去重）。之前只用
+/// `pool`（`want*3` ≈ 30 本），换一批三四次后 `RECENT_RING_CAP=300` 的环把 30 本
+/// 全吃掉、A 档清空，表现为「换一批不换书」。合上书单本体后池子翻倍，
+/// 换一批才有足够多的书可换。
 fn column_today(conn: &Connection, owned: &HashSet<String>) -> Vec<Value> {
     let Some(list) = latest_booklist(conn) else {
         return Vec::new();
     };
-    let source = if list.pool.is_empty() { &list.books } else { &list.pool };
+    let mut merged: Vec<&dailybooks_core::Book> = list
+        .pool
+        .iter()
+        .chain(list.books.iter())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    merged.retain(|book| {
+        let key = taxonomy::core_key(book.title.as_str());
+        key.is_empty() || seen.insert(key)
+    });
     let mut out: Vec<Value> = Vec::new();
-    for book in source.iter().filter(|book| !book.title.trim().is_empty()) {
+    // v3.10 H1：混合池里同一作者最多 2 本 —— 池子本身不受 `DiversityCaps` 约束
+    // （它只作用于书单本体），不合限的话「为你推荐」24 本可能全是同一个作者的续作。
+    let mut per_author: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for book in merged.iter().filter(|book| !book.title.trim().is_empty()) {
         let Ok(mut value) = serde_json::to_value(book) else {
             continue;
         };
         let key = taxonomy::core_key(book.title.as_str());
         if !key.is_empty() && owned.contains(&key) {
             continue;
+        }
+        let author_key = taxonomy::author_key(book.author.as_str());
+        if !author_key.is_empty() {
+            let used = per_author.entry(author_key).or_insert(0);
+            if *used >= TODAY_MAX_PER_AUTHOR {
+                continue;
+            }
+            *used += 1;
         }
         if let Some(obj) = value.as_object_mut() {
             let empty = obj
@@ -737,6 +779,15 @@ fn column_douban(conn: &Connection, base: &str, pool: &[DoubanItem], owned: &Has
     let mut items: Vec<(f64, f64, Value)> = Vec::new();
     for cand in candidates {
         if cand.title.trim().is_empty() {
+            continue;
+        }
+        // v3.10 AC6-a5：与 `column_zrec` 同口径过滤英文书 —— 之前豆瓣栏只按语言排序
+        // 不过滤，下半屏全是英文书，中文读者用不上。
+        let is_chinese = cand
+            .title
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        if !is_chinese {
             continue;
         }
         let note = if cand.abstract_text.is_empty() {
@@ -890,7 +941,7 @@ fn page_of(items: &[Value], page: i64, page_size: i64) -> (Vec<Value>, bool) {
     (items[start..end].to_vec(), exhausted)
 }
 
-/// 取某栏一页（`feed.column` 用）。返回 `(books, has_more, cursor, warming, reset)`。
+/// 取某栏一页（`feed.column` 用）。返回 `(books, has_more, cursor, warming, reset, hidden)`。
 fn take_column(
     conn: &Connection,
     session: &mut FeedSession,
@@ -899,7 +950,7 @@ fn take_column(
     shuffle: bool,
     reset: bool,
     douban_pool: Option<Vec<DoubanItem>>,
-) -> Result<(Vec<Value>, bool, String, bool, bool), String> {
+) -> Result<(Vec<Value>, bool, String, bool, bool, usize), String> {
     let base = zlib_base(conn)?;
     let owned = store::owned_title_keys(conn).map_err(|e| e.to_string())?;
     let warming = false;
@@ -923,7 +974,7 @@ fn take_column(
         if column == Column::Douban && pool.is_empty() {
             // 豆瓣池缺失：先返回「正在准备」，后台冷启动线程会补。
             session.douban_warming = true;
-            return Ok((Vec::new(), false, String::new(), true, false));
+            return Ok((Vec::new(), false, String::new(), true, false, 0));
         }
         let (page, exhausted) = page_of(&pool, 1, count as i64);
         for item in &page {
@@ -944,6 +995,9 @@ fn take_column(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut out: Vec<Value> = Vec::new();
+    // v3.10 AC6-a7：被过滤掉的书数（CBZ 开关 / 重复展示）要回给前端 ——
+    // 空态文案说「当前筛选下没有可显示的书」，前端 `_filteredOut` 只认 `hidden`。
+    let mut hidden = 0usize;
     while !cursor.pending.is_empty() && out.len() < count {
         let item = cursor.pending.pop_front().unwrap();
         let title = item_title(&item);
@@ -953,6 +1007,7 @@ fn take_column(
         if hide_cbz {
             let ext = item.get("extension").and_then(Value::as_str).unwrap_or("");
             if taxonomy::is_cbz(ext) {
+                hidden += 1;
                 continue;
             }
         }
@@ -979,7 +1034,7 @@ fn take_column(
     crate::card_enrich::enrich_cards(conn, &mut out);
     let column_index = session.column_index;
     let cursor_text = format!("{}:{}:{}", column.id(), pending_empty, column_index);
-    Ok((out, has_more, cursor_text, warming, reset))
+    Ok((out, has_more, cursor_text, warming, reset, hidden))
 }
 
 impl FeedSession {
@@ -1124,7 +1179,7 @@ fn feed_start(svc: &AppService, params: &Value) -> Result<Value, String> {
         .column_cursors
         .entry(start_column.id())
         .or_insert_with(ColumnCursor::default);
-    let (books, has_more, _cursor, warming, _reset) =
+    let (books, has_more, _cursor, warming, _reset, _hidden) =
         take_column(&conn, &mut session, start_column, count, shuffle, true, None)?;
     if !books.is_empty() {
         remember_recent(&books);
@@ -1205,7 +1260,7 @@ fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
     // 继续当前栏；本栏到底后自动切到下一个有货的栏目（最多找一遍）。
     let (mut books, mut has_more, mut warming) = {
         let column = session.column;
-        let (b, hm, _c, w, _r) =
+        let (b, hm, _c, w, _r, _h) =
             take_column(&conn, session, column, count, shuffle, false, None)?;
         (b, hm, w)
     };
@@ -1223,7 +1278,7 @@ fn feed_next(svc: &AppService, params: &Value) -> Result<Value, String> {
             .column_cursors
             .entry(next.id())
             .or_insert_with(ColumnCursor::default);
-        let (b, hm, _c, w, _r) =
+        let (b, hm, _c, w, _r, _h) =
             take_column(&conn, session, next, count, shuffle, true, None)?;
         books = b;
         has_more = hm;
@@ -1288,7 +1343,7 @@ fn feed_column(svc: &AppService, params: &Value) -> Result<Value, String> {
     // 同一栏目带 cursor 再来 = 继续取；不带 cursor / reset=true / shuffle=true = 刷新（重置该栏）。
     // 换一批（shuffle）即使带着 cursor 也必须重取第一页，否则等于继续翻页、界面看起来没变化。
     let is_refresh = reset || cursor_in.is_empty() || shuffle;
-    let (books, has_more, cursor, warming, _reset) =
+    let (books, has_more, cursor, warming, _reset, hidden) =
         take_column(&conn, session, column, count, shuffle, is_refresh, None)?;
     if !books.is_empty() {
         remember_recent(&books);
@@ -1305,6 +1360,9 @@ fn feed_column(svc: &AppService, params: &Value) -> Result<Value, String> {
         "has_more": has_more,
         "warming": warming,
         "reset": is_refresh,
+        // v3.10 AC6-a7：栏模式下 CBZ 过滤掉的书数。前端 `_filteredOut` 只认这个字段，
+        // 空态文案「当前筛选下没有可显示的书」才和实际过滤口径对上。
+        "hidden": hidden,
         "error": "",
     }))
 }
@@ -1443,13 +1501,13 @@ mod tests {
         seed_snapshot(&conn, &["重叠的书", "公开推荐乙"], &[]);
         let mut session = FeedSession::new(false);
         // today 栏先出（最靠前）。
-        let (today, _h, _c, _w, _r) =
+        let (today, _h, _c, _w, _r, _x) =
             take_column(&conn, &mut session, Column::Today, 24, false, true, None).unwrap();
         assert_eq!(today.len(), 2, "{today:?}");
         assert_eq!(today[0]["column"], "today");
         assert!(!today[0]["why_source"].as_str().unwrap().is_empty());
         // zrec 栏：跳过已出现在 today 的「重叠的书」。
-        let (zrec, _h, _c, _w, _r) =
+        let (zrec, _h, _c, _w, _r, _x) =
             take_column(&conn, &mut session, Column::Zrec, 24, false, true, None).unwrap();
         assert_eq!(zrec.len(), 1, "重叠的书应只出现在最靠前的栏目：{zrec:?}");
         assert_eq!(zrec[0]["title"], "公开推荐乙");
@@ -1499,7 +1557,7 @@ mod tests {
         // 会话级：豆瓣池为空时 take_column 返回 warming=true。
         let mut session = FeedSession::new(false);
         let empty_pool: Vec<DoubanItem> = Vec::new();
-        let (books, _has_more, _cursor, warming, _reset) = take_column(
+        let (books, _has_more, _cursor, warming, _reset, _hidden) = take_column(
             &conn,
             &mut session,
             Column::Douban,
@@ -1514,7 +1572,7 @@ mod tests {
         assert!(session.douban_warming);
         // 其它栏不受影响：书库栏照常出书。
         insert_catalog(&conn, &["书库里的书"]);
-        let (catalog_books, _, _, catalog_warming, _) =
+        let (catalog_books, _, _, catalog_warming, _, _) =
             take_column(&conn, &mut session, Column::Catalog, 24, false, true, None).unwrap();
         assert_eq!(catalog_books.len(), 1);
         assert!(!catalog_warming);
@@ -1651,15 +1709,148 @@ mod tests {
         )
         .unwrap();
         let mut session = FeedSession::new(false);
-        let (books, _, _, _, _) =
+        let (books, _, _, _, _, _) =
             take_column(&conn, &mut session, Column::Catalog, 10, false, true, None).unwrap();
         assert_eq!(books.len(), 1, "开关关着时漫画照常显示：{books:?}");
 
         store::save_settings(&conn, &json!({"zlib_hide_cbz": true})).unwrap();
         let mut session2 = FeedSession::new(false);
-        let (books2, _, _, _, _) =
+        let (books2, _, _, _, _, _) =
             take_column(&conn, &mut session2, Column::Catalog, 10, false, true, None).unwrap();
         assert!(books2.is_empty(), "开关打开时应跳过 CBZ：{books2:?}");
+    }
+
+    /// v3.10 AC6-a7：栏模式的 CBZ 过滤要把被过滤数回给前端（`hidden` 字段）。
+    #[test]
+    fn take_column_reports_hidden_count_for_cbz_filter() {
+        let conn = memory_conn();
+        insert_catalog(&conn, &["漫画甲"]);
+        conn.execute(
+            "UPDATE catalog_books SET extension = 'cbz' WHERE title = '漫画甲'",
+            [],
+        )
+        .unwrap();
+        store::save_settings(&conn, &json!({"zlib_hide_cbz": true})).unwrap();
+        let mut session = FeedSession::new(false);
+        let (books, _hm, _cursor, _warming, _reset, hidden) =
+            take_column(&conn, &mut session, Column::Catalog, 10, false, true, None).unwrap();
+        assert!(books.is_empty(), "CBZ 应被过滤：{books:?}");
+        assert_eq!(hidden, 1, "被过滤掉的书要计入 hidden：{hidden}");
+    }
+
+    /// v3.10 AC6-a1：书库 / 下载记录栏的评分要归一到 10 分制并标 `rating_scale`，
+    /// 前端才不会把 5 分制的 5.0 显示成 10.0。
+    #[test]
+    fn catalog_and_download_items_normalize_rating_to_ten_scale() {
+        let conn = memory_conn();
+        insert_catalog(&conn, &["书库甲"]);
+        let mut session = FeedSession::new(false);
+        let (books, _, _, _, _, _) =
+            take_column(&conn, &mut session, Column::Catalog, 10, false, true, None).unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        // insert_catalog 写的是 5 分制的 8.0 → 归一化成 16.0 会被夹到 10.0。
+        assert_eq!(books[0]["rating_scale"], 10.0, "书库栏要标 10 分制：{books:?}");
+        assert!(
+            books[0]["rating"].as_f64().unwrap() <= 10.0,
+            "评分不能超过 10 分制上限：{books:?}"
+        );
+
+        // 下载记录栏同口径。
+        store::insert_download(
+            &conn,
+            &store::NewDownload {
+                title: "下载甲".to_string(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE downloads SET rating = 5.0 WHERE title = '下载甲'",
+            [],
+        )
+        .unwrap();
+        let mut session2 = FeedSession::new(false);
+        let (dl, _, _, _, _, _) =
+            take_column(&conn, &mut session2, Column::Downloads, 10, false, true, None).unwrap();
+        assert_eq!(dl.len(), 1, "{dl:?}");
+        assert_eq!(dl[0]["rating_scale"], 10.0, "下载记录栏也要标 10 分制：{dl:?}");
+        assert_eq!(dl[0]["rating"], 10.0, "5.0 ×2 = 10.0：{dl:?}");
+    }
+
+    /// v3.10 H2：换一批要真的换书 —— `today` 栏的池子合上书单本体后足够大，
+    /// 连续换批时交集不超过一半。
+    #[test]
+    fn today_column_pool_merges_booklist_books_with_pool() {
+        let conn = memory_conn();
+        // pool 里有 10 本、books 里另有 6 本不重复的书。
+        insert_booklist(&conn, "2026-12-27", &["池甲", "池乙", "池丙", "池丁", "池戊"]);
+        conn.execute(
+            "UPDATE booklists SET payload = ?1 WHERE day = '2026-12-27'",
+            rusqlite::params![json!({
+                "day": "2026-12-27",
+                "count": 11,
+                "books": [
+                    {"title": "单甲", "author": "作者A"},
+                    {"title": "单乙", "author": "作者A"},
+                    {"title": "单丙", "author": "作者A"},
+                    {"title": "单丁", "author": "作者A"},
+                    {"title": "单戊", "author": "作者A"},
+                    {"title": "单己", "author": "作者A"}
+                ],
+                "pool": [
+                    {"title": "池甲", "author": "作者B"},
+                    {"title": "池乙", "author": "作者B"},
+                    {"title": "池丙", "author": "作者B"},
+                    {"title": "池丁", "author": "作者B"},
+                    {"title": "池戊", "author": "作者B"}
+                ]
+            })
+            .to_string()],
+        )
+        .unwrap();
+        let mut session = FeedSession::new(false);
+        let (books, _, _, _, _, _) =
+            take_column(&conn, &mut session, Column::Today, 24, false, true, None).unwrap();
+        // 同一作者最多 2 本（H1 的多样性上限）。
+        let mut authors: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for item in &books {
+            let author = item["author"].as_str().unwrap().to_string();
+            *authors.entry(author).or_insert(0) += 1;
+        }
+        for (author, count) in &authors {
+            assert!(
+                *count <= TODAY_MAX_PER_AUTHOR as usize,
+                "同一作者不能超过 {TODAY_MAX_PER_AUTHOR} 本：{author} 有 {count} 本；{books:?}"
+            );
+        }
+    }
+
+    /// v3.10 AC6-a8：`zsearch` 卡片要标「Z-Library 搜索」，不能再顶着「热门」标签。
+    #[test]
+    fn online_item_labels_zsearch_source() {
+        let conn = memory_conn();
+        let card = json!({"title": "搜索来的书", "author": "作者", "extension": "epub",
+                         "language": "chinese", "rating": 5.0});
+        let owned = std::collections::HashSet::new();
+        let item = online_item(&conn, &card, "zsearch", &owned, Column::Zrec.id());
+        let item = item.expect("zsearch 卡片应能成卡");
+        assert_eq!(item["source_label"], "Z-Library 搜索", "{item:?}");
+        assert_eq!(item["source"], "zsearch", "{item:?}");
+    }
+
+    /// v3.10 H3：栏目副标题如实描述（书库 / 下载记录标「我的」，today 说明是混合池）。
+    #[test]
+    fn column_subtitles_are_honest() {
+        assert_eq!(Column::Catalog.subtitle(), "我的书库");
+        assert_eq!(Column::Downloads.subtitle(), "我的下载记录");
+        assert!(
+            Column::Today.subtitle().contains("书库"),
+            "today 副标题要说明混合池里有书库成分：{}",
+            Column::Today.subtitle()
+        );
+        assert_ne!(Column::Downloads.subtitle(), "", "下载记录栏副标题不能空");
     }
 
     /// 并发测试串行化：`AppService::new` 会改写全局 `DAILY_BOOKS_HOME`。
