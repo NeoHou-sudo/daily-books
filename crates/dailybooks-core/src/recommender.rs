@@ -55,6 +55,8 @@ pub const SEARCH_MIN_RATING: f64 = 4.5;
 pub const POOL_FACTOR: usize = 3;
 /// 口味分在最终排序里的影响力。
 pub const TASTE_WEIGHT: f64 = 0.8;
+/// 用户自评分的权重（v3.10 AC5）：4–5 星加权、0–2 星降权。
+pub const USER_RATING_WEIGHT: f64 = 0.25;
 /// 综合分作为加分项：`score * (1 + COMPOSITE_BONUS * composite/10)`。
 pub const COMPOSITE_BONUS: f64 = 0.3;
 /// 历史轮换保留天数。
@@ -707,6 +709,72 @@ fn apply_graph_scores(
         if let Some(score) = graph.scores.get(&item.key) {
             let factor = 1.0 - GRAPH_WEIGHT + GRAPH_WEIGHT * score;
             item.score = round3(item.score * factor);
+        }
+    }
+}
+
+/// v3.10 AC5：从书库读「明确打过分」的书 → `core_key -> 0~5 整数星`。
+///
+/// 只收 `rating_set = 1` 的行：从未打过分的不进表（按未评分处理）。
+/// 老库没有这两列时查询失败，返回空表 —— 评分功能缺列不阻塞推荐。
+fn store_user_ratings(conn: &Connection) -> HashMap<String, f64> {
+    let mut stmt = match conn.prepare(
+        "SELECT title, user_rating FROM bookshelf WHERE rating_set = 1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return HashMap::new(),
+    };
+    let rows = match stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return HashMap::new(),
+    };
+    let mut out = HashMap::new();
+    for row in rows {
+        let (title, rating) = match row {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let key = taxonomy::core_key(&title);
+        if !key.is_empty() {
+            out.insert(key, rating);
+        }
+    }
+    out
+}
+
+/// v3.10 AC5：用户自评分的推荐权重（0–5 整数星）。
+///
+/// 4–5 星加权（好书值得再推同类的邻居），0–2 星降权（「我已经给了零分还推给我」
+/// 最烦），1–3 星中性。`0.0` 表示不加权也不降权 —— 调用方只对「明确打过」的书调用，
+/// 「未评分」的书根本不会出现在这里。
+pub fn user_rating_factor(user_rating: f64) -> f64 {
+    match user_rating.round() as i64 {
+        4 | 5 => 1.0 + USER_RATING_WEIGHT,
+        0 | 1 | 2 => 1.0 - USER_RATING_WEIGHT,
+        _ => 1.0,
+    }
+}
+
+/// v3.10 AC5：把用户自评分乘进候选分（只影响排序，不改口味模型）。
+///
+/// [ratings] 是 `core_key -> 0~5 整数星`，**只含明确打过分的书**（`rating_set = 1`）；
+/// 未评分的书不在表里 → 系数 1.0，既不加权也不降权。
+pub fn apply_user_ratings(
+    ratings: &HashMap<String, f64>,
+    personalized: &mut [Candidate],
+    douban: &mut [Candidate],
+) {
+    if ratings.is_empty() {
+        return;
+    }
+    for item in personalized.iter_mut().chain(douban.iter_mut()) {
+        if item.key.is_empty() {
+            continue;
+        }
+        if let Some(rating) = ratings.get(&item.key) {
+            item.score = round3(item.score * user_rating_factor(*rating));
         }
     }
 }
@@ -2413,6 +2481,10 @@ pub fn build_with_pool(
     // v3.8 AC9：多维口味图传播。书库 / 下载记录当种子，候选当待打分，
     // 图传播分（0~1）按 GRAPH_WEIGHT 乘进当前分 —— 同作者 / 同标签簇的候选被「传染」加分。
     apply_graph_scores(&library, &downloads, &mut personalized, &mut douban);
+
+    // v3.10 AC5：用户自评分（4–5 星加权、0–2 星降权）。未评分的书不在表里，不加权也不降权。
+    let user_ratings = store_user_ratings(conn);
+    apply_user_ratings(&user_ratings, &mut personalized, &mut douban);
 
     // 口味建模：标签 + Thompson 采样打分。书库与下载记录一起算先验。
     let taste_map = taste::load_taste(conn)?;
@@ -5216,6 +5288,92 @@ mod tests {
         let other = personalized.iter().find(|c| c.key == "活着").unwrap();
         assert!(same.score > other.score, "同作者图分应更高：{} vs {}", same.score, other.score);
         assert!(same.score <= 5.0 + 1e-9 && other.score >= 5.0 * (1.0 - GRAPH_WEIGHT) - 1e-9);
+    }
+
+    #[test]
+    fn user_rating_factor_weights_up_and_down() {
+        // 4–5 星加权。
+        assert!(user_rating_factor(4.0) > 1.0, "4 星应加权");
+        assert!(user_rating_factor(5.0) > 1.0, "5 星应加权");
+        // 0–2 星降权：0 星是明确的「我打了零分」，和 1、2 星一样压。
+        assert!(user_rating_factor(0.0) < 1.0, "0 星应降权");
+        assert!(user_rating_factor(1.0) < 1.0, "1 星应降权");
+        assert!(user_rating_factor(2.0) < 1.0, "2 星应降权");
+        // 3 星中性。
+        assert_eq!(user_rating_factor(3.0), 1.0, "3 星应中性");
+        // 非整数按就近整数算（评分本身只允许整数，这里只是防御）。
+        assert_eq!(user_rating_factor(2.5), user_rating_factor(3.0), "2.5 就近到 3 星");
+    }
+
+    #[test]
+    fn apply_user_ratings_boosts_high_and_demotes_low() {
+        let ratings = {
+            let mut map = HashMap::new();
+            map.insert(taxonomy::core_key("好书"), 5.0_f64);
+            map.insert(taxonomy::core_key("烂书"), 0.0_f64);
+            map
+        };
+        let mk = |key: &str, title: &str| Candidate {
+            key: key.to_string(),
+            title: title.to_string(),
+            score: 5.0,
+            ..Default::default()
+        };
+        let mut personalized = vec![
+            mk(&taxonomy::core_key("好书"), "好书"),
+            mk(&taxonomy::core_key("烂书"), "烂书"),
+            mk(&taxonomy::core_key("未评分"), "未评分"),
+        ];
+        let before: Vec<f64> = personalized.iter().map(|c| c.score).collect();
+        apply_user_ratings(&ratings, &mut personalized, &mut []);
+        let (good, bad, unset) = (&personalized[0].score, &personalized[1].score, &personalized[2].score);
+        assert!(*good > before[0], "5 星应加分：{good} vs {}", before[0]);
+        assert!(*bad < before[1], "0 星应减分：{bad} vs {}", before[1]);
+        assert_eq!(*unset, before[2], "未评分的书不应被加权或降权：{unset} vs {}", before[2]);
+
+        // 空表（没有任何评分）：分数原样不动。
+        let mut untouched = vec![mk("同一批", "同一批")];
+        apply_user_ratings(&HashMap::new(), &mut untouched, &mut []);
+        assert_eq!(untouched[0].score, 5.0);
+    }
+
+    #[test]
+    fn store_user_ratings_reads_only_explicit_ratings() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO bookshelf(book_key, title, author, user_rating, rating_set) \
+             VALUES('a', '好书', '作者一', 5.0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookshelf(book_key, title, author, user_rating, rating_set) \
+             VALUES('b', '零分书', '作者二', 0.0, 1)",
+            [],
+        )
+        .unwrap();
+        // 未评分：不进表（评分功能关闭 / 老数据都是这个状态）。
+        conn.execute(
+            "INSERT INTO bookshelf(book_key, title, author, user_rating, rating_set) \
+             VALUES('c', '没打分', '作者三', 0.0, 0)",
+            [],
+        )
+        .unwrap();
+        let ratings = store_user_ratings(&conn);
+        assert_eq!(ratings.len(), 2, "只应读到 2 本明确打过分：{ratings:?}");
+        assert_eq!(ratings.get(&taxonomy::core_key("好书")).copied(), Some(5.0));
+        assert_eq!(ratings.get(&taxonomy::core_key("零分书")).copied(), Some(0.0));
+        assert!(!ratings.contains_key(&taxonomy::core_key("没打分")), "未评分不该进表");
+
+        // 缺列的老库：返回空表而不是 panic / 报错。
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(
+            "CREATE TABLE bookshelf (id INTEGER PRIMARY KEY, title TEXT NOT NULL, \
+             author TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        assert!(store_user_ratings(&old).is_empty(), "老库没有评分列时应返回空表");
     }
 
     #[test]

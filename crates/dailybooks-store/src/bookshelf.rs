@@ -21,8 +21,9 @@ pub const DEFAULT_BOOK_PRICE: f64 = 30.0;
 
 const BOOK_COLUMNS: &str = "b.id, b.book_key, b.title, b.author, b.cover, b.category, b.family, \
      b.format, b.file_path, b.source_id, b.source_url, b.group_name, b.status, b.starred, \
-     b.rating, b.tags, b.total_chapters, b.current_chapter, b.progress, b.added_at, \
-     b.updated_at, b.finished_at, b.word_count, b.price, b.price_source";
+     b.rating, b.user_rating, b.rating_set, b.tags, b.total_chapters, \
+     b.current_chapter, b.progress, b.added_at, b.updated_at, b.finished_at, \
+     b.word_count, b.price, b.price_source";
 
 fn default_deserialize_bool<'de, D>(d: D) -> Result<bool, D::Error>
 where
@@ -125,6 +126,13 @@ pub struct BookshelfEntry {
     pub status: String,
     pub starred: bool,
     pub rating: f64,
+    /// v3.10 AC5：用户自评分（0–5 星）。只有 [`rating_set`] 为真时才有意义。
+    pub user_rating: f64,
+    /// v3.10 AC5：是否明确打过分。
+    ///
+    /// 这是关键开关：`false` = 从未打过；`true` 且 `user_rating == 0` = 明确的「我打了零分」。
+    /// 两者必须区分，否则推荐无法把「讨厌」和「还没看」分开。
+    pub rating_set: bool,
     pub tags: String,
     pub total_chapters: i64,
     pub current_chapter: i64,
@@ -214,6 +222,12 @@ pub struct BookshelfPatch {
     pub starred: Option<bool>,
     #[serde(default)]
     pub rating: Option<f64>,
+    /// v3.10 AC5：用户自评分（0–5 整数星）。`None` = 不改。
+    #[serde(default)]
+    pub user_rating: Option<f64>,
+    /// v3.10 AC5：是否已明确打过分（`true` 且 `user_rating == 0` = 明确的零分）。
+    #[serde(default, deserialize_with = "default_deserialize_opt_bool")]
+    pub rating_set: Option<bool>,
     #[serde(default)]
     pub tags: Option<Value>,
     #[serde(default)]
@@ -312,16 +326,18 @@ fn map_book(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookshelfEntry> {
         status: row.get(12)?,
         starred: row.get::<_, i64>(13)? != 0,
         rating: row.get(14)?,
-        tags: row.get(15)?,
-        total_chapters: row.get(16)?,
-        current_chapter: row.get(17)?,
-        progress: row.get(18)?,
-        added_at: row.get(19)?,
-        updated_at: row.get(20)?,
-        finished_at: row.get(21)?,
-        word_count: row.get(22)?,
-        price: row.get(23)?,
-        price_source: row.get(24)?,
+        user_rating: row.get(15)?,
+        rating_set: row.get::<_, i64>(16)? != 0,
+        tags: row.get(17)?,
+        total_chapters: row.get(18)?,
+        current_chapter: row.get(19)?,
+        progress: row.get(20)?,
+        added_at: row.get(21)?,
+        updated_at: row.get(22)?,
+        finished_at: row.get(23)?,
+        word_count: row.get(24)?,
+        price: row.get(25)?,
+        price_source: row.get(26)?,
     })
 }
 
@@ -341,6 +357,50 @@ pub fn set_word_count(conn: &Connection, book_id: i64, word_count: i64) -> Store
         params![word_count.max(0), book_id],
     )?;
     Ok(())
+}
+
+/// v3.10 AC5：给用户自评分写库。
+///
+/// `rating` 是 0–5 的整数星；`clear` 为真时把状态回到「从未打过」
+/// （`rating_set = 0`），而不是把 0 当成一个真实评分 —— 这样才能区分
+/// 「明确的零分」和「没打过」。
+pub fn set_user_rating(
+    conn: &Connection,
+    book_id: i64,
+    rating: f64,
+    clear: bool,
+) -> StoreResult<()> {
+    let now = crate::now_secs();
+    let (user_rating, rating_set) = if clear {
+        (0.0, 0)
+    } else {
+        (rating, 1)
+    };
+    let changed: usize = conn.execute(
+        "UPDATE bookshelf SET user_rating = ?1, rating_set = ?2, updated_at = ?3 WHERE id = ?4",
+        params![user_rating, rating_set, now, book_id],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound(format!("书架里没有 id={book_id} 的书")));
+    }
+    Ok(())
+}
+
+/// v3.10 AC5：按 `book_key` 给用户自评分写库（书架页 / 详情页只有 key 时用）。
+pub fn set_user_rating_by_key(
+    conn: &Connection,
+    book_key: &str,
+    rating: f64,
+    clear: bool,
+) -> StoreResult<()> {
+    let id: i64 = conn
+        .query_row(
+            "SELECT id FROM bookshelf WHERE book_key = ?1",
+            params![book_key],
+            |r| r.get(0),
+        )
+        .map_err(|_| StoreError::NotFound(format!("书架里没有《{book_key}》")))?;
+    set_user_rating(conn, id, rating, clear)
 }
 
 /// 按 `book_key` 把书加入书架（已存在则合并元数据，不重置分组/状态/进度）。
@@ -642,6 +702,8 @@ pub fn update_book(
         || patch.status.is_some()
         || patch.starred.is_some()
         || patch.rating.is_some()
+        || patch.user_rating.is_some()
+        || patch.rating_set.is_some()
         || patch.tags.is_some()
         || patch.total_chapters.is_some()
         || patch.title.is_some()
@@ -682,6 +744,10 @@ pub fn update_book(
     };
     let new_starred = patch.starred.unwrap_or(old.starred);
     let new_rating = patch.rating.unwrap_or(old.rating);
+    // v3.10 AC5：自评分不参与「大于 0 才覆盖」的合并 —— 0 星也是真实评分，
+    // 必须原样写进去；`rating_set` 为 `Some(false)` 表示清除（回到未评分）。
+    let new_user_rating = patch.user_rating.unwrap_or(old.user_rating);
+    let new_rating_set = patch.rating_set.unwrap_or(old.rating_set);
     let new_tags = match &patch.tags {
         Some(v) => normalize_tags(v)?,
         None => old.tags.clone(),
@@ -735,7 +801,8 @@ pub fn update_book(
     conn.execute(
         "UPDATE bookshelf SET title = ?1, author = ?2, cover = ?3, file_path = ?4, format = ?5, \
          group_name = ?6, status = ?7, starred = ?8, rating = ?9, tags = ?10, total_chapters = ?11, \
-         updated_at = ?12, finished_at = ?13, source_id = ?15, source_url = ?16 WHERE id = ?14",
+         updated_at = ?12, finished_at = ?13, source_id = ?15, source_url = ?16, \
+         user_rating = ?17, rating_set = ?18 WHERE id = ?14",
         params![
             new_title,
             new_author,
@@ -753,6 +820,8 @@ pub fn update_book(
             id,
             new_source_id,
             new_source_url,
+            new_user_rating,
+            if new_rating_set { 1 } else { 0 },
         ],
     )?;
     get_book(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("书架条目不存在（id={id}）")))
@@ -1393,6 +1462,116 @@ mod tests {
         assert_eq!(f.starred, Some(true));
         let f2 = BookshelfFilter::default();
         assert!(f2.sort.is_none());
+    }
+
+    // ------------------------------------------------------------------ v3.10 AC5 用户评分
+
+    fn rating_of(conn: &Connection, book_id: i64) -> (f64, bool) {
+        conn.query_row(
+            "SELECT user_rating, rating_set FROM bookshelf WHERE id = ?1",
+            [book_id],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)? != 0)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn set_user_rating_keeps_zero_star_distinct_from_unrated() {
+        let conn = crate::in_memory().unwrap();
+        let input = NewBookshelfBook {
+            title: "地煞七十二变".to_string(),
+            ..Default::default()
+        };
+        let id = add_book(&conn, &input).unwrap().id;
+
+        // 刚入架：未评分（两列都是 0），外部 `rating` 也不该被动到。
+        let (rating, set) = rating_of(&conn, id);
+        assert!(!set, "新加入书架应未评分：{set}");
+        assert_eq!(rating, 0.0);
+
+        // 明确的 0 星：`rating_set` 必须是 1。
+        set_user_rating(&conn, id, 0.0, false).unwrap();
+        let (rating, set) = rating_of(&conn, id);
+        assert!(set, "0 星要算已评分：{set}");
+        assert_eq!(rating, 0.0, "0 星应存成 0.0：{rating}");
+
+        // 改成 4 星再改回 0 星，状态不丢。
+        set_user_rating(&conn, id, 4.0, false).unwrap();
+        assert_eq!(rating_of(&conn, id), (4.0, true));
+        set_user_rating(&conn, id, 0.0, false).unwrap();
+        assert_eq!(rating_of(&conn, id), (0.0, true), "改回 0 星仍是「已评分」");
+
+        // 清除：回到「从未打过」，而不是「0 星」。
+        set_user_rating(&conn, id, 4.0, true).unwrap();
+        assert_eq!(
+            rating_of(&conn, id),
+            (0.0, false),
+            "清除后应回到未评分，而不是 0 星"
+        );
+
+        // 不存在的 id：中文报错，不 panic。
+        let err = set_user_rating(&conn, 99999, 3.0, false).unwrap_err();
+        assert!(err.to_string().contains("99999"), "{err}");
+    }
+
+    #[test]
+    fn upsert_does_not_drop_an_explicit_zero_rating() {
+        let conn = crate::in_memory().unwrap();
+        let id = add_book_with_words(&conn, "茶馆", 0, 0.0, "want");
+        set_user_rating(&conn, id, 0.0, false).unwrap();
+        assert_eq!(rating_of(&conn, id), (0.0, true));
+
+        // 再入架一次（换源 / 同步回填的常见路径）：零分不能因为
+        // 「0 不大于 0」被合并逻辑吃掉。
+        let again = NewBookshelfBook {
+            title: "茶馆".to_string(),
+            author: "老舍".to_string(),
+            ..Default::default()
+        };
+        let merged_id = add_book(&conn, &again).unwrap().id;
+        assert_eq!(merged_id, id, "同名同键应合并而不是新增");
+        assert_eq!(
+            rating_of(&conn, id),
+            (0.0, true),
+            "upsert 之后零分必须还在"
+        );
+
+        // 外部评分回填也不动自评分（两列各管各的）。
+        let patch: BookshelfPatch = serde_json::from_value(serde_json::json!({"rating": 9.2})).unwrap();
+        let updated = update_book(&conn, id, &patch).unwrap();
+        assert_eq!(updated.rating, 9.2, "外部评分应写入 rating 列");
+        assert_eq!(updated.user_rating, 0.0, "外部评分不应覆盖自评分");
+        assert!(updated.rating_set, "外部评分不应清掉评分状态");
+    }
+
+    #[test]
+    fn migrate_adds_rating_columns_to_an_old_bookshelf() {
+        let conn = Connection::open_in_memory().unwrap();
+        // 只跑 v3.10 之前的原始 SCHEMA（没有 user_rating / rating_set），再走一遍迁移。
+        conn.execute_batch(dailybooks_core::schema::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO bookshelf(book_key, title, author, rating, added_at, updated_at) \
+             VALUES('活着', '活着', '余华', 9.4, 1.0, 1.0)",
+            [],
+        )
+        .unwrap();
+
+        dailybooks_core::schema::migrate(&conn).unwrap();
+
+        let row: (f64, f64, i64, f64) = conn
+            .query_row(
+                "SELECT user_rating, rating, rating_set, word_count FROM bookshelf WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, 0.0, "迁移后自评分默认 0");
+        assert_eq!(row.2, 0, "迁移后默认未评分");
+        assert_eq!(row.1, 9.4, "迁移不能动原有 rating 列");
+        assert_eq!(row.3, 0.0, "迁移不能改老数据别的列");
+
+        // 幂等：再跑一遍不报错。
+        dailybooks_core::schema::migrate(&conn).unwrap();
     }
 
     // ------------------------------------------------------------------ v3.2 阅读生涯

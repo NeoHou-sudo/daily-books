@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS bookshelf (
     status         TEXT NOT NULL DEFAULT 'want',    -- want | reading | finished | dropped
     starred        INTEGER NOT NULL DEFAULT 0,
     rating         REAL NOT NULL DEFAULT 0,
+    user_rating    REAL NOT NULL DEFAULT 0,        -- v3.10 AC5：用户自评分（0–5 星）
+    rating_set     INTEGER NOT NULL DEFAULT 0,     -- 1 = 明确打过（含明确的 0 星）；0 = 从未打过
     tags           TEXT NOT NULL DEFAULT '[]',
     total_chapters INTEGER NOT NULL DEFAULT 0,
     current_chapter INTEGER NOT NULL DEFAULT 0,
@@ -327,6 +329,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "catalog_books", "cover", "TEXT NOT NULL DEFAULT ''")?;
     // v3.6：下载记录带上作者与封皮（下载完成后进书架 / 推荐流都要用）。
     ensure_column(conn, "downloads", "author", "TEXT NOT NULL DEFAULT ''")?;
+    // v3.10 AC5：用户自评分（0–5 星，0 星是明确的「我打了零分」，与「从未打过」区分）。
+    ensure_column(conn, "bookshelf", "user_rating", "REAL NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "bookshelf", "rating_set", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "downloads", "cover", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "douban_content", "rating", "REAL NOT NULL DEFAULT 0")?;
     ensure_column(conn, "douban_content", "votes", "INTEGER NOT NULL DEFAULT 0")?;

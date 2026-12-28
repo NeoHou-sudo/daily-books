@@ -49,6 +49,28 @@ pub fn owned_title_keys(conn: &Connection) -> StoreResult<HashSet<String>> {
     Ok(out)
 }
 
+/// v3.10 AC5：书库里**明确打过分**的书 → 归一化键 → 0–5 整数星。
+///
+/// 只收 `rating_set = 1` 的行：从未打过分的不进这份表，推荐侧按「未评分」处理
+/// （不加权也不降权）。下载记录里的书没有评分列，不参与。
+pub fn user_ratings(conn: &Connection) -> StoreResult<std::collections::HashMap<String, f64>> {
+    let mut out = std::collections::HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT title, user_rating FROM bookshelf WHERE rating_set = 1",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+    })?;
+    for row in rows {
+        let (title, rating) = row?;
+        let key = dailybooks_core::taxonomy::core_key(&title);
+        if !key.is_empty() {
+            out.insert(key, rating);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 //! 书架 / 阅读进度 / 本地文件阅读 handlers。
 
-use crate::{err, get_i64_or, get_opt_f64, get_opt_i64, get_opt_str, require_str, AppService};
+use crate::{err, get_i64_or, get_opt_bool, get_opt_f64, get_opt_i64, get_opt_str, require_str, AppService};
 use base64::Engine as _;
 use dailybooks_store as store;
 use rusqlite::Connection;
@@ -23,6 +23,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "bookshelf.session.end" => bookshelf_session_end(svc, params),
         "bookshelf.import_local" => bookshelf_import_local(svc, params),
         "bookshelf.fill_price" => bookshelf_fill_price(svc, params),
+        "books.rate" => books_rate(svc, params),
         "stats.lifetime" => stats_lifetime(svc),
         "reader.read_file" => reader_read_file(params),
         _ => return None,
@@ -415,6 +416,41 @@ fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, Str
     Ok(json!({"ok": true, "item": item}))
 }
 
+// ------------------------------------------------------------------ 用户评分（v3.10 AC5）
+
+/// `books.rate`：给用户自评分写库（v3.10 AC5）。
+///
+/// 参数 `{book_id, rating?, clear?}`：`clear=true` 回到「从未打过」；否则 `rating`
+/// 必须是 0–5 的**整数**（0 星是明确的「我打了零分」，不是「没打过」，两者靠
+/// `rating_set` 区分）。非整数 / 超范围直接报错，不静默截断。
+fn books_rate(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let book_id = require_id(params, "book_id", "缺少参数 book_id")?;
+    let conn = svc.conn()?;
+    let clear = get_opt_bool(params, "clear")?.unwrap_or(false);
+    if clear {
+        store::set_user_rating(&conn, book_id, 0.0, true)
+            .map_err(|e| e.to_string())?;
+    } else {
+        let rating = get_opt_f64(params, "rating")?
+            .ok_or_else(|| "缺少参数 rating（0–5 的整数星）".to_string())?;
+        if !rating.is_finite() {
+            return Err("评分不是有效数字".to_string());
+        }
+        if (rating.round() - rating).abs() > 1e-6 {
+            return Err("评分必须是整数星（1 星到 5 星，或明确的 0 星）".to_string());
+        }
+        if rating < 0.0 || rating > 5.0 {
+            return Err("评分超出范围：只支持 0 到 5 星".to_string());
+        }
+        store::set_user_rating(&conn, book_id, rating, false)
+            .map_err(|e| e.to_string())?;
+    }
+    let item = store::get_book(&conn, book_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("书架条目不存在（id={book_id}）"))?;
+    Ok(json!({"ok": true, "item": item}))
+}
+
 // ------------------------------------------------------------------ 阅读生涯 / 补价
 
 /// `stats.lifetime`：累计阅读时长 / 字数 / 本数 / 连续天数 / 节约金额 + 徽章。
@@ -649,6 +685,66 @@ mod tests {
         // limit 传成字符串数字也能读。
         let v2 = svc.dispatch("bookshelf.fill_price", &json!({"limit": "5"}));
         assert!(v2["ok"].as_bool() == Some(true), "limit 字符串应兼容：{v2}");
+    }
+
+    /// 入架一本测试书，返回它的 id。
+    fn add_one(svc: &AppService, title: &str) -> i64 {
+        let added = svc.dispatch("bookshelf.add", &json!({"title": title}));
+        assert_eq!(added["ok"], true, "{added}");
+        added["item"]["id"].as_i64().expect("应有 id")
+    }
+
+    #[test]
+    fn books_rate_zero_star_is_distinct_from_unrated() {
+        let (svc, _guard) = service();
+        let id = add_one(&svc, "地煞七十二变");
+
+        // 未打过：rating_set 为 0。
+        let first = svc.dispatch("bookshelf.get", &json!({"id": id}));
+        assert_eq!(first["item"]["rating_set"], false, "{first}");
+        assert_eq!(first["item"]["user_rating"], 0.0, "{first}");
+
+        // 明确的 0 星：rating_set 必须是 1（不能和「未打过」混淆）。
+        let zero = svc.dispatch("books.rate", &json!({"book_id": id, "rating": 0.0}));
+        assert_eq!(zero["ok"], true, "{zero}");
+        assert_eq!(zero["item"]["rating_set"], true, "0 星要算已评分：{zero}");
+        assert_eq!(zero["item"]["user_rating"], 0.0, "{zero}");
+
+        // 改成 4 星后，0 星不再是当前值。
+        let four = svc.dispatch("books.rate", &json!({"book_id": id, "rating": 4.0}));
+        assert_eq!(four["item"]["rating_set"], true, "{four}");
+        assert_eq!(four["item"]["user_rating"], 4.0, "{four}");
+
+        // 清除：回到「从未打过」，而不是「0 星」。
+        let cleared = svc.dispatch("books.rate", &json!({"book_id": id, "clear": true}));
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert_eq!(cleared["item"]["rating_set"], false, "清除后应回到未评分：{cleared}");
+        assert_eq!(cleared["item"]["user_rating"], 0.0, "{cleared}");
+    }
+
+    #[test]
+    fn books_rate_rejects_non_integer_and_out_of_range() {
+        let (svc, _guard) = service();
+        let id = add_one(&svc, "活着");
+        // 2.5 星：不允许半星，报错且不写入。
+        let half = svc.dispatch("books.rate", &json!({"book_id": id, "rating": 2.5}));
+        assert_eq!(half["ok"], false, "{half}");
+        assert!(half["error"].as_str().unwrap().contains("整数"), "{half}");
+        // 7 星：超范围。
+        let big = svc.dispatch("books.rate", &json!({"book_id": id, "rating": 7.0}));
+        assert_eq!(big["ok"], false, "{big}");
+        assert!(big["error"].as_str().unwrap().contains("范围"), "{big}");
+        // 两条都被拒：仍然是「未评分」。
+        let got = svc.dispatch("bookshelf.get", &json!({"id": id}));
+        assert_eq!(got["item"]["rating_set"], false, "{got}");
+        // 没有评分参数 / 缺 book_id：中文报错。
+        let missing = svc.dispatch("books.rate", &json!({"book_id": id}));
+        assert_eq!(missing["ok"], false, "{missing}");
+        let no_id = svc.dispatch("books.rate", &json!({"rating": 3.0}));
+        assert_eq!(no_id["ok"], false, "{no_id}");
+        // 不存在的书：中文报错。
+        let gone = svc.dispatch("books.rate", &json!({"book_id": 99999, "rating": 3.0}));
+        assert_eq!(gone["ok"], false, "{gone}");
     }
 
     /// 离线写入「已登录过的 Z-Library 账号与额度」：不联网。

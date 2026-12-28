@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../core/taxonomy.dart' show authorsMatch;
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
+import '../widgets/book_rating.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/download_wait.dart';
 import '../widgets/feed_card.dart' show FeedItem, feedItemFromJson, feedTextOf;
@@ -43,6 +44,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   String _doubanError = '';
   bool _downloading = false;
   String _downloadMsg = '';
+
+  /// v3.10 AC4：在线试读（`books.zlib_info` 现取的签名链接，7 天过期不缓存）。
+  bool _previewing = false;
+  String _previewMsg = '';
 
   /// 今日下载额度（`zlib.status` 的 quota）：取不到时不显示，下载完成后刷新。
   Map<String, dynamic> _quota = const <String, dynamic>{};
@@ -177,6 +182,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     _loadDetail();
     _loadQuota();
     _loadRelated();
+    _loadRating();
   }
 
   /// 相似书籍：同作者 / 同标签 / 同类型优先（引擎 `books.related`，本地豆瓣池）。
@@ -210,6 +216,44 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       });
     } catch (_) {
       if (mounted) setState(() => _loadingRelated = false);
+    }
+  }
+
+  /// v3.10：我在书架上给这本书的评分（`bookshelf.list` 的 user_rating / rating_set）。
+  ///
+  /// `null` = 评分功能不可用（旧引擎没有 `books.rate`），整个区块隐藏。
+  RatingPreload? _rating;
+
+  /// 读书架条目，按书名 + 作者找到这本书的评分；没入架的书按「未评分」显示。
+  Future<void> _loadRating() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) {
+      return;
+    }
+    try {
+      final Map<String, dynamic> res = await bridge.call('bookshelf.list');
+      if (!mounted) return;
+      final Object? items = res['ok'] == true ? res['items'] : null;
+      Map<String, dynamic>? pick;
+      if (items is List) {
+        for (final Object? raw in items) {
+          if (raw is! Map) continue;
+          final Map<String, dynamic> entry = Map<String, dynamic>.from(raw);
+          final String title = feedTextOf(entry['title']);
+          if (title.isEmpty || title != _title) continue;
+          final String author = feedTextOf(entry['author']);
+          if (author.isNotEmpty && widget.item.author.isNotEmpty) {
+            if (!authorsMatch(widget.item.author, author)) continue;
+          }
+          pick = entry;
+          break;
+        }
+      }
+      setState(() {
+        _rating = ratingPreloadOf(pick);
+      });
+    } catch (_) {
+      // 书架读不到时不显示评分区块，不影响详情页其它内容。
     }
   }
 
@@ -324,6 +368,53 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   static Map<String, dynamic> _parseDangdang(String html) => parseDangdangHtml(html);
 
   // ---------------------------------------------------------------- 下载
+
+  /// v3.10 AC4：在线试读 —— 每次点都重新现取 Z-Library 的签名链接（7 天过期），
+  /// 在 App 内 WebView 打开 LITERA Reader。取不到链接只提示，不留空 WebView。
+  Future<void> _openZlibPreview() async {
+    final NativeBridge? bridge = widget.bridge;
+    if (bridge == null) {
+      _snack('需要本机引擎才能在线试读');
+      return;
+    }
+    if (_previewing) return;
+    setState(() {
+      _previewing = true;
+      _previewMsg = '正在获取试读链接…';
+    });
+    try {
+      final Map<String, dynamic> info = await bridge.call('books.zlib_info', <String, dynamic>{
+        'title': _title,
+        'author': widget.item.author,
+      });
+      if (!mounted) return;
+      final String? reader = info['ok'] == true
+          ? (info['reader_url'] is String ? info['reader_url'] as String : null)
+          : null;
+      if (reader == null || reader.trim().isEmpty) {
+        setState(() => _previewMsg = '没有拿到试读链接（这本书可能不支持在线试读）');
+        _snack('没有拿到试读链接');
+        return;
+      }
+      await _launchInWebView(reader.trim());
+    } catch (e) {
+      if (mounted) setState(() => _previewMsg = '获取试读链接失败：$e');
+    } finally {
+      if (mounted) setState(() => _previewing = false);
+    }
+  }
+
+  /// v3.10 AC4：在 App 内打开试读链接（WebView 走系统浏览器内核，链接不外泄给第三方）。
+  Future<void> _launchInWebView(String url) async {
+    final Uri uri = Uri.parse(url);
+    // 试读链接带签名（7 天过期），用平台默认浏览器内核打开；失败给中文提示。
+    final bool ok = await launchUrl(uri, mode: LaunchMode.inAppWebView);
+    if (!ok) {
+      _snack('打不开试读页面');
+      return;
+    }
+    if (mounted) setState(() => _previewMsg = '');
+  }
 
   /// 从 Z-Library 下载：一次 `bookshelf.add{download: true}` 入架并排队下载（AC6），
   /// 再轮询 `job_id`；成功 / 失败由引擎结果决定，失败不进书架也不显示成功。
@@ -527,6 +618,17 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               _block('编辑推荐', <Widget>[
                 Text(_note, style: TextStyle(fontSize: 13, color: kInk, height: 1.7)),
               ]),
+          // v3.10：我的评分（只在书架条目读到时显示；没入架也照常评分）。
+          if (_rating != null)
+            _block('我的评分', <Widget>[
+              BookRating(
+                key: const ValueKey<String>('detail-my-rating'),
+                bookId: _rating!.bookId,
+                ratingSet: _rating!.ratingSet,
+                userRating: _rating!.userRating,
+                onChanged: _loadRating,
+              ),
+            ]),
           _block('简介', <Widget>[
             if (_loadingDetail)
               Row(children: <Widget>[
@@ -624,7 +726,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           const SizedBox(height: 8),
           Row(
             children: <Widget>[
+              // v3.10 AC4：在线试读（Z-Library LITERA Reader，App 内 WebView 打开）。
               Expanded(
+                flex: 2,
                 child: FilledButton.icon(
                   onPressed: _downloading ? null : _downloadFromZlib,
                   icon: _downloading
@@ -636,6 +740,20 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                   label: Text(_downloading ? '下载中…' : '从 Z-Library 下载'),
                 ),
               ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _previewing || _downloading ? null : _openZlibPreview,
+                  style: OutlinedButton.styleFrom(foregroundColor: kInk),
+                  icon: _previewing
+                      ? SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: kInk))
+                      : const Icon(Icons.preview_rounded, size: 18),
+                  label: Text(_previewing ? '正在打开…' : '在线试读'),
+                ),
+              ),
               if (_doubanUrl.isNotEmpty) ...<Widget>[
                 const SizedBox(width: 10),
                 OutlinedButton(
@@ -645,6 +763,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ],
             ],
           ),
+          if (_previewMsg.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(_previewMsg, style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
+          ],
           if (_quotaRemaining != null) ...<Widget>[
             const SizedBox(height: 6),
             Text('今天还剩 $_quotaRemaining 本',
