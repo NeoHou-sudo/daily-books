@@ -44,7 +44,7 @@
 ## 复现方式
 
 ```bash
-# Flutter 单测（363 条）
+# Flutter 单测（364 条）
 cd mobile && flutter test
 # Rust 全量测试
 cargo test --workspace

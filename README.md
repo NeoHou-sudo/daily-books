@@ -51,6 +51,37 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
 
+## v3.10.0 新增（2026-12-28）：本地书改用开源阅读阅读 + 扫描版 PDF 识别重排 + 评分 + Z-Library 兜底 + 搜推修正
+
+- **本地书用开源阅读（Legado）原生阅读器读**：TXT / EPUB / MOBI / PDF 整包嵌入开源阅读，翻页动画、排版、简繁转换都是原版功能（源码在 `mobile/android/legado/`，GPL-3.0，见 `NOTICE`）。
+- **扫描版 PDF「OCR 重排」**：长按 PDF →「OCR 重排」，内置离线中文识别模型把图片里的字读出来，拼成 TXT 用开源阅读打开；已识别的页会缓存。
+- **阅读进度双向同步**：书架进度带进开源阅读，读完返回自动更新书架。
+- **下拉刷新只转一个圈**；「换一批」真的换掉一半以上；Z-Library 的 5.0 分显示「5.0 zlib」，不再变成「10.0 zlib」。
+- **Z-Library 兜底**：豆瓣没有简介 / 短评时显示 Z-Library 的简介和评论；详情页新增「在线试读」（App 内打开 LITERA Reader）。
+- **评分**：0–5 星，可以明确打 0 分、可以清除；列表卡片有评分行、仿真书架封面有角标、长按菜单「改评分」、详情页也能打分；评分影响推荐。
+- 安装包 98.8 MB（比 v3.8 大 32 MB 左右，主要是开源阅读 + 离线中文识别模型）。
+
+验收记录：[v3.9](docs/ship/2026-12-28-v39-evidence/) · [v3.10](docs/ship/2026-12-28-v310-evidence/)
+（真机安装还没验；Z-Library 的兜底简介 / 评论、在线试读、搜索在模拟器上因 Z-Library 被拦没验到，只靠自动化测试覆盖；AZW3 / KF8 没有测试文件。明细见两个目录的 README）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-28-v39-evidence/shots/02-txt-reader.jpg" width="230"><br>本地 TXT 用开源阅读原生阅读器打开</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v39-evidence/shots/07-style-dialog-jf-anim.jpg" width="230"><br>开源阅读的界面面板：简繁 + 6 种翻页方式</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v39-evidence/shots/23-ocr-reader-reflowed.jpg" width="230"><br>扫描版 PDF：OCR 重排成文字后用开源阅读阅读</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-28-v310-evidence/shots/01-pull-refresh-one-spinner.jpg" width="230"><br>下拉刷新只有一个转圈</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v310-evidence/shots/13-feed-zlib-5.jpg" width="230"><br>Z-Library 5.0 分显示「5.0 zlib」</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v310-evidence/shots/06-rating-dialog.jpg" width="230"><br>评分对话框：打 0 分 / 清除 都在卡片内</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-28-v310-evidence/shots/08-board-badge-zero.jpg" width="230"><br>仿真书架封面角标：0 星</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v310-evidence/shots/04-shelf-list-rating.jpg" width="230"><br>列表卡片：我给了 0 星 vs 未评分</td>
+    <td align="center"><img src="docs/ship/2026-12-28-v310-evidence/shots/14-detail-zlib-5-hint.jpg" width="230"><br>详情页：zlib 5.0 + 未入架提示「加入书架后才能评分」</td>
+  </tr>
+</table>
+
 ## v3.8.0 新增（2026-12-28）：推荐与详情页修复 + 图传播推荐 + 横向栏目 + Legado 卷曲翻页
 
 - **刷新只转一个圈**：点「换一批」/ 下拉刷新时整屏只有一个加载提示，右上角按钮转圈、遮罩转圈、「正在换一批…」都去掉了。
