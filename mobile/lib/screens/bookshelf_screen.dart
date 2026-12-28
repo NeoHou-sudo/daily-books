@@ -10,6 +10,7 @@ import '../theme/app_theme.dart';
 import '../widgets/shelf_board.dart';
 import '../widgets/info_pill.dart';
 import '../widgets/tag_chip.dart';
+import '../widgets/book_rating.dart';
 import 'achievements_screen.dart';
 import 'reader_screen.dart';
 
@@ -308,10 +309,11 @@ class BookshelfScreenState extends State<BookshelfScreen> {
 
   // ------------------------------------------------------------ 选择与批量
 
-  /// 长按一本书：开源阅读式操作菜单（继续阅读 / 详情 / 删除）。
+  /// 长按一本书：开源阅读式操作菜单（继续阅读 / 详情 / 改评分 / 删除）。
   Future<void> _showBookActions(Map<String, dynamic> entry) async {
     final String title = _textOf(entry['title'], fallback: '未命名');
     final String author = _textOf(entry['author']);
+    final RatingPreload rating = ratingPreloadOf(entry);
     final String? action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: kCard,
@@ -354,6 +356,11 @@ class BookshelfScreenState extends State<BookshelfScreen> {
               onTap: () => Navigator.of(sheet).pop('info'),
             ),
             ListTile(
+              leading: Icon(Icons.star_rounded, color: kInk),
+              title: Text('改评分（当前：${_shelfRatingText(rating)}）'),
+              onTap: () => Navigator.of(sheet).pop('rate'),
+            ),
+            ListTile(
               leading: Icon(Icons.delete_outline, color: kDanger),
               title: Text('从书架删除', style: TextStyle(color: kDanger)),
               onTap: () => Navigator.of(sheet).pop('delete'),
@@ -367,6 +374,8 @@ class BookshelfScreenState extends State<BookshelfScreen> {
       await _openBook(entry);
     } else if (action == 'info') {
       await _showBookInfo(entry);
+    } else if (action == 'rate') {
+      await _showRatingDialog(entry, rating);
     } else if (action == 'delete') {
       await _deleteEntry(entry);
     }
@@ -1076,8 +1085,10 @@ class BookshelfScreenState extends State<BookshelfScreen> {
     for (int i = 0; i < _items.length; i += 3) {
       final int end = (i + 3 > _items.length) ? _items.length : i + 3;
       rows.add(
+        // 封面 3:4（宽约 250 → 高约 330）+ 书名两行 + 作者 + 进度，
+        // 自然高度约 378；给足高度，避免 ShelfBoard 内部的 Column 被裁掉内容。
         SizedBox(
-          height: 214,
+          height: 386,
           child: ShelfBoard(
             items: _items.sublist(i, end),
             bridge: _bridge,
@@ -1165,6 +1176,8 @@ class BookshelfScreenState extends State<BookshelfScreen> {
     final int totalChapters = _intOf(entry['total_chapters']);
     final String category = _textOf(entry['category']);
     final int pct = percent.round();
+    // v3.10 AC8：我在书架里给这本书的评分（0–5 星，含明确的零分）。
+    final RatingPreload rating = ratingPreloadOf(entry);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -1231,6 +1244,11 @@ class BookshelfScreenState extends State<BookshelfScreen> {
                 ],
               ),
               const SizedBox(height: 6),
+              // v3.10 AC8：列表卡片上的评分行（未评分 / 我给了 N 星 / 我给了 0 星）。
+              if (!_selectionMode) ...<Widget>[
+                _shelfRatingLine(entry, rating),
+                const SizedBox(height: 6),
+              ],
               Wrap(
                 spacing: 6,
                 runSpacing: 5,
@@ -1286,6 +1304,7 @@ class BookshelfScreenState extends State<BookshelfScreen> {
                       itemBuilder: (BuildContext context) => const <PopupMenuEntry<String>>[
                         PopupMenuItem<String>(value: 'group', child: Text('改分组')),
                         PopupMenuItem<String>(value: 'status', child: Text('改状态')),
+                        PopupMenuItem<String>(value: 'rate', child: Text('改评分')),
                         PopupMenuItem<String>(value: 'star', child: Text('切换星标')),
                         PopupMenuItem<String>(value: 'delete', child: Text('删除')),
                       ],
@@ -1304,6 +1323,8 @@ class BookshelfScreenState extends State<BookshelfScreen> {
       _editGroup(entry);
     } else if (action == 'status') {
       _editStatus(entry);
+    } else if (action == 'rate') {
+      _showRatingDialog(entry, ratingPreloadOf(entry));
     } else if (action == 'star') {
       _toggleStar(entry);
     } else if (action == 'delete') {
@@ -1312,6 +1333,114 @@ class BookshelfScreenState extends State<BookshelfScreen> {
   }
 
   String _statusLabel(String status) => _statusLabels[status] ?? status;
+
+  // ------------------------------------------------ v3.10 AC8 我的评分
+
+  /// 卡片上的评分文案：未评分 / 我给了 N 星 / 我给了 0 星（文案口径与详情页一致）。
+  String _shelfRatingText(RatingPreload rating) =>
+      bookRatingLabel(rating.ratingSet, rating.userRating);
+
+  /// 书架卡片上的评分行：显示「我给的评分」，点它或长按菜单可以改（含 0 星与清除）。
+  ///
+  /// 「未评分」与「我给了 0 星」是两种状态，视觉上必须不同：未评分是灰字，
+  /// 已评分（哪怕 0 星）是主题色 + 星星排。
+  Widget _shelfRatingLine(Map<String, dynamic> entry, RatingPreload rating) {
+    final bool set = rating.ratingSet;
+    final int stars = set ? rating.userRating.round().clamp(0, 5) : 0;
+    return InkWell(
+      key: ValueKey<String>('shelf-rate-${_intOf(entry['id'])}'),
+      onTap: () => _showRatingDialog(entry, rating),
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            for (int i = 1; i <= 5; i++)
+              Icon(
+                i <= stars ? Icons.star_rounded : Icons.star_border_rounded,
+                size: 14,
+                color: set ? kPrimary : kMuted,
+              ),
+            const SizedBox(width: 4),
+            Text(
+              _shelfRatingText(rating),
+              style: TextStyle(fontSize: 11.5, color: set ? kInk : kMuted),
+            ),
+            const SizedBox(width: 2),
+            Icon(
+              Icons.edit_note_rounded,
+              size: 13,
+              color: kMuted,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 仿真书架封面右下角的评分角标：实心星 + 星数；未评分时不显示角标。
+  ///
+  /// 长按封面走 [_showBookActions] 的「改评分」；角标本身只负责「看得见」。
+  Widget? _shelfRatingBadge(Map<String, dynamic> entry) {
+    final RatingPreload rating = ratingPreloadOf(entry);
+    if (!rating.ratingSet) return null;
+    final int stars = rating.userRating.round().clamp(0, 5);
+    return Align(
+      alignment: const Alignment(0.9, 0.94),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: const Color(0xE6231C15),
+          borderRadius: BorderRadius.circular(9),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const Icon(Icons.star_rounded, size: 11, color: kPrimary),
+            const SizedBox(width: 2),
+            Text('$stars',
+                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 小对话框：复用详情页的星级控件（[BookRating]），选完立刻写库并刷新卡片。
+  Future<void> _showRatingDialog(Map<String, dynamic> entry, RatingPreload rating) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) {
+      _showSnack('需要 Rust 引擎');
+      return;
+    }
+    final String title = _textOf(entry['title'], fallback: '未命名');
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: Text(title, style: const TextStyle(fontSize: 15)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text('点星星打分（0 星也算打过）；点「清除」回到未评分。',
+                style: const TextStyle(fontSize: 11.5, height: 1.5)),
+            const SizedBox(height: 10),
+            BookRating(
+              bookId: rating.bookId,
+              ratingSet: rating.ratingSet,
+              userRating: rating.userRating,
+              bridge: bridge,
+              starSize: 24,
+              onChanged: () => setState(() {}),
+            ),
+          ],
+        ),
+      ),
+    );
+    // 对话框关掉后按最新的条目数据重画一次（评分状态在 _items 里）。
+    await _loadItems();
+  }
 
   Widget _errorBox(String message) {
     return Container(

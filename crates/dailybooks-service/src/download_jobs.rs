@@ -991,4 +991,452 @@ mod tests {
             "换入口后原来的备用域名清单不能丢"
         );
     }
+
+
+    // ---------------------------------------------------------- v3.10 AC7
+    // 「下载换入口成功」的端到端集成测试：主入口被 503 人机验证拦，备用入口给
+    // 搜索页 / 书籍页 / 文件；断言下载成功、`last_good` 指向备用入口且 `domains`
+    // 不丢（`record_last_good` 保留原域名清单）。
+
+    /// 503「Checking your browser」挑战页。解不出答案时 `send_request` 会重发
+    /// 同一请求 `MAX_CHALLENGE_SOLVES = 2` 次才返 503 → 每个路径约 3 次命中。
+    const BROWSER_CHECK_HTML: &str = "<!DOCTYPE html><html><head><title>Checking your browser ...</title></head><body><p>Checking your browser</p></body></html>";
+
+    /// 搜索页：一张 `<z-bookcard>`（`href` 指向书籍页、`download` 指向下载链接）。
+    const SEARCH_HTML: &str = "<html><body>\
+        <z-bookcard id=\"1\" href=\"/book/1/x.html\" download=\"/dl/tok\" \
+        extension=\"epub\" rating=\"5.0\" language=\"chinese\">\
+        <div slot=\"title\">测试书</div><div slot=\"author\">某作者</div>\
+        </z-bookcard></body></html>";
+
+    /// 书籍页：一个指向下载链接的 `<a>`。
+    const BOOK_HTML: &str =
+        "<html><body><a class=\"dlButton\" href=\"/dl/tok\">epub download</a></body></html>";
+
+    /// 登录表单页（`login_session` 解析 CSRF token 用）。
+    const LOGIN_HTML: &str = r#"<!doctype html><html><body>
+        <form id="loginForm" action="/login" method="post">
+          <input type="hidden" name="_token" value="csrf123">
+          <input type="email" name="email" value="">
+          <input type="password" name="password" value="">
+          <button type="submit" name="submit" value="Login">登录</button>
+        </form></body></html>"#;
+
+    /// 下载文件的真实字节（非 HTML，`is_rejection` 按 Content-Type + 前 512 字节判）。
+    const EPUB_BYTES: &[u8] = b"PK\x03\x04fake-epub-mirror-content";
+
+    /// 记下一个 mock 服务器收到的路径（去 query）。
+    #[derive(Clone, Default)]
+    struct HitLog(Arc<Mutex<Vec<String>>>);
+
+    impl HitLog {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn record(&self, url: &str) {
+            let path = url.split('?').next().unwrap_or("").to_string();
+            self.0.lock().unwrap().push(path);
+        }
+
+        fn count(&self, prefix: &str) -> usize {
+            self.0.lock().unwrap().iter().filter(|p| p.starts_with(prefix)).count()
+        }
+
+        fn has(&self, prefix: &str) -> bool {
+            self.0.lock().unwrap().iter().any(|p| p.starts_with(prefix))
+        }
+
+        fn total(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    /// 测试用 mock 服务器（与 `zlib.rs` 里的 `MockServer` 同构）。
+    struct MockServer {
+        base: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        _handle: std::thread::JoinHandle<()>,
+    }
+
+    impl MockServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(tiny_http::Request) + Send + Sync + 'static,
+        {
+            let server = tiny_http::Server::http("127.0.0.1:0").expect("启动 mock 服务失败");
+            let base = match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => format!("http://{addr}"),
+                _ => panic!("意外的监听地址"),
+            };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match server.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(Some(request)) => handler(request),
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base,
+                stop,
+                _handle: handle,
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn respond_html(req: tiny_http::Request, status: u16, html: &str) {
+        let response = tiny_http::Response::from_data(html.as_bytes().to_vec())
+            .with_status_code(tiny_http::StatusCode(status))
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    "text/html; charset=utf-8".as_bytes(),
+                )
+                .unwrap(),
+            );
+        let _ = req.respond(response);
+    }
+
+    fn respond_epub(req: tiny_http::Request) {
+        let response = tiny_http::Response::from_data(EPUB_BYTES.to_vec())
+            .with_status_code(tiny_http::StatusCode(200))
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    "application/epub".as_bytes(),
+                )
+                .unwrap(),
+            )
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Disposition"[..],
+                    b"attachment; filename=\"testbook.epub\"",
+                )
+                .unwrap(),
+            );
+        let _ = req.respond(response);
+    }
+
+    /// 登录在任何入口都要通（否则 `ensure_login` 直接报错，测不到换入口）；
+    /// `good=false` 时搜索 / 书籍页 / 下载一律 503 挑战页。
+    fn serve(req: tiny_http::Request, good: bool, hits: &HitLog) {
+        let method = req.method().as_str();
+        let path = req.url().split('?').next().unwrap_or("").to_string();
+        hits.record(&path);
+        if path == "/login" && method == "GET" {
+            let response = tiny_http::Response::from_data(LOGIN_HTML.as_bytes().to_vec())
+                .with_status_code(tiny_http::StatusCode(200))
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Content-Type"[..],
+                        "text/html; charset=utf-8".as_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Set-Cookie"[..],
+                        "csrf=cookie123; Path=/".as_bytes(),
+                    )
+                    .unwrap(),
+                );
+            let _ = req.respond(response);
+            return;
+        }
+        if path == "/login" {
+            let response = tiny_http::Response::from_data(Vec::new())
+                .with_status_code(tiny_http::StatusCode(302))
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Location"[..],
+                        "/profile/42".as_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Set-Cookie"[..],
+                        "remix_userkey=secretkey; Path=/; HttpOnly".as_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Set-Cookie"[..],
+                        "remix_userid=42; Path=/".as_bytes(),
+                    )
+                    .unwrap(),
+                );
+            let _ = req.respond(response);
+            return;
+        }
+        if path == "/profile" || path.starts_with("/profile/") {
+            respond_html(req, 200, "<html><body><h1>个人页</h1></body></html>");
+            return;
+        }
+        if !good {
+            respond_html(req, 503, BROWSER_CHECK_HTML);
+            return;
+        }
+        if path.starts_with("/s/") {
+            respond_html(req, 200, SEARCH_HTML);
+        } else if path == "/book/1/x.html" {
+            respond_html(req, 200, BOOK_HTML);
+        } else if path == "/dl/tok" {
+            respond_epub(req);
+        } else {
+            respond_html(req, 404, "<html>not found</html>");
+        }
+    }
+
+    /// 按 `offline_job()` 的口径组装一个真实下载任务（不联网），
+    /// 只把 `client` / `fallback_bases` / `dest_dir` / `db_path` 换成测试自己的。
+    fn real_job(
+        client: Arc<ZlibClient>,
+        fallback_bases: Vec<String>,
+        dest_dir: PathBuf,
+        db_path: PathBuf,
+        quota: Quota,
+    ) -> DownloadJob {
+        let title = "测试书".to_string();
+        DownloadJob {
+            job_id: "job-mirror".to_string(),
+            titles: vec![title],
+            requests: vec![DownloadRequest {
+                title: "测试书".to_string(),
+                author: "某作者".to_string(),
+                cover: String::new(),
+                format: "epub".to_string(),
+            }],
+            auto_shelve: true,
+            shelve_status: "want".to_string(),
+            client,
+            dest_dir,
+            prefer: Some("epub".to_string()),
+            db_path,
+            password: "p".to_string(),
+            quota: Arc::new(Mutex::new(Some(quota))),
+            handle: insert_job(&new_job_map(), "job-mirror", 1),
+            quota_stamp: "2026-12-28 10:00".to_string(),
+            fallback_bases,
+            session: Arc::new(Mutex::new(None)),
+            format_order: Vec::new(),
+            disabled_formats: Vec::new(),
+        }
+    }
+
+    fn stub_quota() -> Quota {
+        Quota {
+            used: 0,
+            limit: 10,
+            remaining: 10,
+            checked_at: "2026-12-28 10:00".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// 同步跑一遍 `run_job` 的下载循环（不进后台线程），返回归一化后的结果。
+    fn run_download(job: &DownloadJob) -> Vec<dailybooks_net::zlib::DownloadResult> {
+        let conn = store::open(&job.db_path).ok();
+        let mut cur = job.client.clone();
+        let mut results = Vec::new();
+        for title in &job.titles {
+            let prefer = job.requests.first().and_then(|r| {
+                if r.format.trim().is_empty() {
+                    None
+                } else {
+                    Some(r.format.clone())
+                }
+            });
+            let mut outcome = cur.download_title(title, &job.dest_dir, prefer.as_deref());
+            if is_entry_failure(&outcome) {
+                let mut tries = 0usize;
+                let mut index = 0usize;
+                while tries < MAX_FALLBACK_TRIES && index < job.fallback_bases.len() {
+                    let base = job.fallback_bases[index].clone();
+                    index += 1;
+                    if base.trim_end_matches('/') == cur.base_url().trim_end_matches('/') {
+                        continue;
+                    }
+                    tries += 1;
+                    let next = client_for(job, &cur, &base);
+                    match next.download_title(title, &job.dest_dir, prefer.as_deref()) {
+                        Ok(result) if result.ok => {
+                            record_last_good(conn.as_ref(), &base);
+                            cur = next;
+                            outcome = Ok(result);
+                            break;
+                        }
+                        Ok(result) => outcome = Ok(result),
+                        Err(_) => {}
+                    }
+                }
+            }
+            results.push(match outcome {
+                Ok(item) => item,
+                Err(err) => dailybooks_net::zlib::DownloadResult {
+                    ok: false,
+                    title: title.clone(),
+                    error: err.to_string(),
+                    ..Default::default()
+                },
+            });
+        }
+        results
+    }
+
+    #[test]
+    fn mirror_switch_succeeds_and_keeps_domains() {
+        let _home = TestHome::new();
+        // 主入口（坏）：登录通，其余一律 503 挑战页。
+        let hits_bad = HitLog::new();
+        let bad = MockServer::start({
+            let hits = hits_bad.clone();
+            move |req| serve(req, false, &hits)
+        });
+        // 备用入口（好）：搜索页 + 书籍页 + 文件。
+        let hits_good = HitLog::new();
+        let good = MockServer::start({
+            let hits = hits_good.clone();
+            move |req| serve(req, true, &hits)
+        });
+
+        let home_dir = _home.0.path().to_path_buf();
+        let db_path = home_dir.join("daily-books-mirror.db");
+        let conn = store::open(&db_path).unwrap();
+        let preseeded_domains = json!(["https://z-lib.example", "https://mirror.example"]);
+        store::set_state(
+            &conn,
+            "last_good",
+            &json!({
+                "address": bad.base,
+                "source": "mirror",
+                "candidates": [bad.base],
+                "domains": preseeded_domains,
+                "checked_ts": 1.0,
+            }),
+        )
+        .unwrap();
+
+        // `password` 必须非空：`ensure_login` → `login_session` 在密码为空时直接报 `Config`。
+        let client = Arc::new(ZlibClient::new(bad.base.clone(), "t@example.com", "p"));
+        let dest_dir = home_dir.join("downloads");
+        let job = real_job(
+            client,
+            vec![good.base.clone()],
+            dest_dir.clone(),
+            db_path.clone(),
+            stub_quota(),
+        );
+        let results = run_download(&job);
+        let (out, ok_count, _rest) = finish_job(&job, Some(&conn), &results);
+
+        assert_eq!(ok_count, 1, "经备用入口应下载成功 1 本");
+        assert_eq!(out[0]["ok"], true, "{out:?}");
+        assert_eq!(out[0]["ext"], "epub");
+
+        // 文件真的落盘、内容等于 mock 给的字节。
+        let files: Vec<_> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|e| e == "epub").unwrap_or(false))
+            .collect();
+        assert_eq!(files.len(), 1, "下载目录里应只有这一个 epub");
+        assert_eq!(
+            std::fs::read(&files[0]).unwrap(),
+            EPUB_BYTES,
+            "落盘内容应等于 mock 给的字节"
+        );
+
+        // `last_good` 指向备用入口（去尾斜杠），source=mirror，domains 保留。
+        let state = store::get_state(&conn, "last_good").unwrap().unwrap();
+        assert_eq!(
+            state["address"],
+            good.base.trim_end_matches('/'),
+            "换入口成功后 last_good.address 应是备用入口"
+        );
+        assert_eq!(state["source"], "mirror");
+        assert_eq!(
+            state["domains"],
+            preseeded_domains,
+            "换入口后原来的域名清单不能丢"
+        );
+
+        // 主入口确实被先撞了（503 挑战页），备用入口三类路径都到了。
+        assert!(
+            hits_bad.count("/s/") >= 1,
+            "应先撞主入口（至少一次搜索请求）"
+        );
+        // 主入口至少被请求 3 次：登录 + 搜索（`send_request` 解不出挑战答案时重发 2 次）。
+        assert!(
+            hits_bad.total() >= 3,
+            "主入口应被反复撞（≥3 次），实际 {}",
+            hits_bad.total()
+        );
+        assert!(hits_good.has("/s/"), "备用入口应收到搜索请求");
+        assert!(hits_good.has("/book/"), "备用入口应收到书籍页请求");
+        assert!(hits_good.has("/dl/"), "备用入口应收到下载请求");
+    }
+
+    #[test]
+    fn mirror_switch_all_bad_yields_zero_and_keeps_address() {
+        let _home = TestHome::new();
+        let hits_bad = HitLog::new();
+        let bad = MockServer::start({
+            let hits = hits_bad.clone();
+            move |req| serve(req, false, &hits)
+        });
+        let hits_bad2 = HitLog::new();
+        let bad2 = MockServer::start({
+            let hits = hits_bad2.clone();
+            move |req| serve(req, false, &hits)
+        });
+
+        let home_dir = _home.0.path().to_path_buf();
+        let db_path = home_dir.join("daily-books-mirror2.db");
+        let conn = store::open(&db_path).unwrap();
+        store::set_state(
+            &conn,
+            "last_good",
+            &json!({
+                "address": bad.base,
+                "source": "mirror",
+                "candidates": [bad.base],
+                "domains": ["https://z-lib.example"],
+                "checked_ts": 1.0,
+            }),
+        )
+        .unwrap();
+
+        let client = Arc::new(ZlibClient::new(bad.base.clone(), "t@example.com", "p"));
+        let dest_dir = home_dir.join("downloads2");
+        let job = real_job(
+            client,
+            vec![bad2.base.clone()],
+            dest_dir,
+            db_path.clone(),
+            stub_quota(),
+        );
+        let results = run_download(&job);
+        let (_out, ok_count, _rest) = finish_job(&job, Some(&conn), &results);
+
+        assert_eq!(ok_count, 0, "备用入口全坏时 ok_count 应为 0");
+        let state = store::get_state(&conn, "last_good").unwrap().unwrap();
+        assert_eq!(
+            state["address"],
+            bad.base,
+            "备用入口全坏时 last_good.address 不应被改"
+        );
+    }
 }

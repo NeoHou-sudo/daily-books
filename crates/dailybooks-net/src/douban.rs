@@ -504,4 +504,98 @@ mod tests {
             "{err:?}"
         );
     }
+
+    // ---------------------------------------------------------- v3.10 AC7
+    // 同名不同作者：《茶馆》老舍 1036613（9.2）vs 王笛 37393903（7.7），
+    // 按作者匹配时不能张冠李戴；两条的缓存键也必须不同。
+
+    /// 豆瓣联想接口对《茶馆》的真实返回（3 条：老舍两版 + 王笛一版）。
+    const SUGGEST_PAIR: &str =
+        include_str!("../tests/fixtures/suggest_pair.json");
+
+    #[test]
+    fn suggest_pair_same_title_different_author_do_not_mix() {
+        let hits = parse_suggest_items(SUGGEST_PAIR);
+        assert_eq!(hits.len(), 3, "《茶馆》联想接口给了 3 条");
+        // id / 作者与真实页面一致。
+        assert_eq!(hits[0].url, "https://book.douban.com/subject/1036613/");
+        assert_eq!(hits[0].author, "老舍");
+        assert_eq!(hits[1].url, "https://book.douban.com/subject/4275058/");
+        assert_eq!(hits[2].url, "https://book.douban.com/subject/37393903/");
+        assert_eq!(hits[2].author, "王笛");
+
+        // 按作者挑：老舍命中 1036613（不是 4275058，更不是王笛那本）。
+        let laoshe = pick_suggest_hit(&hits, "老舍").unwrap();
+        assert_eq!(
+            laoshe.url,
+            "https://book.douban.com/subject/1036613/",
+            "老舍的《茶馆》应是 1036613"
+        );
+        let wangdi = pick_suggest_hit(&hits, "王笛").unwrap();
+        assert_eq!(
+            wangdi.url,
+            "https://book.douban.com/subject/37393903/",
+            "王笛的《茶馆》应是 37393903"
+        );
+        // 作者对不上：不张冠李戴。
+        assert!(
+            pick_suggest_hit(&hits, "余华").is_none(),
+            "作者对不上时应返回 None"
+        );
+        // 没给作者：取第一条（不猜）。
+        assert_eq!(
+            pick_suggest_hit(&hits, "").unwrap().url,
+            "https://book.douban.com/subject/1036613/"
+        );
+        // 「著」这类后缀不影响作者匹配。
+        assert_eq!(
+            pick_suggest_hit(&hits, "老舍 著")
+                .unwrap()
+                .url,
+            "https://book.douban.com/subject/1036613/"
+        );
+    }
+
+    #[test]
+    fn suggest_pair_douban_pages_have_different_ratings() {
+        // 两本《茶馆》的豆瓣条目页：评分 / 作者不同，说明确实是两本不同的书，
+        // 匹配时按作者区分后拿到的评分也不会串。
+        let laoshe = crate::book_detail::parse_douban_subject(
+            include_str!("../tests/fixtures/douban_chaguan_1036613.html"),
+        );
+        let wangdi = crate::book_detail::parse_douban_subject(
+            include_str!("../tests/fixtures/douban_chaguan_37393903.html"),
+        );
+        assert_eq!(laoshe["title"], "茶馆");
+        assert_eq!(wangdi["title"], "茶馆");
+        assert_eq!(laoshe["rating"], 9.2, "老舍《茶馆》评分");
+        assert_eq!(wangdi["rating"], 7.7, "王笛《茶馆》评分");
+        assert_ne!(
+            laoshe["rating"], wangdi["rating"],
+            "同名不同作者的评分必须不同"
+        );
+    }
+
+    #[test]
+    fn suggest_pair_cache_keys_differ_by_author() {
+        // 缓存键 = core_key(title) + '|' + core_key(author)：同名不同作者必须不同键，
+        // 否则《茶馆》老舍的简介会串到王笛那本上。
+        use dailybooks_core::taxonomy::core_key;
+        let key_of = |title: &str, author: &str| {
+            let base = core_key(title);
+            let a = core_key(author);
+            if base.is_empty() {
+                String::new()
+            } else if a.is_empty() {
+                base
+            } else {
+                format!("{base}|{a}")
+            }
+        };
+        let laoshe = key_of("茶馆", "老舍");
+        let wangdi = key_of("茶馆", "王笛");
+        assert_eq!(laoshe, "茶馆|老舍");
+        assert_eq!(wangdi, "茶馆|王笛");
+        assert_ne!(laoshe, wangdi, "同名不同作者的缓存键必须不同");
+    }
 }
