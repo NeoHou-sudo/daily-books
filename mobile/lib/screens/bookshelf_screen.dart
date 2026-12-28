@@ -1210,10 +1210,8 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     for (int i = 0; i < _items.length; i += 3) {
       final int end = (i + 3 > _items.length) ? _items.length : i + 3;
       rows.add(
-        // 封面 3:4（宽约 250 → 高约 330）+ 书名两行 + 作者 + 进度，
-        // 自然高度约 378；给足高度，避免 ShelfBoard 内部的 Column 被裁掉内容。
         SizedBox(
-          height: 386,
+          height: 214,
           child: ShelfBoard(
             items: _items.sublist(i, end),
             bridge: _bridge,
