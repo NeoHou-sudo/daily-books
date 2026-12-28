@@ -74,6 +74,8 @@ android {
             signingConfig.enableV1Signing = true
             signingConfig.enableV2Signing = true
             signingConfig.enableV3Signing = true
+            // Flutter 的 release 构建默认开 R8；加自己的规则文件（ML Kit 组件注册器见 proguard-rules.pro）。
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 }
