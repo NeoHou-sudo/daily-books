@@ -3,7 +3,56 @@ Copyright (C) 2026 NeoHou
 
 本项目采用 GNU General Public License v3.0（GPL-3.0）许可，全文见 LICENSE 文件。
 
-本项目包含移植自开源阅读（Legado）的代码：
+一、嵌入的开源阅读（Legado）源码 —— v3.9 起
+
+  - 项目：开源阅读（Legado） https://github.com/LegadoTeam/legado
+  - 提交号：0474e7f9336f51275e99b33ec38bd670529f4554（master）
+  - 许可：GNU General Public License v3.0（与本项目同许可）
+  - 本仓库中的源码位置：mobile/android/legado/
+      mobile/android/legado/app/            # 原 app 模块，已转成 com.android.library
+                                            # （namespace 保持 io.legado.app 不动）
+      mobile/android/legado/modules/book/   # 原 modules/book
+      mobile/android/legado/modules/rhino/  # 原 modules/rhino（Rhino 书源脚本引擎）
+      mobile/android/legado/third_party/    # 自带的 htmlunit-core-js fork 本地 maven
+  - 对上游的改动（相对该提交号）：
+      1. app 由 application 转 library：删 applicationId / signingConfigs /
+         productFlavors / google-services 插件；minSdk 抬到 26。
+      2. 删 app/download.gradle（只定义手动下载 task，不参与构建）。
+      3. AndroidManifest.xml 按嵌入需要剥离：删 7 个 LAUNCHER activity
+         （WelcomeActivity + Launcher1..6）、SEND / PROCESS_TEXT filter、
+         :web_login 独立进程 activity、导出的 ReaderProvider、WebTileService、
+         MediaButtonReceiver；ReadBookActivity 改 exported="false"；
+         删 MANAGE_EXTERNAL_STORAGE / REQUEST_INSTALL_PACKAGES /
+         SYSTEM_ALERT_WINDOW / READ_PHONE_STATE /
+         REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 五个危险权限。
+      4. 不拷：modules/web（TypeScript/Vue，与 Android 构建无关）、
+         app/google-services.json、app/test、app/androidTest，以及源码目录里的 README.md 文档；
+         运行时要读的 app/src/main/assets/web/help/md/*.md 帮助文档已按同一提交号完整保留
+         （缺了它阅读器菜单会弹 InvocationTargetException，实测）。
+      5. app/proguard-rules.pro 删掉 `-flattenpackagehierarchy` 一行（全局混淆选项，
+         AGP 不允许出现在库模块的 consumerProguardFiles 里）。
+      6. app/build.gradle 补两个 buildConfigField（APPLICATION_ID / VERSION_NAME）——
+         库模块的 BuildConfig 没有这两个字段，而源码里 AppConst.authority 与翻页诊断信息要用，
+         值从宿主 :app 的真实配置读取。
+  - 嵌入方式：宿主 App 的 AndroidManifest 声明
+    android:name="io.legado.app.App"（开源阅读接管 Application）；
+    本地书通过 Kotlin 桥接层 mobile/android/app/src/main/kotlin/com/neo/dailybooks/LegadoBridge.kt
+    往它的 Room 库（legado.db，库版本 114）写一行 Book，再用它自己的
+    startActivityForBook() 同款 intent 拉起 ReadBookActivity。
+  - 未嵌入的部分：开源阅读的书源 / 在线书 / WebDAV / 自动任务体系照旧不用，
+    它只当本地书阅读器用；开源阅读自己的书架界面不作为主界面。
+
+二、待定的 ML Kit（扫描版 PDF 的中文 OCR，尚未引入）
+
+  - 计划依赖：com.google.mlkit:text-recognition-chinese:16.0.1（bundled，离线）
+  - **本次（v3.9）没有引入这个依赖**，所以当前安装包不含 ML Kit 二进制；
+    扫描版 PDF 的「OCR 重排」尚未实现，见 docs/ship/2026-12-28-v39-evidence/README.md。
+  - 将来引入时的合规口径：它是 Google 提供的**预编译二进制依赖**，受 ML Kit 服务条款约束，
+    不是 GPL 兼容的自由软件，本仓库不修改其源码。按 GPL-3.0 第 3 条，该条只要求提供
+    **我们自己的**程序源码（即本仓库），第三方预编译库不在其范围内。
+
+三、移植自开源阅读的翻页代码 —— v3.8 记录（仍在线上书使用）
+
   - 项目：legado-with-MD3（https://github.com/HapeLee/legado-with-MD3）
   - 许可：GNU General Public License v3.0
   - 移植内容：
@@ -15,4 +64,5 @@ Copyright (C) 2026 NeoHou
   - 移植方式：仅做 Dart 语法转换与 Compose Canvas → dart:ui Canvas 的绘制接口替换，
     算法逐行对应。原项目版权归其贡献者所有。
 
-由于 GPL-3.0 的传染性，本项目整体按 GPL-3.0 发布；分发安装包时须同时提供源码。
+由于 GPL-3.0 的传染性，本项目整体按 GPL-3.0 发布；分发安装包时须同时提供
+本仓库（含 mobile/android/legado/ 内的开源阅读源码）对应版本的源码。

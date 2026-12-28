@@ -18,6 +18,7 @@
     </queries>
 
     <application
+        android:name="io.legado.app.App"
         android:label="每日书单"
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
@@ -25,6 +26,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:enableOnBackInvokedCallback="true"
+        tools:replace="android:allowBackup,android:label"
         tools:targetApi="33">
 
         <activity

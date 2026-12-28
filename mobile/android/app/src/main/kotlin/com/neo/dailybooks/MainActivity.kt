@@ -85,6 +85,11 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        // 开源阅读（Legado）桥接：本地书打开走它的原生阅读器，进度能读回来。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            LegadoBridge.LEGADO_CHANNEL,
+        ).setMethodCallHandler(LegadoBridge.Handler(this))
     }
 
     override fun onDestroy() {
@@ -114,6 +119,14 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         TtsForegroundService.ensureChannel(this)
+        // 开源阅读首次访问 appDb 会同步建 Room 库（含 114 版迁移，几百毫秒）。
+        // 不能落在 Flutter 首帧路径上，这里起一个线程预热。
+        Thread {
+            try {
+                io.legado.app.data.appDb.bookDao.minOrder
+            } catch (_: Exception) {
+            }
+        }.start()
         if (Build.VERSION.SDK_INT >= 33) {
             val permission = Manifest.permission.POST_NOTIFICATIONS
             if (ContextCompat.checkSelfPermission(this, permission) !=

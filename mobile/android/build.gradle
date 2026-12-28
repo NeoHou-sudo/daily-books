@@ -2,6 +2,14 @@
 // 依赖仓库（含国内镜像）统一在 settings.gradle 的 dependencyResolutionManagement 里声明，
 // 这里不再重复，否则 Gradle 9 会报「settings 优先」冲突。
 
+// 开源阅读（legado/**）的模块用 rootProject.ext.compile_sdk_version 读这个值，
+// 宿主没有自己的 root build 了，所以在这里补上。
+buildscript {
+    ext {
+        compile_sdk_version = 36
+    }
+}
+
 rootProject.buildDir = "../build"
 subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"

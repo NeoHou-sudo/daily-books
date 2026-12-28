@@ -24,8 +24,12 @@ pluginManagement {
 
 plugins {
     id "dev.flutter.flutter-plugin-loader" version "1.0.0"
-    id "com.android.application" version "9.3.1" apply false
-    id "org.jetbrains.kotlin.android" version "2.4.20" apply false
+    id "com.android.application" version "9.5.3" apply false
+    id "org.jetbrains.kotlin.android" version "2.4.21" apply false
+    // 开源阅读（vendored 在 legado/）靠 Room 2.8.4 + KSP 生成 DAO，缺它编不过。
+    id "com.google.devtools.ksp" version "2.3.13" apply false
+    id "androidx.room" version "2.8.4" apply false
+    id "org.jetbrains.kotlin.plugin.parcelize" version "2.4.21" apply false
 }
 
 // Gradle 9 默认「优先 settings 仓库」策略不允许子项目再声明仓库，
@@ -34,7 +38,30 @@ plugins {
 //   所以这段只能放在 plugins {} 之后）
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    // vendored 的开源阅读三个模块都用 `alias libs.plugins.*` / `libs.*` 取依赖，
+    // 它们原来靠 legado 自己的 settings.gradle 自动发现 gradle/libs.versions.toml。
+    // 挂进宿主后自动发现的路径对不上，这里显式指一份，三处共用同一个文件。
+    versionCatalogs {
+        libs {
+            from(files("legado/gradle/libs.versions.toml"))
+        }
+    }
     repositories {
+        // 开源阅读自带的 htmlunit-core-js fork（modules/rhino 的 JS 引擎），
+        // 它不在任何公开仓库里，只能走这份本地 maven 目录。
+        maven {
+            url = uri("${rootDir}/legado/third_party/maven")
+            content {
+                includeModule("org.htmlunit", "htmlunit-core-js")
+            }
+        }
+        // 简繁转换、markwon、glide 插件等 com.github.* 依赖在 jitpack 上。
+        maven {
+            url 'https://jitpack.io'
+            content {
+                includeGroupByRegex("com\\.github.*")
+            }
+        }
         maven { url 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' }
         maven { url 'https://repo.huaweicloud.com/repository/maven/' }
         maven { url 'https://maven.aliyun.com/repository/google' }
@@ -48,3 +75,16 @@ dependencyResolutionManagement {
 }
 
 include ":app"
+
+// 开源阅读（Legado）整包嵌入：app 已转成 com.android.library，namespace 保持 io.legado.app。
+// 模块路径与 legado 自己的 settings.gradle 一致，宿主直接用相对路径挂进来。
+// Gradle 9 要求路径里的每一段都有真实目录，`:modules:book` 需要 `:modules` 的 projectDir
+// 也指过去，否则报「Configuring project ':modules' without an existing directory」。
+include ':legado'
+project(':legado').projectDir = new File(rootDir, 'legado/app')
+include ':modules'
+project(':modules').projectDir = new File(rootDir, 'legado/modules')
+include ':modules:book'
+project(':modules:book').projectDir = new File(rootDir, 'legado/modules/book')
+include ':modules:rhino'
+project(':modules:rhino').projectDir = new File(rootDir, 'legado/modules/rhino')

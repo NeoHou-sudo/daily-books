@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../reader/legado_channel.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_prefs.dart';
 import '../theme/app_theme.dart';
@@ -12,6 +15,19 @@ import '../widgets/info_pill.dart';
 import '../widgets/tag_chip.dart';
 import 'achievements_screen.dart';
 import 'reader_screen.dart';
+
+/// 开源阅读能解析的本地格式见 `../reader/legado_channel.dart` 的 `legadoFormats`。
+
+/// `reader.legado_embed` 开关（默认开）。
+/// 关掉时本地书回退到自带阅读器 —— 自带阅读器整体保留，也是在线书的阅读器。
+Future<bool> legadoEmbedEnabled() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool('reader.legado_embed') ?? true;
+  } catch (_) {
+    return true;
+  }
+}
 
 /// 书架：分组 chips + 状态筛选 + 排序 + 搜索，支持批量操作与本地导入。
 ///
@@ -25,7 +41,7 @@ class BookshelfScreen extends StatefulWidget {
   State<BookshelfScreen> createState() => BookshelfScreenState();
 }
 
-class BookshelfScreenState extends State<BookshelfScreen> {
+class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObserver {
   static const Map<String, String> _statusLabels = <String, String>{
     'want': '想读',
     'reading': '在读',
@@ -60,6 +76,10 @@ class BookshelfScreenState extends State<BookshelfScreen> {
   bool _selectionMode = false;
   final Set<int> _selected = <int>{};
 
+  /// 开源阅读的 ReadBookActivity 是另一个 Activity：读完返回、App 回到前台时，
+  /// 用它唤醒 `_openLocalWithLegado` 里等着的「进度同步」（AC6）。
+  Completer<void>? _legadoReturn;
+
   NativeBridge? get _bridge {
     final NativeBridge? bridge = widget.bridge;
     if (bridge == null || !bridge.available) return null;
@@ -69,6 +89,7 @@ class BookshelfScreenState extends State<BookshelfScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (_bridge != null) {
       _loadAll();
     } else {
@@ -78,8 +99,17 @@ class BookshelfScreenState extends State<BookshelfScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _searchController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      final Completer<void>? waiter = _legadoReturn;
+      if (waiter != null && !waiter.isCompleted) waiter.complete();
+    }
   }
 
   String get _sortField {
@@ -517,20 +547,115 @@ class BookshelfScreenState extends State<BookshelfScreen> {
         ),
       );
     } else if (filePath.isNotEmpty) {
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (BuildContext context) => ReaderScreen(
-            bridge: bridge,
-            book: entry,
+      // 本地书：开源阅读（Legado）整包嵌入后走它的原生阅读器；
+      // 开关关掉 / 格式不受支持 / 桥接失败时回退自带阅读器。
+      final bool opened = await _openLocalWithLegado(entry, format, filePath);
+      if (!opened) {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (BuildContext context) => ReaderScreen(
+              bridge: bridge,
+              book: entry,
+            ),
           ),
-        ),
-      );
+        );
+      }
     } else {
       _showSnack('这本书没有可打开的本地文件或书源');
       return;
     }
     if (!mounted) return;
     await _loadItems();
+  }
+
+  /// 本地书是否走开源阅读：开关开 + 格式受支持。
+  Future<bool> _shouldUseLegado(String format, String filePath) async {
+    final bool enabled = await legadoEmbedEnabled();
+    return LegadoRoute(
+      online: false,
+      format: format,
+      filePath: filePath,
+      embedEnabled: enabled,
+    ).useLegado;
+  }
+
+  /// 用开源阅读打开本地书；返回 false 表示没打开成（调用方回退自带阅读器）。
+  ///
+  /// 文件先拷进 App 私有目录再传绝对路径：开源阅读的 `inputStream()` 对非 content://
+  /// 走 `FileInputStream`，App 私有目录不需要任何存储权限。
+  Future<bool> _openLocalWithLegado(
+    Map<String, dynamic> entry,
+    String format,
+    String filePath,
+  ) async {
+    if (!await _shouldUseLegado(format, filePath)) return false;
+    try {
+      final File source = File(filePath);
+      if (!source.existsSync()) {
+        if (mounted) _showSnack('本地文件不存在，改用自带阅读器：$filePath');
+        return false;
+      }
+      final String fileName = source.path.split(Platform.pathSeparator).last;
+      final Directory local = await getApplicationDocumentsDirectory();
+      final Directory shelfDir = Directory('${local.path}${Platform.pathSeparator}legado');
+      await shelfDir.create(recursive: true);
+      final File target = File(
+        '${shelfDir.path}${Platform.pathSeparator}$fileName',
+      );
+      if (!target.existsSync() || target.lengthSync() != source.lengthSync()) {
+        await source.copy(target.path);
+      }
+      final LegadoBridge legado = LegadoBridge();
+      // 先挂上「等它回来」：开源阅读读完、按返回后 App 回到前台才同步进度（AC6）。
+      final Completer<void> returned = Completer<void>();
+      _legadoReturn = returned;
+      final String? error = await legado.openBook(
+        path: target.path,
+        fileName: fileName,
+        title: _textOf(entry['title']),
+        author: _textOf(entry['author']),
+        progressPercent: _doubleOf(entry['progress']),
+      );
+      if (error != null) {
+        _legadoReturn = null;
+        _showSnack('开源阅读打不开这本书：$error');
+        return false;
+      }
+      // 等开源阅读的阅读界面退出（App 回到前台），再把它那一行的进度写回我们书架。
+      // 超时只是兜底：正常路径一定会等到 resumed 事件。
+      await returned.future.timeout(const Duration(hours: 3), onTimeout: () {});
+      _legadoReturn = null;
+      await _syncLegadoProgress(entry, target.path);
+      return true;
+    } catch (e) {
+      _legadoReturn = null;
+      debugPrint('开源阅读打开失败：$e');
+      if (mounted) _showSnack('开源阅读打开失败，已改用自带阅读器：$e');
+      return false;
+    }
+  }
+
+  /// 读开源阅读那一行的阅读进度，换算成 0~1 写进 `progress`。
+  Future<void> _syncLegadoProgress(
+    Map<String, dynamic> entry,
+    String bookUrl,
+  ) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, Object>? progress = await LegadoBridge().getProgress(bookUrl);
+      if (progress == null) return;
+      final double? percent = legadoProgressPercent(progress);
+      if (percent == null) return;
+      // `bookshelf.update` 不收进度字段（BookshelfPatch 没有 progress），
+      // 进度走 `bookshelf.progress`（save_progress：写 reading_progress 行并同步书架 progress）。
+      await bridge.call('bookshelf.progress', <String, dynamic>{
+        'book_id': _intOf(entry['id']),
+        'percent': percent,
+        'chapter_index': _intOf(progress['durChapterIndex']),
+        'chapter_title': _textOf(progress['durChapterTitle']),
+      });
+    } catch (_) {}
   }
 
   Future<void> _toggleStar(Map<String, dynamic> entry) async {
