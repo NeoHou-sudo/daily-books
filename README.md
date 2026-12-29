@@ -51,6 +51,39 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
 
+## v3.13.0 新增（2026-12-29）：替换根因修复 + 阅读时长 / 书内搜索 / 自定义字体（双向）打通 + 阅读设置同步进开源阅读
+
+- **替换「还是不好使」的根因修掉**：OCR 重排入口不再把替换规则清掉；「仅本书」规则填书名、旧路径、开源阅读拷贝路径都能对上；
+  打开 PDF 前提示「PDF 页面是图片，替换只作用于听书/搜索文本」；开源阅读开着「手动净化规则」时提醒去关掉。
+- **阅读时长（含徽章）**：用开源阅读读的本地书，时长按增量并入阅读生涯——累计时长、今日阅读、连续阅读天数徽章都算；退出不翻页也补记。
+- **自定义字体双向同步**：App 的字体同步进开源阅读；开源阅读里选的字体启动时复制回 App 并设为当前字体（App 已有别的自定义字体不覆盖）；系统衬线/无衬线也跟着映射；修掉重启后自定义字体失效。
+- **阅读设置同步**：字号、行距、翻页动画、文字色、背景色、听书语速、听书引擎写进开源阅读配置（没设的项不覆盖）。
+- **书内搜索**：第一次从开源阅读返回时提示搜索入口；自带阅读器长按选字「搜索」改为「书中搜索」（在线书另留「书源搜索」）；
+  EPUB 逐节整本搜索（带节标题、可跳转）、PDF 全书搜索（带页码、可跳页）、在线书逐章加载搜整本；修掉长按选字被点击层挡掉的问题。
+
+> 已知限制：PDF 页面文字没有文本可替换、字体无效（已提示），扫描版 PDF 无文字层搜不到；EPUB/MOBI 的替换可能被 HTML 标签打断；
+> 在线书全本搜索与 OCR 重排入口没在模拟器实测；真机安装还没验到，明细见验收记录。
+
+验收记录：[v3.13](docs/ship/2026-12-29-v313-evidence/)
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/01-pdf-hint.jpg" width="230"><br>打开 PDF 前提示：页面文字不会被替换</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/03-manual-replace-notice.jpg" width="230"><br>开源阅读开着「手动净化规则」时提醒去关掉</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/04-search-hint.jpg" width="230"><br>读完开源阅读回到书架：提示书内搜索在哪（顶部时长已增加）</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/05-epub-search.jpg" width="230"><br>EPUB 整本搜索：共 21 条，带各节标题</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/06-epub-search-jump.jpg" width="230"><br>点「第3节」命中：跳到第 20/179 页「第3节」</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/07-pdf-search.jpg" width="230"><br>PDF 全书搜索：共 8 条，带页码</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/08-pdf-search-jump.jpg" width="230"><br>点「第 12 页」命中：跳到 12/20 页</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/10-selection-menu.jpg" width="230"><br>长按选字：「加入书签 / 书中搜索」</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v313-evidence/shots/11-selection-search-results.jpg" width="230"><br>选字「书中搜索」：TXT 搜整本 200 条</td>
+  </tr>
+</table>
+
 ## v3.12.0 新增（2026-12-29）：文字替换 / 广告屏蔽对本地书生效 + 书架找书出口 + 下载队列 + 刷新额度 + 注册链接
 
 - **文字替换 / 广告屏蔽真正生效**：用开源阅读打开本地书时，把「我的 → 文字替换」里适用于这本书的规则同步过去，正文里的广告行、乱码符号会被替换掉；
