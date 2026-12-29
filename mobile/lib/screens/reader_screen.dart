@@ -1865,10 +1865,16 @@ class _ReaderScreenState extends State<ReaderScreen>
         label: '加入书签',
         onPressed: () => unawaited(_toggleBookmark()),
       ),
+      // v3.13 AC10：选文「搜索」改成书内搜索（与开源阅读一致）；书源搜索保留为独立按钮（仅在线书）。
       ContextMenuButtonItem(
-        label: '搜索',
-        onPressed: () => unawaited(_searchKeyword(_selectedText)),
+        label: '书中搜索',
+        onPressed: () => unawaited(_searchSelectedInBook(_selectedText)),
       ),
+      if (_isOnline)
+        ContextMenuButtonItem(
+          label: '书源搜索',
+          onPressed: () => unawaited(_searchKeyword(_selectedText)),
+        ),
     ];
     return TextSelectionToolbar(
       anchorAbove: anchors.primaryAnchor,
@@ -1885,6 +1891,22 @@ class _ReaderScreenState extends State<ReaderScreen>
       onPressed: item.onPressed,
       child: Text(item.label ?? '', style: const TextStyle(fontSize: 13)),
     );
+  }
+
+  /// v3.13 AC10：选中文字后在书内搜（TXT 整本 / 在线书整本 / EPUB 整本 / PDF 全书各页）。
+  Future<void> _searchSelectedInBook(String text) async {
+    final String word = text.trim();
+    if (word.isEmpty) {
+      _showSnack('没有可搜索的内容');
+      return;
+    }
+    final List<BookSearchHit> hits = await _runBookSearch(word);
+    if (!mounted) return;
+    if (hits.isEmpty) {
+      _showSnack('没搜到相关内容');
+      return;
+    }
+    await _showSearchResults(hits);
   }
 
   Future<void> _searchKeyword(String keyword) async {
@@ -2574,7 +2596,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// 横向滑动翻页始终可用（只有「上下滚动」翻页方式才走滚动布局）。
   Widget _tapArea(double width, double height, {Widget? child}) {
     return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+      // v3.13：用 translucent 而不是 opaque —— opaque 会把下层 SelectionArea 的触点全挡掉，
+      // 长按选字（→「书中搜索」）永远出不来。translucent 让正文也能收到长按，点按/横滑仍由这里优先处理。
+      behavior: HitTestBehavior.translucent,
       // 左右滑动跟手翻页：手指拖到哪画到哪，抬手后按速度 / 距离决定翻过去或回弹。
       onHorizontalDragStart: (DragStartDetails _) {
         if (_scrollMode) return;
@@ -3928,9 +3952,9 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   String _searchScopeLabel() {
     if (_isLocalTxt) return 'TXT：搜整本';
-    if (_isOnline) return '在线书：只搜已加载的当前章';
-    if (_isLocalEpub) return 'EPUB：只搜当前节';
-    if (_isLocalPdf) return 'PDF：只搜当前页';
+    if (_isOnline) return '在线书：搜整本（逐章加载）';
+    if (_isLocalEpub) return 'EPUB：搜整本';
+    if (_isLocalPdf) return 'PDF：搜全书各页';
     return '只搜已加载的内容';
   }
 
@@ -3939,24 +3963,117 @@ class _ReaderScreenState extends State<ReaderScreen>
     final String word = keyword.trim();
     if (word.isEmpty) return const <BookSearchHit>[];
     if (_isLocalEpub || _isLocalPdf) {
-      // WebView 里的文本：用页面的 searchText（最多 20 条）。
-      // PDF 的 searchText 先取 currentText（已按替换规则替换）再在 Dart 侧搜（画面不替换）。
+      // v3.13：整本搜索走 WebView 里的 searchAll（EPUB 逐个章节 / PDF 逐页，最多 60 条）。
       final List<ReaderSearchHit> hits = _isLocalEpub
+          ? await _epubKey.currentState?.searchAll(word) ?? const <ReaderSearchHit>[]
+          : await _pdfKey.currentState?.searchAll(word) ?? const <ReaderSearchHit>[];
+      if (hits.isNotEmpty) {
+        return <BookSearchHit>[
+          for (final ReaderSearchHit hit in hits)
+            BookSearchHit(
+              offset: hit.index,
+              snippet: _hitWithLocation(
+                hit.snippet,
+                page: hit.page,
+                chapter: hit.chapter,
+                href: hit.href,
+                title: hit.chapterTitle,
+              ),
+              page: hit.page,
+              href: hit.href,
+              chapter: hit.chapter,
+            ),
+        ];
+      }
+      // 兜底：整本搜不到 / 页面脚本还没就绪 → 退回当前页 / 节。
+      final List<ReaderSearchHit> only = _isLocalEpub
           ? await _epubKey.currentState?.searchText(word) ?? const <ReaderSearchHit>[]
           : await _pdfKey.currentState?.searchText(word) ?? const <ReaderSearchHit>[];
       return <BookSearchHit>[
-        for (final ReaderSearchHit hit in hits)
+        for (final ReaderSearchHit hit in only)
           BookSearchHit(offset: hit.index, snippet: hit.snippet),
       ];
     }
     if (_isOnline) {
-      // 在线书只搜已加载的当前章正文（不额外发请求）。
-      return _labelHits(searchTextInBook(_chapterContent, word));
+      // v3.13：在线书整本搜索（逐章加载，最多 60 条）。
+      return _searchOnlineAllChapters(word);
     }
     if (_isLocalTxt) {
       return _labelHits(searchTextInBook(_fullText, word));
     }
     return const <BookSearchHit>[];
+  }
+
+  /// 给 EPUB / PDF 的命中片段加上「第 N 节 / 第 N 页」前缀（EPUB 有节标题时优先用节标题，和跳过去后页面上看到的一致）。
+  String _hitWithLocation(
+    String snippet, {
+    int page = 0,
+    int chapter = -1,
+    String href = '',
+    String title = '',
+  }) {
+    if (page > 0) return '第 $page 页：$snippet';
+    if (title.isNotEmpty) return '$title：$snippet';
+    if (chapter >= 0 || href.isNotEmpty) return '第 ${chapter + 1} 节：$snippet';
+    return snippet;
+  }
+
+  /// v3.13：在线书整本搜索——逐章取正文搜（当前章优先），最多 60 条。
+  Future<List<BookSearchHit>> _searchOnlineAllChapters(String word) async {
+    final int total = _totalChapters > 0 ? _totalChapters : (_chapterIndex + 1);
+    final List<BookSearchHit> hits = <BookSearchHit>[];
+    if (_chapterContent.isNotEmpty) {
+      final String title = _chapterTitle.isNotEmpty ? _chapterTitle : '第 ${_chapterIndex + 1} 章';
+      for (final BookSearchHit h in searchTextInBook(_chapterContent, word, limit: 60)) {
+        hits.add(BookSearchHit(offset: h.offset, snippet: '$title：${h.snippet}', chapter: _chapterIndex));
+      }
+    }
+    for (int i = 0; i < total && hits.length < 60; i++) {
+      if (i == _chapterIndex) continue;
+      if (i > 0 && i % 10 == 0 && mounted) {
+        _showSnack('正在搜第 ${i + 1}/$total 章，已找到 ${hits.length} 处…');
+      }
+      final _ChapterData? data = _chapterCache[i] ?? await _fetchChapter(i);
+      if (data == null || !mounted || _disposed) continue;
+      if (data.content.isEmpty) continue;
+      final String title = data.title.isNotEmpty ? data.title : '第 ${i + 1} 章';
+      for (final BookSearchHit h in searchTextInBook(data.content, word, limit: 60 - hits.length)) {
+        hits.add(BookSearchHit(offset: h.offset, snippet: '$title：${h.snippet}', chapter: i));
+      }
+    }
+    return hits;
+  }
+
+  /// v3.13：跳到在线书的指定章节（整本搜索命中在别的章节时用），[offset] 是命中的字符偏移。
+  Future<void> _goToOnlineChapter(int index, {int offset = -1}) async {
+    if (!_isOnline || _chapterLoading) return;
+    if (index < 0 || (_totalChapters > 0 && index >= _totalChapters)) return;
+    final TtsService tts = TtsService.instance;
+    if (tts.state != TtsState.idle) {
+      await tts.stop();
+      if (!mounted || _disposed) return;
+    }
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    _pendingProgress = _onlineProgressParams();
+    unawaited(_flushProgress());
+    final _ChapterData? cached = _chapterCache[index];
+    setState(() => _chapterLoading = cached == null);
+    final _ChapterData? data = cached ?? await _fetchChapter(index);
+    if (!mounted || _disposed) return;
+    setState(() => _chapterLoading = false);
+    if (data == null) {
+      _showSnack('加载章节失败：${_lastFetchError.isEmpty ? '未知错误' : _lastFetchError}');
+      return;
+    }
+    _chapterCache[index] = data;
+    double pct = 0;
+    if (offset >= 0 && data.content.isNotEmpty) {
+      pct = _clampDouble(offset / data.content.length, 0.0, 1.0);
+    }
+    _applyChapter(data, scrollPercent: pct);
+    _scheduleProgress(_onlineProgressParams(), immediate: true);
+    unawaited(_preloadNextChapter());
   }
 
   /// 取某段正文里偏移 [offset] 所属的章节名（TXT 用目录切章结果）。
@@ -4013,6 +4130,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     if (_isOnline) {
+      final int chapter = hit.chapter >= 0 ? hit.chapter : _chapterIndex;
+      if (chapter != _chapterIndex) {
+        unawaited(_goToOnlineChapter(chapter, offset: hit.offset));
+        return;
+      }
       _pendingScrollPercent = hit.offset > 0 && _chapterContent.isNotEmpty
           ? (hit.offset / _chapterContent.length).clamp(0.0, 1.0)
           : 0.0;
@@ -4020,7 +4142,22 @@ class _ReaderScreenState extends State<ReaderScreen>
       _scheduleProgress(_currentProgressParams());
       return;
     }
-    // EPUB / PDF 的命中偏移是章节 / 页内偏移，这里只提示当前已在该节 / 页。
+    if (_isLocalPdf && hit.page > 0) {
+      unawaited(_pdfKey.currentState?.goToPage(hit.page));
+      _showSnack('已跳到第 ${hit.page} 页');
+      return;
+    }
+    if (_isLocalEpub && hit.chapter >= 0) {
+      // v3.13：用书脊序号跳（epub.js 对 href 字符串的处理在实测里会落回第一节）。
+      unawaited(_epubKey.currentState?.goToChapter(hit.chapter));
+      _showSnack('已跳到命中所在章节');
+      return;
+    }
+    if (_isLocalEpub && hit.href.isNotEmpty) {
+      unawaited(_epubKey.currentState?.goToCfi(hit.href));
+      _showSnack('已跳到命中所在章节');
+      return;
+    }
     _showSnack('已定位到该处（同一节 / 页内）');
   }
 
@@ -4939,7 +5076,7 @@ class _BookSearchSheetState extends State<_BookSearchSheet> {
               ),
             ],
           ),
-          Text('只搜已加载的内容（${widget.scope}）',
+          Text(widget.scope,
               style: TextStyle(fontSize: 11.5, color: _muted, height: 1.4)),
           const SizedBox(height: 10),
           Row(

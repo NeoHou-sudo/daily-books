@@ -4,13 +4,19 @@ import android.content.Context
 import android.content.Intent
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import androidx.core.graphics.toColorInt
+import io.legado.app.constant.AppConst
 import io.legado.app.constant.BookType
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.ReplaceRule
 import io.legado.app.help.book.ContentProcessor
+import io.legado.app.help.config.AppConfig
+import io.legado.app.help.config.ReadBookConfig
 import io.legado.app.model.ReadBook
 import io.legado.app.ui.book.read.ReadBookActivity
+import io.legado.app.utils.FileUtils
+import io.legado.app.utils.externalFiles
 import java.io.File
 import kotlin.math.floor
 
@@ -38,6 +44,9 @@ object LegadoBridge {
                 "openBook" -> result.success(openBook(call, context))
                 "getProgress" -> result.success(getProgress(call))
                 "setProgress" -> result.success(setProgress(call))
+                "getReadTime" -> result.success(getReadTime(call))
+                "getFont" -> result.success(getFont())
+                "getReplaceMode" -> result.success(getReplaceMode())
                 else -> result.notImplemented()
             }
         }
@@ -72,6 +81,8 @@ object LegadoBridge {
             // 内存里已渲染好的章节（ReadBook.curTextChapter），不清掉的话改完规则回来还是旧文字。
             ContentProcessor.get(book.name, book.origin).upReplaceRules()
             ReadBook.clearTextChapter()
+            // v3.13：字号 / 行距 / 翻页 / 主题色 / 听书语速 / 自定义字体同步进开源阅读。
+            applyReaderExtras(call, context)
             // 权威启动写法：utils/ContextExtensions.kt:64 startActivityForBook()
             // 只多一个 extra "bookUrl"，`ReadBookViewModel.initData()` 按它查库。
             val intent = Intent(context, ReadBookActivity::class.java)
@@ -114,6 +125,114 @@ object LegadoBridge {
         appDb.bookDao.update(updated)
         return true
     }
+
+    /**
+     * v3.13：把 App 的阅读设置（字号 / 行距 / 翻页 / 主题色 / 听书语速 / 自定义字体）写进开源阅读的全局配置。
+     *
+     * - `fontPath` 只在 App 确实选了自定义字体（`custom:` 前缀）时才传；没传就什么都不动，
+     *   不覆盖用户在开源阅读里自己选的字体。
+     * - 其它项都是 App 主动传的才写；`ReadBookConfig` 是全局设置，每次 openBook 都会对齐一遍。
+     */
+    private fun applyReaderExtras(call: MethodCall, context: Context) {
+        var touched = false
+        // v3.13：App 用系统字体族（衬线/无衬线）时，映射到开源阅读的 systemTypefaces（1=衬线，0=无衬线），
+        // 并清掉之前可能留下的自定义字体路径，否则不会回落到系统字体。
+        call.argument<String>("fontFamily")?.let { family ->
+            AppConfig.systemTypefaces = if (family == "serif") 1 else 0
+            ReadBookConfig.textFont = ""
+            touched = true
+        }
+        val fontPath = call.argument<String>("fontPath")?.takeIf { it.isNotBlank() }
+        if (fontPath != null) {
+            val src = File(fontPath)
+            if (src.exists()) {
+                val dir = File(FileUtils.getPath(context.externalFiles, "font"))
+                if (!dir.exists()) dir.mkdirs()
+                val dest = File(dir, src.name)
+                if (!dest.exists() || dest.length() != src.length()) {
+                    src.copyTo(dest, overwrite = true)
+                }
+                ReadBookConfig.textFont = dest.absolutePath
+                touched = true
+            }
+        }
+        call.argument<Double>("textSize")?.let {
+            ReadBookConfig.textSize = kotlin.math.round(it).toInt().coerceIn(10, 48)
+            touched = true
+        }
+        call.argument<Double>("lineHeight")?.let {
+            // App 存的是行高倍数（约 1.0–2.5）；开源阅读是「行间距附加值」，按字号折算近似值。
+            val size = ReadBookConfig.textSize.coerceAtLeast(12)
+            ReadBookConfig.lineSpacingExtra =
+                kotlin.math.round((it - 1.0) * size).toInt().coerceIn(0, 96)
+            touched = true
+        }
+        call.argument<String>("pageTurn")?.let { id ->
+            val anim = when (id) {
+                "cover" -> 0
+                "swipe" -> 1
+                "simulation" -> 2
+                "scroll" -> 3
+                "none" -> 4
+                "fade" -> 5
+                else -> -1
+            }
+            if (anim >= 0) {
+                ReadBookConfig.pageAnim = anim
+                touched = true
+            }
+        }
+        val cfg = ReadBookConfig.durConfig
+        call.argument<String>("textColor")?.takeIf { it.startsWith("#") }?.let { hex ->
+            runCatching { cfg.setCurTextColor(hex.toColorInt()) }.onSuccess { touched = true }
+        }
+        call.argument<String>("backgroundColor")?.takeIf { it.startsWith("#") }?.let { hex ->
+            cfg.bgType = 0
+            cfg.bgStr = hex
+            cfg.bgTypeNight = 0
+            cfg.bgStrNight = hex
+            touched = true
+        }
+        if (touched) ReadBookConfig.save()
+        call.argument<Double>("ttsRate")?.let {
+            // App：0.5–2.0 倍速；开源阅读：speechRate = (ttsSpeechRate + 5) / 10。
+            AppConfig.ttsSpeechRate = (kotlin.math.round(it * 10.0).toInt() - 5).coerceAtLeast(0)
+        }
+        call.argument<String>("ttsEngine")?.takeIf { it.isNotBlank() }?.let {
+            AppConfig.ttsEngine = it
+        }
+    }
+
+    /**
+     * v3.13：读开源阅读里这本书的累计阅读时长（毫秒）。
+     *
+     * 存的表是开源阅读自己的 `readRecord`（主键：设备 + 书名 + 作者）。
+     * 返回 `{readTimeMs, lastRead, bookName, author}`；查不到返回 null。
+     */
+    fun getReadTime(call: MethodCall): Map<String, Any?>? {
+        val bookUrl = call.argument<String>("bookUrl") ?: return null
+        val book = appDb.bookDao.getBook(bookUrl) ?: return null
+        val record = appDb.readRecordDao.getRecord(AppConst.androidId, book.name, book.author)
+            ?: return null
+        return mapOf(
+            "readTimeMs" to record.readTime,
+            "lastRead" to record.lastRead,
+            "bookName" to book.name,
+            "author" to book.author,
+        )
+    }
+
+    /** v3.13：读开源阅读当前选的字体（全局 `ReadBookConfig.textFont` 的绝对路径，空串 = 系统默认）。 */
+    fun getFont(): Map<String, Any?> {
+        val path = ReadBookConfig.textFont
+        return mapOf(
+            "path" to path,
+            "exists" to (path.isNotBlank() && File(path).exists()),
+        )
+    }
+
+    /** v3.13：开源阅读有没有开「手动净化规则」（开了会盖掉 App 的替换设置）。 */
+    fun getReplaceMode(): Boolean = AppConfig.manualReplaceRule
 
     /**
      * 把 App「文字替换」规则同步进开源阅读规则表（v3.12 AC1）。

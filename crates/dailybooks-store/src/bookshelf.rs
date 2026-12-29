@@ -1083,6 +1083,81 @@ fn session_words(percent_start: f64, percent_end: f64, word_count: i64) -> i64 {
     ((end - start).max(0.0) * word_count as f64).round() as i64
 }
 
+/// 把开源阅读（Legado）某个书的累计阅读时长增量并入 `reading_sessions`（v3.13）。
+///
+/// `book_key` = 开源阅读的书名 + `\0` + 作者（Legado 的 `readRecord` 主键口径，删书架行再重导也不重复计）。
+/// `read_time_ms` 是 Legado 侧的累计毫秒（单调只增）。规则：
+/// - 第一次同步（无基线）：把历史累计全算进来——历史部分记到一条「很久以前」的会话（只进总时长，
+///   不算今天/连续），今天读的那部分记到今天（`started_at >= 今天零点`）。
+/// - 之后每次同步：只加 `read_time_ms - baseline_ms` 的增量，按「今天 / 今天之前」拆成至多两条会话。
+/// - `read_time_ms < baseline_ms`（Legado 库被重建/升级归零）：基线重置为当前值，不产生负增量。
+/// - 同步后基线恒等于本次 `read_time_ms`，因此 `privacy.clear_history` 删掉会话后旧时长不会复活。
+pub fn sync_legado_read(
+    conn: &Connection,
+    book_key: &str,
+    book_id: i64,
+    read_time_ms: i64,
+    last_read_ms: i64,
+) -> StoreResult<i64> {
+    if book_key.trim().is_empty() {
+        return Err(StoreError::Invalid("缺少开源阅读的书标识".to_string()));
+    }
+    let read_time_ms = read_time_ms.max(0);
+    let now = now_secs();
+    let today_start = local_day_start_secs();
+    let since_midnight_ms = ((now - today_start).max(0.0) * 1000.0).round() as i64;
+
+    let baseline: Option<i64> = conn
+        .query_row(
+            "SELECT baseline_ms FROM legado_reading WHERE book_key = ?1",
+            [book_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let base = baseline.unwrap_or(0);
+    let contribution_ms = (read_time_ms - base).max(0);
+
+    let mut added_secs: i64 = 0;
+    if contribution_ms > 0 {
+        let today_ms = contribution_ms.min(since_midnight_ms);
+        let past_ms = contribution_ms - today_ms;
+        let book_id = if book_id > 0 { book_id } else { 0 };
+        // 「很久以前」的固定时间：只计入总时长，不影响今天 / 连续天数。
+        const LONG_AGO: f64 = 946_684_800.0; // 2000-01-01
+        if past_ms > 0 {
+            let secs = ((past_ms as f64) / 1000.0).round() as i64;
+            if secs > 0 {
+                conn.execute(
+                    "INSERT INTO reading_sessions(book_id, started_at, ended_at, seconds, chapter_start, \
+                     chapter_end, percent_start, percent_end, words) VALUES(?1, ?2, ?3, ?4, 0, 0, 0, 0, 0)",
+                    params![book_id, LONG_AGO, LONG_AGO + 1.0, secs],
+                )?;
+                added_secs += secs;
+            }
+        }
+        if today_ms > 0 {
+            let secs = ((today_ms as f64) / 1000.0).round() as i64;
+            if secs > 0 {
+                let started_at = (now - secs as f64).max(today_start);
+                conn.execute(
+                    "INSERT INTO reading_sessions(book_id, started_at, ended_at, seconds, chapter_start, \
+                     chapter_end, percent_start, percent_end, words) VALUES(?1, ?2, ?3, ?4, 0, 0, 0, 0, 0)",
+                    params![book_id, started_at, now, secs],
+                )?;
+                added_secs += secs;
+            }
+        }
+    }
+    conn.execute(
+        "INSERT INTO legado_reading(book_key, baseline_ms, last_read_ms, updated_at) \
+         VALUES(?1, ?2, ?3, ?4) \
+         ON CONFLICT(book_key) DO UPDATE SET baseline_ms = excluded.baseline_ms, \
+         last_read_ms = excluded.last_read_ms, updated_at = excluded.updated_at",
+        params![book_key, read_time_ms, last_read_ms.max(0), now],
+    )?;
+    Ok(added_secs)
+}
+
 fn local_day_start_secs() -> f64 {
     let today = Local::now().date_naive();
     let naive = today.and_hms_opt(0, 0, 0).expect("零点合法");
@@ -1720,5 +1795,91 @@ mod tests {
         let only = fill_price(&conn, Some(a), 10, |t| panic!("不应再查价：{t}")).unwrap();
         assert_eq!(only.updated, 0);
         assert_eq!(only.skipped, 1, "已有价格应跳过：{only:?}");
+    }
+
+    // ------------------------------------------------------------------ v3.13 开源阅读时长并入
+
+    #[test]
+    fn legado_sync_is_idempotent_and_adds_only_delta() {
+        let conn = crate::in_memory().unwrap();
+        let key = "书A\0作者A";
+        let first = sync_legado_read(&conn, key, 0, 100_000, 0).unwrap();
+        assert_eq!(first, 100);
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 100);
+        // 同一累计值再同步一次：不重复计。
+        assert_eq!(sync_legado_read(&conn, key, 0, 100_000, 0).unwrap(), 0);
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 100);
+        // 增量 50 秒。
+        assert_eq!(sync_legado_read(&conn, key, 0, 150_000, 0).unwrap(), 50);
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 150);
+    }
+
+    #[test]
+    fn legado_sync_resets_baseline_when_read_time_shrinks() {
+        let conn = crate::in_memory().unwrap();
+        let key = "书B\0作者B";
+        sync_legado_read(&conn, key, 0, 100_000, 0).unwrap();
+        // 开源阅读库被重建：累计时长掉回 50 秒。基线重置、不产生负增量。
+        assert_eq!(sync_legado_read(&conn, key, 0, 50_000, 0).unwrap(), 0);
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 100);
+        // 之后从 50 秒涨到 60 秒：只加 10 秒。
+        assert_eq!(sync_legado_read(&conn, key, 0, 60_000, 0).unwrap(), 10);
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 110);
+    }
+
+    #[test]
+    fn legado_sync_does_not_readd_after_clear_history() {
+        let conn = crate::in_memory().unwrap();
+        let key = "书C\0作者C";
+        sync_legado_read(&conn, key, 0, 100_000, 0).unwrap();
+        conn.execute("DELETE FROM reading_sessions", []).unwrap();
+        // 清空阅读生涯后，同样的累计值同步不会再加回来。
+        assert_eq!(sync_legado_read(&conn, key, 0, 100_000, 0).unwrap(), 0);
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 0);
+        // 清空后的新增才计入。
+        assert_eq!(sync_legado_read(&conn, key, 0, 120_000, 0).unwrap(), 20);
+    }
+
+    #[test]
+    fn legado_sync_first_time_counts_history_in_total_not_in_streak() {
+        let conn = crate::in_memory().unwrap();
+        let key = "书D\0作者D";
+        sync_legado_read(&conn, key, 0, 259_200_000, 0).unwrap(); // 3 天
+        let total: i64 = conn
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 259_200);
+        // 历史部分记在很久以前（2000 年），不参与连续天数；今天的部分不超过「今天零点到现在」。
+        let today_start = local_day_start_secs();
+        let long_ago: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reading_sessions WHERE started_at < ?1",
+                [today_start - 1.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(long_ago, 1);
+        let stats = reading_stats(&conn).unwrap();
+        let since_midnight = (now_secs() - today_start).ceil() as i64;
+        assert!(stats.today_seconds <= since_midnight + 1, "today={} since={}", stats.today_seconds, since_midnight);
+        assert_eq!(stats.total_seconds, 259_200);
     }
 }

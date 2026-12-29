@@ -198,19 +198,55 @@ class ReplaceRuleStore {
     for (final ReplaceRule rule in rules) {
       if (!rule.enabled || !(rule.scopeContent || rule.scopeTitle)) continue;
       final String scope = rule.scope.trim();
-      if (scope.isNotEmpty &&
-          !(bookKey.contains(scope) || title.contains(scope))) {
+      if (scope.isNotEmpty && !_scopeMatches(scope, bookKey, title)) {
         continue;
       }
       final String exclude = rule.excludeScope.trim();
-      if (exclude.isNotEmpty &&
-          (bookKey.contains(exclude) || title.contains(exclude))) {
+      if (exclude.isNotEmpty && _scopeMatches(exclude, bookKey, title)) {
         continue;
       }
       result.add(rule);
     }
     result.sort((ReplaceRule a, ReplaceRule b) => a.order.compareTo(b.order));
     return result;
+  }
+
+  /// v3.13 AC2：作用范围 / 排除范围是否命中这本书。
+  ///
+  /// 除了原有的「包含」匹配，还把两边都归一化成「最后一个路径段、去掉导入临时前缀
+  /// `import_<数字>_`、去掉扩展名」再比较——这样：
+  /// - 作用范围填书名（`三体`）→ 命中；
+  /// - 填导入时的临时路径（`.../import_1730000_三体.txt`）→ 书重导入换了时间戳也命中；
+  /// - 填开源阅读的拷贝路径（`.../legado/三体.txt`）→ 命中。
+  static bool _scopeMatches(String scope, String bookKey, String title) {
+    if (bookKey.contains(scope) || title.contains(scope)) return true;
+    final String s = _normScopeName(scope);
+    if (s.isEmpty) return false;
+    final String k = _normScopeName(bookKey);
+    final String t = _normScopeName(title);
+    return _nameMatches(s, k) || _nameMatches(s, t);
+  }
+
+  /// 取最后一个路径段，去掉 `import_<数字>_` 前缀。
+  static String _normScopeName(String raw) {
+    final String segment = raw.replaceAll('\\', '/').split('/').last.trim();
+    return segment.replaceFirst(RegExp(r'^import_\d+_'), '');
+  }
+
+  /// 两边按「带扩展名 / 不带扩展名」互相比较；只在归一化名非空时用。
+  static bool _nameMatches(String scopeName, String candidate) {
+    if (candidate.isEmpty) return false;
+    if (candidate == scopeName) return true;
+    final String sBase = _stripExt(scopeName);
+    final String cBase = _stripExt(candidate);
+    return (sBase.isNotEmpty && sBase == candidate) ||
+        (cBase.isNotEmpty && cBase == scopeName) ||
+        (sBase.isNotEmpty && cBase.isNotEmpty && sBase == cBase);
+  }
+
+  static String _stripExt(String name) {
+    final int dot = name.lastIndexOf('.');
+    return dot > 0 ? name.substring(0, dot) : name;
   }
 
   String encodeJson() => jsonEncode(toJson());

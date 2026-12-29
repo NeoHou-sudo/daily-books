@@ -972,6 +972,8 @@ class ReadBookActivity : BaseReadBookActivity(),
         backupJob?.cancel()
         binding.readView.updateScrollReadPosition()
         scrolledBook = null
+        // v3.13：退出阅读页时把还没落库的这段阅读时长补记上（原来只在翻页/换书时记，直接退出会丢）。
+        ReadBook.upReadTime()
         ReadBook.saveRead()
         ReadBook.cancelPreDownloadTask()
         unregisterReceiver(timeBatteryReceiver)

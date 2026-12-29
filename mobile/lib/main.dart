@@ -7,6 +7,7 @@ import 'core/engine.dart';
 import 'core/store.dart';
 import 'data/bundle_migrator.dart';
 import 'local/local_client.dart';
+import 'reader/reader_settings_sheet.dart' show loadSavedCustomFonts, syncFontFromLegado;
 import 'rust/native_bridge.dart';
 import 'screens/home_shell.dart';
 import 'theme/app_prefs.dart';
@@ -43,6 +44,15 @@ Future<void> main() async {
     } catch (_) {
       // 迁移失败时保留旧数据与旧引擎，下次启动可重试。
     }
+  }
+
+  // v3.13 AC6：启动时把上次导入的自定义字体重新注册（原来这个函数从没被调用，重启后会回退默认字体）。
+  // v3.13 AC7：顺便把开源阅读里选的字体同步到 App（App 自己没选自定义字体时才采纳）。
+  try {
+    await loadSavedCustomFonts();
+    await syncFontFromLegado();
+  } catch (_) {
+    // 字体恢复失败不影响启动。
   }
 
   // 书库标签 / 书单优先读 Rust 引擎；引擎不可用时 LocalClient 自动回退本机引擎。

@@ -17,6 +17,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'reader_theme.dart';
+import 'legado_channel.dart';
 
 class ReaderSettingsSheetResult {
   const ReaderSettingsSheetResult({required this.config});
@@ -919,6 +920,55 @@ Future<void> loadSavedCustomFonts() async {
       // 单个文件坏掉不影响其它字体。
     }
     registerCustomFont(family, path: path);
+  }
+}
+
+/// v3.13 AC7 反向：把开源阅读里当前选的字体拿到 App 来用。
+///
+/// - 开源阅读用的是字体文件路径（`ReadBookConfig.textFont`）；复制进 App 的 `fonts/` 目录，
+///   用 `FontLoader` 注册并写进导入字体记录；
+/// - 只有 App 自己**没有**选自定义字体时才采纳（用户在 App 里选过自定义字体就以 App 为准）；
+/// - 采纳后把 `reader_font_id` 设为该字体，自带阅读器下次打开就用它。
+/// - 系统默认（空路径）/ 文件不存在 / 非 Android → 什么都不做。
+Future<void> syncFontFromLegado() async {
+  try {
+    final Map<String, Object>? font = await const LegadoBridge().getFont();
+    if (font == null || font['exists'] != true) return;
+    final String sourcePath = '${font['path'] ?? ''}'.trim();
+    if (sourcePath.isEmpty) return;
+    final File source = File(sourcePath);
+    if (!await source.exists()) return;
+
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    final String currentId = prefs.getString(ReaderPrefsKeys.kFontId) ?? '';
+    final String baseName = source.path.split(Platform.pathSeparator).last;
+    final String family = _fontFamilyName(baseName);
+    if (family.isEmpty) return;
+    if (currentId.startsWith('custom:') && currentId != 'custom:$family') return;
+
+    final Directory support = await getApplicationSupportDirectory();
+    final Directory fontsDir = Directory('${support.path}/fonts');
+    if (!await fontsDir.exists()) await fontsDir.create(recursive: true);
+    final String targetPath = '${fontsDir.path}/$family.ttf';
+    final File target = File(targetPath);
+    if (!await target.exists() || await target.length() != await source.length()) {
+      await source.copy(targetPath);
+    }
+    final bool already = customFontPaths.containsKey('custom:$family');
+    if (!already) {
+      try {
+        await _loadFontFamily(family, await target.readAsBytes());
+      } catch (_) {
+        // 解析失败也先登记路径：下次重启由 loadSavedCustomFonts 重试加载。
+      }
+      registerCustomFont(family, path: targetPath);
+      await _persistCustomFonts();
+    }
+    if (currentId != 'custom:$family') {
+      await prefs.setString(ReaderPrefsKeys.kFontId, 'custom:$family');
+    }
+  } catch (_) {
+    // 拿不到开源阅读的字体（非 Android / 通道不可用）不影响启动。
   }
 }
 

@@ -169,6 +169,14 @@ CREATE TABLE IF NOT EXISTS reading_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_book ON reading_sessions(book_id);
 
+-- v3.13：开源阅读（Legado）阅读时长的同步基线（book_key = 开源阅读书名 + 作者）。
+CREATE TABLE IF NOT EXISTS legado_reading (
+    book_key     TEXT PRIMARY KEY,
+    baseline_ms  INTEGER NOT NULL DEFAULT 0,
+    last_read_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at   REAL NOT NULL DEFAULT 0
+);
+
 -- ------------------------------------------------------------------ v3: 书源
 CREATE TABLE IF NOT EXISTS book_sources (
     id         TEXT PRIMARY KEY,
@@ -316,6 +324,12 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             rating     REAL NOT NULL DEFAULT 0,
             votes      INTEGER NOT NULL DEFAULT 0,
             fetched_at REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS legado_reading (
+            book_key     TEXT PRIMARY KEY,
+            baseline_ms  INTEGER NOT NULL DEFAULT 0,
+            last_read_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at   REAL NOT NULL DEFAULT 0
         );",
     )?;
     ensure_column(

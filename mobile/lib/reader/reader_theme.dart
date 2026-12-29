@@ -872,13 +872,28 @@ double _doubleOf(Object? raw, double fallback) {
 
 /// 书内搜索的一个命中结果。
 class BookSearchHit {
-  const BookSearchHit({required this.offset, required this.snippet});
+  const BookSearchHit({
+    required this.offset,
+    required this.snippet,
+    this.page = 0,
+    this.href = '',
+    this.chapter = -1,
+  });
 
   /// 关键词在正文里的字符偏移。
   final int offset;
 
   /// 命中位置前后各 20 字左右的片段（已压缩空白）。
   final String snippet;
+
+  /// v3.13 整本搜索：命中的页（PDF，从 1 开始；0 = 不知道 / 不适用）。
+  final int page;
+
+  /// v3.13 整本搜索：命中的章节地址（EPUB 的 href；空 = 不适用）。
+  final String href;
+
+  /// v3.13 整本搜索：命中的章节序号（在线书 / EPUB 的章节下标；-1 = 不适用）。
+  final int chapter;
 }
 
 /// 书内搜索的结果上限。

@@ -21,6 +21,7 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "bookshelf.progress.get" => bookshelf_progress_get(svc, params),
         "bookshelf.session.start" => bookshelf_session_start(svc, params),
         "bookshelf.session.end" => bookshelf_session_end(svc, params),
+        "legado.sync_read_time" => legado_sync_read_time(svc, params),
         "bookshelf.import_local" => bookshelf_import_local(svc, params),
         "bookshelf.fill_price" => bookshelf_fill_price(svc, params),
         "books.rate" => books_rate(svc, params),
@@ -328,6 +329,17 @@ fn bookshelf_session_end(svc: &AppService, params: &Value) -> Result<Value, Stri
     let seconds = get_i64_or(params, "seconds", 0)?;
     store::end_session(&conn, session_id, chapter, seconds).map_err(|e| e.to_string())?;
     Ok(json!({"ok": true}))
+}
+
+fn legado_sync_read_time(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let conn = svc.conn()?;
+    let book_key = require_str(params, "book_key", "缺少 book_key")?;
+    let read_time_ms = get_i64_or(params, "read_time_ms", 0)?;
+    let book_id = get_i64_or(params, "book_id", 0)?;
+    let last_read_ms = get_i64_or(params, "last_read_ms", 0)?;
+    let added = store::sync_legado_read(&conn, &book_key, book_id, read_time_ms, last_read_ms)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "added_seconds": added}))
 }
 
 fn bookshelf_import_local(svc: &AppService, params: &Value) -> Result<Value, String> {

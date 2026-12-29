@@ -107,13 +107,32 @@ class ReaderLocation {
 
 /// 书内搜索的一个命中位置。
 class ReaderSearchHit {
-  const ReaderSearchHit({required this.index, required this.snippet});
+  const ReaderSearchHit({
+    required this.index,
+    required this.snippet,
+    this.page = 0,
+    this.href = '',
+    this.chapter = -1,
+    this.chapterTitle = '',
+  });
 
   /// 关键词命中的字符偏移（EPUB 是章节内偏移，PDF 是页内偏移）。
   final int index;
 
   /// 命中位置前后各 20 字左右的片段（已去掉多余空白）。
   final String snippet;
+
+  /// v3.13 整本搜索：命中所处的页（PDF，从 1 开始；0 = 不知道）。
+  final int page;
+
+  /// v3.13 整本搜索：命中所处的章节地址（EPUB 的 href）。
+  final String href;
+
+  /// v3.13 整本搜索：命中所处的章节序号（EPUB 的 spine 下标；-1 = 不知道）。
+  final int chapter;
+
+  /// v3.13 整本搜索：该节自己的标题（EPUB 取节内第一个 h1/h2/h3，没有就空串）。
+  final String chapterTitle;
 }
 
 /// WebView 在安卓上把字符串结果按 JSON 编码返回（带首尾引号），这里统一拆开。
@@ -155,7 +174,20 @@ List<ReaderSearchHit> parseSearchHits(String raw) {
             : (indexRaw is String ? (int.tryParse(indexRaw) ?? -1) : -1));
     final String snippet = '${item['snippet'] ?? ''}'.trim();
     if (snippet.isEmpty) continue;
-    out.add(ReaderSearchHit(index: index, snippet: snippet));
+    final Object? pageRaw = item['page'];
+    final int page = pageRaw is num ? pageRaw.toInt() : 0;
+    final String href = '${item['href'] ?? ''}'.trim();
+    final Object? chapterRaw = item['chapter'];
+    final int chapter = chapterRaw is num ? chapterRaw.toInt() : -1;
+    final String chapterTitle = '${item['title'] ?? ''}'.trim();
+    out.add(ReaderSearchHit(
+      index: index,
+      snippet: snippet,
+      page: page,
+      href: href,
+      chapter: chapter,
+      chapterTitle: chapterTitle,
+    ));
   }
   return out;
 }
@@ -524,6 +556,11 @@ class EpubReaderViewState extends State<EpubReaderView> {
     await _runJs('window.Reader && window.Reader.goTo && window.Reader.goTo(${jsonEncode(cfi)})');
   }
 
+  /// v3.13：按书脊序号跳到某一节开头（全本搜索命中跳转用；epub.js 的 display 接受数字序号）。
+  Future<void> goToChapter(int spineIndex) async {
+    await _runJs('window.Reader && window.Reader.goTo && window.Reader.goTo(${jsonEncode(spineIndex)})');
+  }
+
   /// 动态调整 EPUB 排版（字号 / 行距 + 字体族 / 页边距 / 段距 / 对齐 / 首行缩进 / 字重），
   /// 设置变更时即时调用，**不重建整个 WebView**。
   Future<void> setTypography(EpubTypography typography) async {
@@ -586,6 +623,28 @@ class EpubReaderViewState extends State<EpubReaderView> {
     } catch (_) {
       return const <ReaderSearchHit>[];
     }
+  }
+
+  /// v3.13：整本搜索（逐个章节取文搜，最多 60 条）。结果异步写进 `window.__epubSearchAllResult`，这里轮询读取。
+  Future<List<ReaderSearchHit>> searchAll(String keyword) async {
+    final WebViewController? web = _controller;
+    if (web == null) return const <ReaderSearchHit>[];
+    try {
+      await web.runJavaScript('window.__epubSearchAllResult = null');
+      await web.runJavaScript(
+        'window.Reader && window.Reader.searchAll ? '
+        'window.Reader.searchAll(${jsonEncode(keyword)}) : (window.__epubSearchAllResult = "[]")',
+      );
+      for (int i = 0; i < 60; i++) {
+        final Object? raw = await web.runJavaScriptReturningResult('window.__epubSearchAllResult');
+        if (raw is String) {
+          final String text = unwrapJsStringResult(raw);
+          if (text.startsWith('[')) return parseSearchHits(text);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {}
+    return const <ReaderSearchHit>[];
   }
 
   Future<void> _runJs(String script) async {
@@ -1244,6 +1303,59 @@ const String _epubTemplate = r'''<!DOCTYPE html>
             }
           } catch (e) {}
           return out;
+        },
+        // v3.13：整本搜索（逐个 spine 章节取文搜，最多 60 条；结果异步写进 window.__epubSearchAllResult）。
+        searchAll: function (keyword) {
+          window.__epubSearchAllResult = null;
+          try {
+            if (!book || !book.spine || !book.spine.spineItems || !keyword) {
+              window.__epubSearchAllResult = '[]';
+              return;
+            }
+            var items = book.spine.spineItems;
+            var needle = String(keyword).toLowerCase();
+            var out = [];
+            var idx = 0;
+            function finish() { window.__epubSearchAllResult = JSON.stringify(out); }
+            function next() {
+              if (idx >= items.length || out.length >= 60) { finish(); return; }
+              var item = items[idx];
+              var chapterNo = idx;
+              idx++;
+              Promise.resolve()
+                .then(function () { return book.load(item.href); })
+                .then(function (doc) {
+                  var body = (doc && (doc.body || doc.documentElement)) || null;
+                  var text = body ? String(body.textContent || '') : (typeof doc === 'string' ? doc : '');
+                  text = text.replace(/\s+/g, ' ');
+                  var lower = text.toLowerCase();
+                  // v3.13：取这一节自己的标题（页面上显示的那行「第 N 节 / 第 N 章」），命中列表用它替代书脊序号。
+                  var title = '';
+                  try {
+                    var h = doc && doc.querySelector ? doc.querySelector('h1,h2,h3,h4') : null;
+                    if (h) title = String(h.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 20);
+                  } catch (e) {}
+                  var from = 0;
+                  while (out.length < 60) {
+                    var pos = lower.indexOf(needle, from);
+                    if (pos < 0) break;
+                    var begin = Math.max(0, pos - 20);
+                    var end = Math.min(text.length, pos + needle.length + 20);
+                    out.push({
+                      index: pos,
+                      snippet: (begin > 0 ? '…' : '') + text.substring(begin, end) + (end < text.length ? '…' : ''),
+                      href: item.href,
+                      chapter: chapterNo,
+                      title: title
+                    });
+                    from = pos + Math.max(1, needle.length);
+                  }
+                })
+                .catch(function () {})
+                .then(next);
+            }
+            next();
+          } catch (e) { window.__epubSearchAllResult = '[]'; }
         }
       };
       // 页面准备好之前就下发的规则（setReplaceRules 早于 ready）：这里补发。
@@ -1453,6 +1565,28 @@ class PdfReaderViewState extends State<PdfReaderView> {
       for (final BookSearchHit hit in hits)
         ReaderSearchHit(index: hit.offset, snippet: hit.snippet),
     ];
+  }
+
+  /// v3.13：整本搜索（逐页取文本搜，最多 60 条）。结果异步写进 `window.__pdfSearchAllResult`，这里轮询读取。
+  Future<List<ReaderSearchHit>> searchAll(String keyword) async {
+    final WebViewController? web = _controller;
+    if (web == null) return const <ReaderSearchHit>[];
+    try {
+      await web.runJavaScript('window.__pdfSearchAllResult = null');
+      await web.runJavaScript(
+        'window.Reader && window.Reader.searchAll ? '
+        'window.Reader.searchAll(${jsonEncode(keyword)}) : (window.__pdfSearchAllResult = "[]")',
+      );
+      for (int i = 0; i < 120; i++) {
+        final Object? raw = await web.runJavaScriptReturningResult('window.__pdfSearchAllResult');
+        if (raw is String) {
+          final String text = unwrapJsStringResult(raw);
+          if (text.startsWith('[')) return parseSearchHits(text);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {}
+    return const <ReaderSearchHit>[];
   }
 
   Future<void> _runJs(String script) async {
@@ -2189,6 +2323,50 @@ window.onunhandledrejection = function (ev) {
         window.__pdfSearchResult = '[]';
       });
       return [];
+    },
+    // v3.13：整本搜索（逐页取文本搜，最多 60 条；结果异步写进 window.__pdfSearchAllResult）。
+    searchAll: function (keyword) {
+      window.__pdfSearchAllResult = null;
+      try {
+        if (!pdf || !keyword) { window.__pdfSearchAllResult = '[]'; return; }
+        var needle = String(keyword).toLowerCase();
+        var out = [];
+        var total = pdf.numPages || 0;
+        var p = 1;
+        function next() {
+          if (p > total || out.length >= 60) {
+            window.__pdfSearchAllResult = JSON.stringify(out);
+            return;
+          }
+          var pageNo = p;
+          p++;
+          pdf.getPage(pageNo).then(function (page) {
+            return page.getTextContent();
+          }).then(function (content) {
+            var parts = [];
+            for (var i = 0; i < (content.items || []).length; i++) {
+              var it = content.items[i];
+              if (it && typeof it.str === 'string') parts.push(it.str);
+            }
+            var text = parts.join(' ').replace(/\s+/g, ' ');
+            var lower = text.toLowerCase();
+            var from = 0;
+            while (out.length < 60) {
+              var pos = lower.indexOf(needle, from);
+              if (pos < 0) break;
+              var begin = Math.max(0, pos - 20);
+              var end = Math.min(text.length, pos + needle.length + 20);
+              out.push({
+                index: pos,
+                snippet: (begin > 0 ? '…' : '') + text.substring(begin, end) + (end < text.length ? '…' : ''),
+                page: pageNo
+              });
+              from = pos + Math.max(1, needle.length);
+            }
+          }).catch(function () {}).then(next);
+        }
+        next();
+      } catch (e) { window.__pdfSearchAllResult = '[]'; }
     }
   };
 

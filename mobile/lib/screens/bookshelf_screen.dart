@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../reader/legado_channel.dart';
 import '../reader/ocr_channel.dart';
 import '../reader/replace_rules.dart';
+import '../reader/reader_theme.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_prefs.dart';
 import '../theme/app_theme.dart';
@@ -662,6 +663,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     }
     if (!mounted) return;
     await _loadItems();
+    await _loadLifetime();
   }
 
   /// 下载队列的匹配键：「书名|作者」（都转小写、去首尾空格）。
@@ -777,24 +779,15 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
       // 先挂上「等它回来」：开源阅读读完、按返回后 App 回到前台才同步进度（AC6）。
       final Completer<void> returned = Completer<void>();
       _legadoReturn = returned;
-      // v3.12 AC1：把「文字替换」里适用于这本书的规则一起带过去。
-      // 与自带阅读器 `_replaceBookKey`（reader_screen.dart）同一口径：本地书用文件路径。
-      final List<ReplaceRule> rulesForThisBook = ReplaceRuleStore.load(
-        await SharedPreferences.getInstance(),
-      ).rulesForBook(bookKey: filePath, title: _textOf(entry['title']));
-      final List<Map<String, dynamic>> replaceRules = <Map<String, dynamic>>[
-        for (final ReplaceRule rule in rulesForThisBook)
-          <String, dynamic>{
-            'name': rule.name,
-            'pattern': rule.pattern,
-            'replacement': rule.replacement,
-            'isRegex': rule.isRegex,
-            'scopeTitle': rule.scopeTitle,
-            'scopeContent': rule.scopeContent,
-            'enabled': rule.enabled,
-            'order': rule.order,
-          },
-      ];
+      // v3.12 AC1 / v3.13：把适用于这本书的替换规则、App 的阅读设置一起带过去。
+      final List<Map<String, dynamic>> replaceRules =
+          await _replaceRulesFor(filePath, _textOf(entry['title']));
+      // v3.13 AC3：PDF 在开源阅读里是逐页图片，页面文字没有东西可替换，先讲清楚（每次启动第一次打开 PDF 时提示）。
+      if (format == 'pdf' && replaceRules.isNotEmpty && !_pdfReplaceHintShown && mounted) {
+        _pdfReplaceHintShown = true;
+        await _showLegadoNotice('PDF 页面是图片，文字替换只作用于听书/搜索文本，页面文字不会变。');
+      }
+      await _warnIfManualReplaceMode();
       final String? error = await legado.openBook(
         path: target.path,
         fileName: fileName,
@@ -802,6 +795,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         author: _textOf(entry['author']),
         progressPercent: _doubleOf(entry['progress']),
         replaceRules: replaceRules,
+        readerConfig: await _legadoReaderConfig(),
       );
       if (error != null) {
         _legadoReturn = null;
@@ -813,6 +807,10 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
       await returned.future.timeout(const Duration(hours: 3), onTimeout: () {});
       _legadoReturn = null;
       await _syncLegadoProgress(entry, target.path);
+      // v3.13 AC8：开源阅读里读的时长并进阅读生涯（累计 / 今日 / 连续天数），并刷新顶部卡片。
+      await _syncLegadoReadTime(entry, target.path);
+      // v3.13 AC10：第一次读完回到书架时提示一次「书内搜索在哪」（在阅读页里弹会被阅读页盖住）。
+      await _maybeShowSearchHint();
       return true;
     } catch (e) {
       _legadoReturn = null;
@@ -923,21 +921,42 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
       _showSnack(error);
       return;
     }
-    await _openOcrWithLegado(entry, txtPath!);
+    final bool opened = await _openOcrWithLegado(entry, txtPath!);
+    if (!opened && mounted) {
+      // 关掉了「本地书用开源阅读阅读」：OCR 结果用自带阅读器打开（文件已是 TXT）。
+      final Map<String, dynamic> entryForReader = <String, dynamic>{
+        ...entry,
+        'file_path': txtPath,
+        'format': 'txt',
+      };
+      final NativeBridge? bridge = _bridge;
+      if (bridge != null) {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (BuildContext context) => ReaderScreen(bridge: bridge, book: entryForReader),
+          ),
+        );
+      }
+    }
     await _loadItems();
+    await _loadLifetime();
   }
 
   /// 用开源阅读打开 OCR 识别出的 TXT（它就是「重排」后的书），
-  /// 返回后用 txt 路径读进度写回书架（AC6 同款模式）。
-  Future<void> _openOcrWithLegado(
+  /// 返回后用 txt 路径读进度 / 时长写回书架。
+  ///
+  /// v3.13 AC1：补传替换规则（之前漏传会导致开源阅读把 `group=每日书单` 的规则全部删光），
+  /// 并且尊重「本地书用开源阅读阅读」开关——关掉时返回 false，由调用方回退自带阅读器。
+  Future<bool> _openOcrWithLegado(
     Map<String, dynamic> entry,
     String txtPath,
   ) async {
+    if (!await _shouldUseLegado('txt', txtPath)) return false;
     try {
       final File txt = File(txtPath);
       if (!txt.existsSync()) {
         _showSnack('OCR 结果文件不存在：$txtPath');
-        return;
+        return false;
       }
       final String originalName = _textOf(entry['file_path'])
           .split(Platform.pathSeparator)
@@ -946,27 +965,174 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
       // 先挂上「等它回来」：读完、按返回、App 回到前台才同步进度。
       final Completer<void> returned = Completer<void>();
       _legadoReturn = returned;
+      await _warnIfManualReplaceMode();
       final String? error = await legado.openBook(
         path: txtPath,
         // 后缀决定开源阅读的解析器：`<原名>.txt` 的最后一个后缀是 .txt → TXT 解析。
         fileName: '$originalName.txt',
         title: _textOf(entry['title']),
         author: _textOf(entry['author']),
+        replaceRules: await _replaceRulesFor(txtPath, _textOf(entry['title'])),
+        readerConfig: await _legadoReaderConfig(),
       );
       if (error != null) {
         _legadoReturn = null;
         _showSnack('开源阅读打不开识别结果：$error');
-        return;
+        return false;
       }
       await returned.future.timeout(const Duration(hours: 3), onTimeout: () {});
       _legadoReturn = null;
       // 注意：bookUrl 必须是 txt 路径（不是 pdf 路径）。
       await _syncLegadoProgress(entry, txtPath);
+      await _syncLegadoReadTime(entry, txtPath);
+      await _maybeShowSearchHint();
+      return true;
     } catch (e) {
       _legadoReturn = null;
       debugPrint('OCR 重排后打开失败：$e');
       if (mounted) _showSnack('OCR 重排后打开失败：$e');
+      return false;
     }
+  }
+
+  /// 算「适用于这本书」的替换规则（v3.13：主入口和 OCR 入口共用一份口径）。
+  Future<List<Map<String, dynamic>>> _replaceRulesFor(
+    String filePath,
+    String title,
+  ) async {
+    final List<ReplaceRule> rulesForThisBook = ReplaceRuleStore.load(
+      await SharedPreferences.getInstance(),
+    ).rulesForBook(bookKey: filePath, title: title);
+    return <Map<String, dynamic>>[
+      for (final ReplaceRule rule in rulesForThisBook)
+        <String, dynamic>{
+          'name': rule.name,
+          'pattern': rule.pattern,
+          'replacement': rule.replacement,
+          'isRegex': rule.isRegex,
+          'scopeTitle': rule.scopeTitle,
+          'scopeContent': rule.scopeContent,
+          'enabled': rule.enabled,
+          'order': rule.order,
+        },
+    ];
+  }
+
+  /// App 当前的阅读设置（字号 / 行距 / 翻页 / 主题色 / 听书语速 / 自定义字体路径），
+  /// 打开本地书时同步给开源阅读（v3.13）。取不到的项不传，不覆盖开源阅读自己的设置。
+  Future<Map<String, dynamic>> _legadoReaderConfig() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final ReaderConfig cfg = ReaderConfig.fromPrefs(prefs);
+      final ReaderPalette palette = readerPaletteById(cfg.paletteId);
+      final Map<String, dynamic> config = <String, dynamic>{
+        'textSize': cfg.fontSize,
+        'lineHeight': cfg.lineHeight,
+        'pageTurn': cfg.pageTurn.id,
+        'textColor': cfg.customFg.isNotEmpty ? cfg.customFg : palette.hexForeground,
+        'backgroundColor': cfg.customBg.isNotEmpty ? cfg.customBg : palette.hexBackground,
+      };
+      if (cfg.fontId.startsWith('custom:')) {
+        final String p = customFontPath(cfg.fontId);
+        if (p.isNotEmpty) {
+          config['fontPath'] = p;
+        } else {
+          config['fontFamily'] = 'sans';
+        }
+      } else {
+        // 系统字体族：serif → 开源阅读 systemTypefaces=1，其它都按无衬线（0）。
+        config['fontFamily'] = cfg.fontId == 'serif' ? 'serif' : 'sans';
+      }
+      final NativeBridge? bridge = _bridge;
+      if (bridge != null) {
+        final Map<String, dynamic> res = await bridge.call('settings.get');
+        if (res['ok'] == true && res['settings'] is Map) {
+          final Map<String, dynamic> s = Map<String, dynamic>.from(res['settings'] as Map);
+          final Object? rate = s['tts_rate'];
+          if (rate is num) config['ttsRate'] = rate.toDouble().clamp(0.5, 2.0).toDouble();
+          final String engine = _textOf(s['tts_engine']);
+          if (engine.isNotEmpty) config['ttsEngine'] = engine;
+        }
+      }
+      return config;
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
+  /// v3.13 AC3：每次启动第一次打开带规则的 PDF 时讲解一次（阅读页会盖住书架上的提示，所以用对话框）。
+  bool _pdfReplaceHintShown = false;
+
+  /// v3.13 AC5：开源阅读开了「手动净化规则」时会盖掉 App 的替换设置 → 弹一次提醒（不改用户设置）。
+  bool _manualReplaceHintShown = false;
+
+  Future<void> _showLegadoNotice(String message) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('提示'),
+        content: Text(message),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _warnIfManualReplaceMode() async {
+    if (_manualReplaceHintShown) return;
+    try {
+      final bool manual = await LegadoBridge().getReplaceMode();
+      if (manual && mounted) {
+        _manualReplaceHintShown = true;
+        await _showLegadoNotice('开源阅读里开着「手动净化规则」，它会盖掉 App 的替换设置。请到开源阅读的「替换管理」里把它关掉。');
+      }
+    } catch (_) {}
+  }
+
+  /// v3.13 AC10：第一次用开源阅读打开本地书时，提示一次书内搜索在哪。
+  Future<void> _maybeShowSearchHint() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(_searchHintKey) == true) return;
+      await prefs.setBool(_searchHintKey, true);
+      if (mounted) {
+        _showSnack('书内搜索在阅读页底部放大镜；长按正文选字也有「全文搜索」');
+      }
+    } catch (_) {}
+  }
+
+  static const String _searchHintKey = 'reader_search_hint_shown';
+
+  /// v3.13 AC8：把开源阅读里这本书的累计阅读时长并进阅读生涯（`legado.sync_read_time`）。
+  Future<void> _syncLegadoReadTime(
+    Map<String, dynamic> entry,
+    String bookUrl,
+  ) async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, Object>? t = await LegadoBridge().getReadTime(bookUrl);
+      if (t == null) return;
+      final Object? rawMs = t['readTimeMs'];
+      final int ms = rawMs is num ? rawMs.toInt() : 0;
+      if (ms <= 0) return;
+      final String name = _textOf(t['bookName']);
+      final String author = _textOf(t['author']);
+      final Object? rawLast = t['lastRead'];
+      final int last = rawLast is num ? rawLast.toInt() : 0;
+      final Map<String, dynamic> res = await bridge.call('legado.sync_read_time', <String, dynamic>{
+        'book_key': '$name\u0000$author',
+        'read_time_ms': ms,
+        'last_read_ms': last,
+        'book_id': _intOf(entry['id']),
+      });
+      if (res['ok'] == true && mounted) await _loadLifetime();
+    } catch (_) {}
   }
 
   Future<void> _toggleStar(Map<String, dynamic> entry) async {

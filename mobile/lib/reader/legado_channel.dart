@@ -16,6 +16,8 @@ class LegadoBridge {
   ///
   /// [path] 必须是可读的绝对路径（调用方先把文件拷进 App 私有目录）。
   /// [progressPercent] 是我们书架里已有的 0~1 进度，带过去让开源阅读从对应章节开始。
+  /// [readerConfig] 是 App 的阅读设置（v3.13：`fontPath` / `textSize` / `lineHeight` / `pageTurn` /
+  /// `textColor` / `backgroundColor` / `ttsRate` / `ttsEngine`），只传有值的项。
   /// [replaceRules] 是本机「文字替换」里适用于这本书的规则（v3.12 AC1）；
   /// 非空时随 MethodChannel 一起传给开源阅读（它在 Kotlin 侧写入规则表并打开净化），
   /// 为空时不传、只清掉旧规则（见 Kotlin 侧 `syncReplaceRules`）。
@@ -28,6 +30,7 @@ class LegadoBridge {
     String author = '',
     double progressPercent = 0,
     List<Map<String, dynamic>>? replaceRules,
+    Map<String, dynamic>? readerConfig,
   }) async {
     final Map<String, Object> args = <String, Object>{
       'path': path,
@@ -39,8 +42,37 @@ class LegadoBridge {
     if (replaceRules != null && replaceRules.isNotEmpty) {
       args['replaceRules'] = replaceRules;
     }
+    // v3.13：App 的阅读设置（字号 / 行距 / 翻页 / 主题色 / 听书语速 / 自定义字体路径）一起带过去。
+    if (readerConfig != null) {
+      for (final MapEntry<String, dynamic> e in readerConfig.entries) {
+        if (e.value != null) args[e.key] = e.value as Object;
+      }
+    }
     final dynamic res = await _channel.invokeMethod('openBook', args);
     return res == null ? null : res.toString();
+  }
+
+  /// v3.13：读开源阅读里这本书的累计阅读时长（毫秒）。
+  /// 返回 `{readTimeMs, lastRead, bookName, author}`；查不到返回 null。
+  Future<Map<String, Object>?> getReadTime(String bookUrl) async {
+    final dynamic res = await _channel.invokeMethod('getReadTime', <String, Object>{
+      'bookUrl': bookUrl,
+    });
+    if (res is Map) return Map<String, Object>.from(res);
+    return null;
+  }
+
+  /// v3.13：读开源阅读当前选的字体（`{path, exists}`；空串 = 系统默认）。
+  Future<Map<String, Object>?> getFont() async {
+    final dynamic res = await _channel.invokeMethod('getFont');
+    if (res is Map) return Map<String, Object>.from(res);
+    return null;
+  }
+
+  /// v3.13：开源阅读有没有开「手动净化规则」（开了会盖掉 App 的替换设置）。
+  Future<bool> getReplaceMode() async {
+    final dynamic res = await _channel.invokeMethod('getReplaceMode');
+    return res == true;
   }
 
   /// 读回阅读进度。行不存在时返回 null。
