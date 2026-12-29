@@ -9,7 +9,7 @@ class AboutPage extends StatelessWidget {
 
   /// 版本号：读引擎给的（`app.info` 的 `version`，与设置页同源）；
   /// 引擎不可用时显示兜底版本号。
-  static const String _fallbackVersion = '3.11.0';
+  static const String _fallbackVersion = '3.12.0';
 
   String get _version {
     final String v = '${NativeBridge.instance?.info['version'] ?? ''}'.trim();

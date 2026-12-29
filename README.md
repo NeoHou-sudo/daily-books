@@ -51,6 +51,42 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
 
+## v3.12.0 新增（2026-12-29）：文字替换 / 广告屏蔽对本地书生效 + 书架找书出口 + 下载队列 + 刷新额度 + 注册链接
+
+- **文字替换 / 广告屏蔽真正生效**：用开源阅读打开本地书时，把「我的 → 文字替换」里适用于这本书的规则同步过去，正文里的广告行、乱码符号会被替换掉；
+  总开关关掉后恢复原文；规则可以限定「仅某本书生效」。在阅读页改完规则再回来也会立刻生效。
+- **一键添加广告屏蔽规则**：「文字替换」页的「添加广告屏蔽规则」插入 4 条可编辑、可关闭的正则规则（本章未完 / 天才一秒记住 / 手机用户 / 网址行）。
+- **替换入口看得见**：开源阅读阅读页菜单里有「替换」（Replacement），点进去能看到从 App 同步过去的规则。
+- **后台只有一个「每日书单」**：从书架打开本地书阅读、按 Home，最近任务里只有一张卡片。
+- **书架缺文件的找书出口**：点开「加入了书架但没下载到本地」的书，弹出对话框说明原因，可以「去搜书」（推荐页填好书名直接搜）或「去详情页下载」。
+- **下载队列**：同一时间只下一本，后面的排队；Z-Library 页有「下载队列」面板（进度、排队位置、失败原因、取消）；书架里没下载的书显示「下载中 / 排队第 N / 待下载」；App 重启后排队中的任务自动继续。
+- **下拉刷新同时刷新额度**：推荐页下拉刷新、「换一批」、「刷新本栏」都会刷新 Z-Library 额度。
+- **Z-Library 注册链接**：账号卡旁边「注册新账号」，用系统浏览器打开注册页。
+- **其他小修**：关于页版本读引擎、许可证写 GPL-3.0；「启用听书」开关真正控制听书入口；WebDAV「自动同步」换成「自动同步暂未实现」说明；书籍详情「分组 / 来源」不再空白；书源页空剪贴板给提示。
+
+> 已知限制：本地书用开源阅读阅读时，**听书、阅读生涯时长统计、书内搜索、自定义字体不生效**（这些是 App 自带阅读器的功能）。
+> 替换只在模拟器上用 TXT 测试书验过；真实下载成功、注册链接跳浏览器、真机安装还没验到，明细见下面的验收记录。
+
+验收记录：[v3.11](docs/ship/2026-12-29-v311-evidence/) · [v3.12](docs/ship/2026-12-29-v312-evidence/)
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-29-v312-evidence/shots/02-ad-rules-added.jpg" width="230"><br>「文字替换」页：一键添加 4 条广告屏蔽规则</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v312-evidence/shots/14-reader-master-on-replaced.jpg" width="230"><br>开源阅读打开本地书：正文按规则替换、广告行删掉</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v312-evidence/shots/13-reader-master-off-original.jpg" width="230"><br>总开关关掉后再打开：恢复原文</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-29-v312-evidence/shots/19-reader-replace-entry.jpg" width="230"><br>阅读页菜单里的「替换」能看到同步过去的规则</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v312-evidence/shots/20-recents-single-task.jpg" width="230"><br>最近任务只有一张「每日书单」卡片</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v312-evidence/shots/25-rules-list-final.jpg" width="230"><br>替换规则列表：可限定仅某本书 / 全部书籍</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-29-v311-evidence/shots/04-not-downloaded-dialog.jpg" width="230"><br>书架里没下载的书：去搜书 / 去详情页下载</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v311-evidence/shots/10-queue-sheet.jpg" width="230"><br>下载队列面板：进度、排队、失败原因、取消</td>
+    <td align="center"><img src="docs/ship/2026-12-29-v311-evidence/shots/02-zlib-page.jpg" width="230"><br>Z-Library 页：注册新账号 + 下载队列入口</td>
+  </tr>
+</table>
+
 ## v3.10.0 新增（2026-12-28）：本地书改用开源阅读阅读 + 扫描版 PDF 识别重排 + 评分 + Z-Library 兜底 + 搜推修正
 
 - **本地书用开源阅读（Legado）原生阅读器读**：TXT / EPUB / MOBI / PDF 整包嵌入开源阅读，翻页动画、排版、简繁转换都是原版功能（源码在 `mobile/android/legado/`，GPL-3.0，见 `NOTICE`）。
