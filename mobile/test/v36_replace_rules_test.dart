@@ -328,6 +328,100 @@ void main() {
     });
   });
 
+  group('rulesForBook（v3.12 AC1：同步给开源阅读的书内规则）', () {
+    const String bookKey = '/data/user/0/com.neo.dailybooks/files/legado/测试书.txt';
+    const String title = '测试书';
+
+    test('总开关关掉 → 空', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        enabled: false,
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'r1', pattern: 'a', scopeContent: true),
+        ],
+      );
+      expect(store.rulesForBook(bookKey: bookKey, title: title), isEmpty);
+    });
+
+    test('单条开关关着 / 不作用于正文也不作用于标题 → 不入选', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'off', pattern: 'a', enabled: false, scopeContent: true),
+          ReplaceRule(id: 'noScope', pattern: 'b', scopeTitle: false, scopeContent: false),
+          ReplaceRule(id: 'on', pattern: 'c', scopeContent: true),
+        ],
+      );
+      final List<ReplaceRule> result = store.rulesForBook(bookKey: bookKey, title: title);
+      expect(result.map((ReplaceRule r) => r.id).toList(), <String>['on']);
+    });
+
+    test('scope 留空 = 全部书籍', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[ReplaceRule(id: 'r1', pattern: 'a', scopeContent: true)],
+      );
+      expect(store.rulesForBook(bookKey: bookKey, title: title), hasLength(1));
+    });
+
+    test('scope 命中文件路径 → 入选', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'r1', pattern: 'a', scope: '/files/legado/测试书.txt', scopeContent: true),
+        ],
+      );
+      expect(store.rulesForBook(bookKey: bookKey, title: title), hasLength(1));
+      // 不命中其它书 → 空。
+      expect(
+        store.rulesForBook(bookKey: '/other/书.txt', title: '别的书'),
+        isEmpty,
+      );
+    });
+
+    test('scope 命中书名 → 入选', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'r1', pattern: 'a', scope: '测试书', scopeContent: true),
+        ],
+      );
+      expect(store.rulesForBook(bookKey: bookKey, title: title), hasLength(1));
+    });
+
+    test('excludeScope 命中（文件路径或书名）→ 跳过', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'path', pattern: 'a', excludeScope: '/files/legado/', scopeContent: true),
+          ReplaceRule(id: 'byTitle', pattern: 'b', excludeScope: '测试书', scopeContent: true),
+          ReplaceRule(id: 'ok', pattern: 'c', excludeScope: '别家的书', scopeContent: true),
+        ],
+      );
+      final List<ReplaceRule> result = store.rulesForBook(bookKey: bookKey, title: title);
+      expect(result.map((ReplaceRule r) => r.id).toList(), <String>['ok']);
+    });
+
+    test('标题 + 正文开关：只作用于标题或正文的都入选（只要有一个开）', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'title', pattern: 'a', scopeTitle: true, scopeContent: false),
+          ReplaceRule(id: 'content', pattern: 'b', scopeTitle: false, scopeContent: true),
+          ReplaceRule(id: 'both', pattern: 'c', scopeTitle: true, scopeContent: true),
+        ],
+      );
+      expect(store.rulesForBook(bookKey: bookKey, title: title), hasLength(3));
+    });
+
+    test('按 order 升序排序（不是列表顺序）', () {
+      final ReplaceRuleStore store = ReplaceRuleStore(
+        rules: <ReplaceRule>[
+          ReplaceRule(id: 'later', pattern: 'a', scopeContent: true, order: 2),
+          ReplaceRule(id: 'first', pattern: 'b', scopeContent: true, order: 0),
+          ReplaceRule(id: 'middle', pattern: 'c', scopeContent: true, order: 1),
+        ],
+      );
+      expect(
+        store.rulesForBook(bookKey: bookKey, title: title).map((ReplaceRule r) => r.id).toList(),
+        <String>['first', 'middle', 'later'],
+      );
+    });
+  });
+
   group('ReplaceRulesScreen 管理页', () {
     Future<void> pumpScreen(
       WidgetTester tester, {
@@ -468,7 +562,7 @@ void main() {
 
       expect(find.text('阅读体验'), findsNWidgets(2));
       expect(find.text('文字替换'), findsOneWidget);
-      expect(find.text('把书里的广告行、乱码符号替换掉'), findsOneWidget);
+      expect(find.text('把书里的广告行、乱码符号替换掉（本地书、在线书都生效）'), findsOneWidget);
 
       await tester.tap(find.text('文字替换'));
       await tester.pumpAndSettle();

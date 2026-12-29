@@ -233,7 +233,10 @@ class _SourcesScreenState extends State<SourcesScreen> {
                         final ClipboardData? data = await Clipboard.getData('text/plain');
                         if (!dialogContext.mounted) return;
                         final String clip = data?.text ?? '';
-                        if (clip.trim().isEmpty) return;
+                        if (clip.trim().isEmpty) {
+                          _showSnack('剪贴板里没有内容');
+                          return;
+                        }
                         controller.text = clip;
                       },
                       icon: const Icon(Icons.content_paste_rounded, size: 16),

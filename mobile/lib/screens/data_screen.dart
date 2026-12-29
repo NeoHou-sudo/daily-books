@@ -849,17 +849,15 @@ class _DataPageState extends State<DataPage> {
         ),
         const SizedBox(height: 8),
         _inputField(_webdavDirController, '备份目录', hint: '/daily-books/'),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          title: Text('自动同步', style: TextStyle(fontSize: 14, color: kInk)),
-          subtitle: Text('启动 / 退出时自动检查并同步',
-              style: TextStyle(fontSize: 11, color: kMuted)),
-          value: _webdavAutoSync,
-          activeColor: kPrimary,
-          onChanged:
-              _webdavBusy ? null : (bool value) => setState(() => _webdavAutoSync = value),
+        // v3.12 AC5：自动同步还没实现，先不误导用户 —— 隐藏开关，写明「暂未实现」。
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Text(
+            '自动同步暂未实现',
+            style: TextStyle(fontSize: 13, color: kMuted),
+          ),
         ),
+        const SizedBox(height: 8),
         Wrap(
           spacing: 8,
           runSpacing: 8,

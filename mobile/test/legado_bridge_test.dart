@@ -172,6 +172,66 @@ void main() {
         await tmp.delete();
       }
     });
+
+    test('openBook 把 replaceRules 原样带给 MethodChannel（v3.12 AC1）', () async {
+      final File tmp = File('${Directory.systemTemp.path}/legado_bridge_rules.txt');
+      await tmp.writeAsString('正文。');
+      try {
+        List<Object?>? receivedRules;
+        bool sawKey = false;
+        _fakeChannel.setMockMethodCallHandler((MethodCall call) async {
+          if (call.method == 'openBook') {
+            final Map<Object?, Object?> args = call.arguments as Map<Object?, Object?>;
+            sawKey = args.containsKey('replaceRules');
+            receivedRules = args['replaceRules'] as List<Object?>?;
+            return null;
+          }
+          return null;
+        });
+
+        final List<Map<String, dynamic>> rules = <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': '去广告行',
+            'pattern': r'本章未完.*',
+            'replacement': '',
+            'isRegex': true,
+            'scopeTitle': false,
+            'scopeContent': true,
+            'enabled': true,
+            'order': 0,
+          },
+        ];
+        final String? error = await LegadoBridge(_fakeChannel).openBook(
+          path: tmp.path,
+          fileName: tmp.path.split(Platform.pathSeparator).last,
+          replaceRules: rules,
+        );
+        expect(error, isNull);
+        expect(sawKey, isTrue);
+        expect(receivedRules, hasLength(1));
+        final Map<Object?, Object?> rule = receivedRules!.first as Map<Object?, Object?>;
+        expect(rule['name'], '去广告行');
+        expect(rule['pattern'], r'本章未完.*');
+        expect(rule['isRegex'], isTrue);
+        expect(rule['scopeContent'], isTrue);
+        expect(rule['order'], 0);
+
+        // 规则为空时不传（Kotlin 侧按「只删旧规则」处理）。
+        sawKey = false;
+        receivedRules = null;
+        final String? emptyError = await LegadoBridge(_fakeChannel).openBook(
+          path: tmp.path,
+          fileName: tmp.path.split(Platform.pathSeparator).last,
+          replaceRules: const <Map<String, dynamic>>[],
+        );
+        expect(emptyError, isNull);
+        expect(sawKey, isFalse);
+
+        _fakeChannel.setMockMethodCallHandler(null);
+      } finally {
+        await tmp.delete();
+      }
+    });
   });
 
   group('reader.legado_embed 开关', () {

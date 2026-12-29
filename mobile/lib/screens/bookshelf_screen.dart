@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../reader/legado_channel.dart';
 import '../reader/ocr_channel.dart';
+import '../reader/replace_rules.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_prefs.dart';
 import '../theme/app_theme.dart';
@@ -484,9 +485,14 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
   Future<void> _showBookInfo(Map<String, dynamic> entry) async {
     final String title = _textOf(entry['title'], fallback: '未命名');
     final String author = _textOf(entry['author']);
-    final String group = _textOf(entry['group']);
-    final String source = _textOf(entry['source_name']);
+    // v3.12 AC5：分组读 `group_name`（`group` 是筛选参数，表里没有这个列，读了恒空）。
+    final String group = _textOf(entry['group_name'], fallback: '默认');
     final String file = _textOf(entry['file_path']);
+    // v3.12 AC5：来源按实际显示 —— 有本地文件 →「本地文件」；有书源 →「在线书源」；都没有 →「未下载」。
+    final String sourceId = _textOf(entry['source_id']);
+    final String source = file.isNotEmpty
+        ? '本地文件'
+        : (sourceId.isNotEmpty ? '在线书源' : '未下载');
     final double percent = _percentOf(entry);
     // 本地 PDF + `reader.pdf_ocr` 开关开 → 详情里也有「OCR 重排」（AC5）。
     final bool isLocalPdf = file.isNotEmpty && _textOf(entry['format']).toLowerCase() == 'pdf';
@@ -771,12 +777,31 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
       // 先挂上「等它回来」：开源阅读读完、按返回后 App 回到前台才同步进度（AC6）。
       final Completer<void> returned = Completer<void>();
       _legadoReturn = returned;
+      // v3.12 AC1：把「文字替换」里适用于这本书的规则一起带过去。
+      // 与自带阅读器 `_replaceBookKey`（reader_screen.dart）同一口径：本地书用文件路径。
+      final List<ReplaceRule> rulesForThisBook = ReplaceRuleStore.load(
+        await SharedPreferences.getInstance(),
+      ).rulesForBook(bookKey: filePath, title: _textOf(entry['title']));
+      final List<Map<String, dynamic>> replaceRules = <Map<String, dynamic>>[
+        for (final ReplaceRule rule in rulesForThisBook)
+          <String, dynamic>{
+            'name': rule.name,
+            'pattern': rule.pattern,
+            'replacement': rule.replacement,
+            'isRegex': rule.isRegex,
+            'scopeTitle': rule.scopeTitle,
+            'scopeContent': rule.scopeContent,
+            'enabled': rule.enabled,
+            'order': rule.order,
+          },
+      ];
       final String? error = await legado.openBook(
         path: target.path,
         fileName: fileName,
         title: _textOf(entry['title']),
         author: _textOf(entry['author']),
         progressPercent: _doubleOf(entry['progress']),
+        replaceRules: replaceRules,
       );
       if (error != null) {
         _legadoReturn = null;

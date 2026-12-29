@@ -7,6 +7,9 @@ import io.flutter.plugin.common.MethodChannel
 import io.legado.app.constant.BookType
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.ReplaceRule
+import io.legado.app.help.book.ContentProcessor
+import io.legado.app.model.ReadBook
 import io.legado.app.ui.book.read.ReadBookActivity
 import java.io.File
 import kotlin.math.floor
@@ -53,6 +56,22 @@ object LegadoBridge {
             val progressPercent = (call.argument<Double>("progressPercent") ?: 0.0).toFloat()
 
             val bookUrl = ensureBook(file, fileName, title, author, progressPercent)
+            // v3.12 AC1：把 App「文字替换」里适用于这本书的规则同步进开源阅读规则表。
+            // 先删掉上次 App 同步的（group=每日书单），再插入本次；空规则只删不插。
+            val replaceRules = call.argument<List<Map<String, Any?>>>("replaceRules")
+            syncReplaceRules(replaceRules)
+            val book = appDb.bookDao.getBook(bookUrl) ?: return "书未找到: $bookUrl"
+            // 开关跟着规则走：有规则就打开（EPUB 本地书默认关闭，见 Book.kt getUseReplaceRule），
+            // 没规则（总开关关 / 没有适用规则）就关掉，否则改完设置回到书里还是替换后的文字。
+            val wantReplace = !replaceRules.isNullOrEmpty()
+            if (book.getUseReplaceRule() != wantReplace) {
+                book.setUseReplaceRule(wantReplace)
+                appDb.bookDao.update(book)
+            }
+            // 让开源阅读重新按最新规则处理正文：同一进程里再次打开同一本书时，阅读器会复用
+            // 内存里已渲染好的章节（ReadBook.curTextChapter），不清掉的话改完规则回来还是旧文字。
+            ContentProcessor.get(book.name, book.origin).upReplaceRules()
+            ReadBook.clearTextChapter()
             // 权威启动写法：utils/ContextExtensions.kt:64 startActivityForBook()
             // 只多一个 extra "bookUrl"，`ReadBookViewModel.initData()` 按它查库。
             val intent = Intent(context, ReadBookActivity::class.java)
@@ -94,6 +113,42 @@ object LegadoBridge {
         )
         appDb.bookDao.update(updated)
         return true
+    }
+
+    /**
+     * 把 App「文字替换」规则同步进开源阅读规则表（v3.12 AC1）。
+     *
+     * - 只删上次 App 自己同步的（`group == "每日书单"`），用户手动加的规则不受影响；
+     * - 作用范围 / 排除范围在 Dart 侧已按书过滤好，写进开源阅读时置空
+     *   （开源阅读的 scope 匹配的是书名 / 来源名，对不上 App 的文件路径写法）；
+     * - 规则为空：只删不插，不碰书的净化开关（[openBook] 调用方决定）。
+     */
+    private fun syncReplaceRules(rules: List<Map<String, Any?>>?) {
+        val dao = appDb.replaceRuleDao
+        val mine = dao.all.filter { it.group == "每日书单" }
+        if (mine.isNotEmpty()) dao.delete(*mine.toTypedArray())
+        if (rules.isNullOrEmpty()) return
+        rules.forEachIndexed { i, r ->
+            val name = (r["name"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (r["pattern"] as? String ?: "")
+            dao.insert(
+                ReplaceRule(
+                    id = 0,
+                    name = "每日书单 · $name",
+                    group = "每日书单",
+                    pattern = r["pattern"] as? String ?: "",
+                    replacement = r["replacement"] as? String ?: "",
+                    scope = null,
+                    excludeScope = null,
+                    scopeTitle = r["scopeTitle"] == true,
+                    scopeContent = r["scopeContent"] == true,
+                    scopeSource = false,
+                    isEnabled = r["enabled"] != false,
+                    isRegex = r["isRegex"] == true,
+                    order = i,
+                )
+            )
+        }
     }
 
     private fun ensureBook(

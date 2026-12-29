@@ -285,7 +285,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _replaceRulesEntry() => _entry(
         icon: Icons.text_fields,
         title: '文字替换',
-        subtitle: '把书里的广告行、乱码符号替换掉',
+        subtitle: '把书里的广告行、乱码符号替换掉（本地书、在线书都生效）',
         onTap: _openReplaceRules,
       );
 

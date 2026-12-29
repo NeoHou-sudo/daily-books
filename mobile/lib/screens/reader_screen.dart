@@ -117,6 +117,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   String _ttsVoiceLocale = '';
   String _ttsEngine = '';
   bool _ttsAutoNext = true;
+  // v3.12 AC5：「启用听书」开关（data_screen 写入的 tts_enabled）真正控制听书入口。
+  // 默认开（老用户没设过这个键时听书照常显示）。
+  bool _ttsEnabled = true;
   int _sleepMinutes = 0;
   Timer? _sleepTickTimer;
 
@@ -646,6 +649,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     _ttsVoiceLocale = _text(settings['tts_voice_locale']);
     _ttsEngine = _text(settings['tts_engine']);
     _ttsAutoNext = settings['tts_auto_next'] != false;
+    // v3.12 AC5：读「启用听书」开关（data_screen 写入的同一个键），关掉时不显示听书入口。
+    _ttsEnabled = settings['tts_enabled'] != false;
 
     try {
       final TtsService tts = TtsService.instance;
@@ -3604,7 +3609,8 @@ class _ReaderScreenState extends State<ReaderScreen>
           '重排',
           _togglePdfReflow,
         ),
-      _ToolButton(Icons.headphones, '听书', () => _openTtsPanel()),
+      if (_ttsEnabled)
+        _ToolButton(Icons.headphones, '听书', () => _openTtsPanel()),
       _ToolButton(
         Icons.nights_stay,
         '夜间',

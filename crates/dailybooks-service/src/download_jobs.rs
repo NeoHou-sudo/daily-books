@@ -593,18 +593,12 @@ const MAX_FALLBACK_TRIES: usize = 3;
 fn run(job: DownloadJob) {
     let handle = job.handle.clone();
     let job_id = job.job_id.clone();
-    let db_path = job.db_path.clone();
     // 后台线程万一 panic：把任务标成结束并写明原因，界面不会永远转圈。
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
         eprintln!("[下载] 任务 {job_id} 线程异常退出");
         if let Ok(mut state) = handle.lock() {
             state.running = false;
             state.error = "下载中途出错，请稍后重试".to_string();
-        }
-        if let Ok(conn) = store::open(&db_path) {
-            if let Ok(state) = handle.lock() {
-                write_progress(&conn, &job_id, &state);
-            }
         }
     }
 }
@@ -781,13 +775,6 @@ fn run_job(job: DownloadJob) {
             state.error = "下载失败，请检查网络或稍后重试".to_string();
         }
     }
-    // 任务快照留在 door_state，方便「有地方看进度」；不做进程被杀后的续传。
-    if let Some(conn) = conn.as_ref() {
-        let state = job.handle.lock().ok().map(|s| s.clone());
-        if let Some(state) = state {
-            write_progress(conn, &job.job_id, &state);
-        }
-    }
 }
 
 /// 下载线程收尾：写下载记录（含作者 / 封皮）、成功项写书架与书库、记「喜欢」、扣额度。
@@ -917,20 +904,6 @@ fn bytes_text(size: u64) -> String {
     } else {
         format!("{:.1} {}", value, UNITS[unit])
     }
-}
-
-/// 把任务进度留一份快照在 `door_state`（`download_progress`）。
-fn write_progress(conn: &Connection, job_id: &str, state: &JobState) {
-    let value = json!({
-        "job_id": job_id,
-        "state": if state.running { "running" } else { "done" },
-        "done": state.done,
-        "total": state.total,
-        "ok_count": state.ok_count,
-        "error": state.error,
-        "updated_at": store::now_secs(),
-    });
-    let _ = store::set_state(conn, "download_progress", &value);
 }
 
 /// 这个失败是否属于「入口/反爬」问题（值得换入口重试）。

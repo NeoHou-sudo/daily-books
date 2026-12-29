@@ -183,6 +183,36 @@ class ReplaceRuleStore {
     return copy;
   }
 
+  /// 为指定书挑出要同步给开源阅读的规则（v3.12 AC1）。
+  ///
+  /// 总开关 [enabled] 关掉 → 空；每条必须开启（[ReplaceRule.enabled]）且作用于
+  /// 正文或标题（`scopeContent || scopeTitle`）；[ReplaceRule.scope] 非空时
+  /// `bookKey` 或 `title` 包含它才生效；[ReplaceRule.excludeScope] 命中
+  /// （`bookKey` 或 `title` 包含它）则跳过；结果按 [ReplaceRule.order] 升序。
+  List<ReplaceRule> rulesForBook({
+    required String bookKey,
+    required String title,
+  }) {
+    if (!enabled) return const <ReplaceRule>[];
+    final List<ReplaceRule> result = <ReplaceRule>[];
+    for (final ReplaceRule rule in rules) {
+      if (!rule.enabled || !(rule.scopeContent || rule.scopeTitle)) continue;
+      final String scope = rule.scope.trim();
+      if (scope.isNotEmpty &&
+          !(bookKey.contains(scope) || title.contains(scope))) {
+        continue;
+      }
+      final String exclude = rule.excludeScope.trim();
+      if (exclude.isNotEmpty &&
+          (bookKey.contains(exclude) || title.contains(exclude))) {
+        continue;
+      }
+      result.add(rule);
+    }
+    result.sort((ReplaceRule a, ReplaceRule b) => a.order.compareTo(b.order));
+    return result;
+  }
+
   String encodeJson() => jsonEncode(toJson());
 
   Map<String, Object?> toJson() => <String, Object?>{

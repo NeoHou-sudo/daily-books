@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../theme/app_prefs.dart';
 import '../theme/app_theme.dart';
@@ -6,8 +7,42 @@ import '../theme/app_theme.dart';
 /// 阅读体验：主题、正文字号、行距、字体、书架样式。
 ///
 /// 内容从原设置页平铺区原样搬来，行为不变（改的是 [AppPrefs]，App 级生效）。
-class ReaderPrefsPage extends StatelessWidget {
+/// v3.12 AC5 增加「本地书用开源阅读阅读」开关（偏好键 `reader.legado_embed`，
+/// 默认开，是本地书替换出问题时的退路）。
+class ReaderPrefsPage extends StatefulWidget {
   const ReaderPrefsPage({super.key});
+
+  @override
+  State<ReaderPrefsPage> createState() => _ReaderPrefsPageState();
+}
+
+class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
+  /// `reader.legado_embed` 偏好键（与 `legadoEmbedEnabled()` 同一键）。
+  static const String _legadoEmbedKey = 'reader.legado_embed';
+
+  bool _legadoEmbed = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadLegadoEmbed();
+  }
+
+  Future<void> _loadLegadoEmbed() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      setState(() => _legadoEmbed = prefs.getBool(_legadoEmbedKey) ?? true);
+    } catch (_) {}
+  }
+
+  Future<void> _setLegadoEmbed(bool value) async {
+    setState(() => _legadoEmbed = value);
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_legadoEmbedKey, value);
+    } catch (_) {}
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -15,9 +50,35 @@ class ReaderPrefsPage extends StatelessWidget {
       appBar: AppBar(title: const Text('阅读体验')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 28),
-        children: <Widget>[_appearanceCard(context)],
+        children: <Widget>[
+          _appearanceCard(context),
+          _readerCard(context),
+        ],
       ),
     );
+  }
+
+  /// 「本地书用开源阅读阅读」退路开关（v3.12 AC5 / 待确认 4）。
+  Widget _readerCard(BuildContext context) {
+    final Color muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return _card('阅读器', <Widget>[
+      // SwitchListTile 画背景/墨迹要最近的 Material 祖先；_card 用的是带背景色的
+      // DecoratedBox，会盖掉 ListTile 的效果并触发框架断言，这里补一层 Material。
+      Material(
+        type: MaterialType.transparency,
+        child: SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: const Text('本地书用开源阅读阅读', style: TextStyle(fontSize: 14)),
+          subtitle: Text(
+            '关掉后本地书改用自带阅读器（替换功能出问题时可以切回来）',
+            style: TextStyle(fontSize: 11, color: muted),
+          ),
+          value: _legadoEmbed,
+          onChanged: _setLegadoEmbed,
+        ),
+      ),
+    ]);
   }
 
   Widget _appearanceCard(BuildContext context) {

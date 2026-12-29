@@ -16,6 +16,9 @@ class LegadoBridge {
   ///
   /// [path] 必须是可读的绝对路径（调用方先把文件拷进 App 私有目录）。
   /// [progressPercent] 是我们书架里已有的 0~1 进度，带过去让开源阅读从对应章节开始。
+  /// [replaceRules] 是本机「文字替换」里适用于这本书的规则（v3.12 AC1）；
+  /// 非空时随 MethodChannel 一起传给开源阅读（它在 Kotlin 侧写入规则表并打开净化），
+  /// 为空时不传、只清掉旧规则（见 Kotlin 侧 `syncReplaceRules`）。
   ///
   /// 返回 null 表示成功，否则返回失败原因（中文，可直接展示）。
   Future<String?> openBook({
@@ -24,14 +27,19 @@ class LegadoBridge {
     String title = '',
     String author = '',
     double progressPercent = 0,
+    List<Map<String, dynamic>>? replaceRules,
   }) async {
-    final dynamic res = await _channel.invokeMethod('openBook', <String, Object>{
+    final Map<String, Object> args = <String, Object>{
       'path': path,
       'fileName': fileName,
       'title': title,
       'author': author,
       'progressPercent': progressPercent,
-    });
+    };
+    if (replaceRules != null && replaceRules.isNotEmpty) {
+      args['replaceRules'] = replaceRules;
+    }
+    final dynamic res = await _channel.invokeMethod('openBook', args);
     return res == null ? null : res.toString();
   }
 

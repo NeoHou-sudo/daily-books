@@ -49,6 +49,51 @@ class _ReplaceRulesScreenState extends State<ReplaceRulesScreen> {
 
   String _newId() => 'r${DateTime.now().millisecondsSinceEpoch}';
 
+  /// 一键插入常见广告屏蔽规则（v3.12 AC2）。
+  ///
+  /// 4 条预设正则（查找 → 替换为空），已有同名（备注名）规则时跳过不重复。
+  /// 插入后保留 `order` 追加在现有规则之后。
+  static const List<({String name, String pattern})> kAdBlockPresets =
+      <({String name, String pattern})>[
+    (name: '本章未完，请点击下一页继续阅读', pattern: r'本章未完[，,]?\s*请?点击下一页继续阅读'),
+    (name: '天才一秒记住 / 首发域名行', pattern: r'(天才一秒记住|请记住本书首发域名)[^\n]*'),
+    (name: '手机用户请浏览/访问行', pattern: r'手机用户请(浏览|访问)[^\n]*'),
+    (name: '网址行', pattern: r'(https?://|www\.)\S+'),
+  ];
+
+  Future<void> _addAdBlockPresets() async {
+    final ReplaceRuleStore current = _store ??
+        const ReplaceRuleStore(enabled: true, rules: <ReplaceRule>[]);
+    final Set<String> existingNames = <String>{
+      for (final ReplaceRule rule in current.rules) rule.name.trim(),
+    };
+    final List<ReplaceRule> rules = List<ReplaceRule>.of(current.rules);
+    int added = 0;
+    for (final ({String name, String pattern}) preset in kAdBlockPresets) {
+      if (existingNames.contains(preset.name)) continue;
+      rules.add(ReplaceRule(
+        // _newId() 只精确到毫秒，连续插入 4 条会撞 id（同 ms），拼上序号保证唯一。
+        id: '${_newId()}_$added',
+        name: preset.name,
+        pattern: preset.pattern,
+        replacement: '',
+        isRegex: true,
+        scopeTitle: false,
+        scopeContent: true,
+        enabled: true,
+        order: rules.length,
+      ));
+      existingNames.add(preset.name);
+      added++;
+    }
+    if (added == 0) {
+      _snack('广告屏蔽规则已经加过了');
+      return;
+    }
+    await _save(ReplaceRuleStore(enabled: current.enabled, rules: rules));
+    _snack('已添加 $added 条广告屏蔽规则');
+  }
+
   /// 新增 / 编辑对话框；返回 `null` 表示用户取消。
   Future<ReplaceRule?> _editDialog(BuildContext context, {ReplaceRule? existing}) {
     return showDialog<ReplaceRule>(
@@ -224,6 +269,14 @@ class _ReplaceRulesScreenState extends State<ReplaceRulesScreen> {
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
               children: <Widget>[
                 _masterSwitchTile(store),
+                const SizedBox(height: 10),
+                // v3.12 AC2：一键插入常见广告屏蔽规则（可编辑、可单独关闭）。
+                FilledButton.tonalIcon(
+                  key: const ValueKey<String>('添加广告屏蔽规则'),
+                  onPressed: _addAdBlockPresets,
+                  icon: const Icon(Icons.block, size: 18),
+                  label: const Text('添加广告屏蔽规则'),
+                ),
                 const SizedBox(height: 12),
                 _rulesCard(store),
                 const SizedBox(height: 12),
@@ -231,7 +284,8 @@ class _ReplaceRulesScreenState extends State<ReplaceRulesScreen> {
                   '规则在正文分页之前执行：先把「查找」的内容换成「替换为」。'
                   '作用范围留空对所有书生效；填了书名、书链接或本地文件路径就只对这些书生效。'
                   '${widget.initialScope.trim().isEmpty ? '' : '从阅读页进来时，新增规则的作用范围会默认填成当前这本书（仅本书生效）。'}'
-                  '改完规则回到阅读页会自动按新规则重新排版。',
+                  '改完规则回到阅读页会自动按新规则重新排版。'
+                  '规则对本地书（开源阅读）和在线书都生效。',
                   style: TextStyle(
                     fontSize: 11,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
