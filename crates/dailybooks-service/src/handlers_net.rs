@@ -27,6 +27,8 @@ pub(crate) fn handle(svc: &AppService, method: &str, params: &Value) -> Option<V
         "books.zlib_info" => books_zlib_info(svc, params),
         "download.run" => download_run(svc, params),
         "download.status" => download_status(svc, params),
+        "download.queue" => download_queue(svc, params),
+        "download.cancel" => download_cancel(svc, params),
         "download.history" => download_history(svc, params),
         "llm.providers" => llm_providers(svc),
         "llm.provider.save" => llm_provider_save(svc, params),
@@ -1057,6 +1059,7 @@ fn download_run(svc: &AppService, params: &Value) -> Result<Value, String> {
 /// 内部入队一个下载任务（`bookshelf.add{download:true}` 也走这里，不走 FFI）。
 ///
 /// 下载完后：写下载记录（含作者 / 封皮）→ 成功项写书架与书库 → 记「喜欢」→ 扣额度。
+/// v3.11：改走串行队列；同「书名 + 作者」已在排队 / 下载中时不重复入队，返回已有 job_id。
 pub(crate) fn queue_download(
     svc: &AppService,
     titles: Vec<String>,
@@ -1071,14 +1074,45 @@ pub(crate) fn queue_download(
         return Err("一次最多下载 10 本".to_string());
     }
     let conn = svc.conn()?;
-    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
-    let client = get_client(svc, &conn, &settings, true)?;
     // 额度只读本地缓存（不联网），用完就直接拒绝，避免点了以后白等。
     if let Some(quota) = cached_quota(svc, &conn) {
         if quota.limit > 0 && quota.remaining <= 0 {
-            return Err("今日下载额度已用完，明天再试（额度按 Z-Library 每天 10 本计算）".to_string());
+            return Err(crate::download_jobs::QUOTA_EXHAUSTED_MSG.to_string());
         }
     }
+    // v3.11：同一本书（书名 + 作者）已在排队 / 下载中 → 直接返回已有 job_id。
+    if let Some(existing) = svc.download_queue.find_duplicate_job(&requests) {
+        return Ok(json!({"ok": true, "job_id": existing, "queued": 0, "duplicate": true}));
+    }
+    let job_id = uuid::Uuid::new_v4().simple().to_string();
+    let job = build_download_job(
+        svc,
+        job_id.clone(),
+        titles,
+        requests,
+        auto_shelve,
+        shelve_status,
+    )?;
+    let count = job.titles.len() as i64;
+    svc.download_queue.enqueue(job, None);
+    Ok(json!({"ok": true, "job_id": job_id, "queued": count}))
+}
+
+/// 组装一个可入队的下载任务（新提交与重启续跑共用）。
+///
+/// 负责：解析设置 / 建客户端 / 备用入口 / 格式偏好 / 额度时间戳，并把任务注册进
+/// [`AppService::download_jobs`]（返回带句柄的任务）。
+pub(crate) fn build_download_job(
+    svc: &AppService,
+    job_id: String,
+    titles: Vec<String>,
+    requests: Vec<crate::download_jobs::DownloadRequest>,
+    auto_shelve: bool,
+    shelve_status: &str,
+) -> Result<crate::download_jobs::DownloadJob, String> {
+    let conn = svc.conn()?;
+    let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
+    let client = get_client(svc, &conn, &settings, true)?;
     let dest_dir = download_dir(svc, &settings);
     let prefer: Option<String> = settings
         .get("format_priority")
@@ -1130,7 +1164,6 @@ pub(crate) fn queue_download(
         })
         .unwrap_or_default();
     let (_email, password, _configured) = load_zlib_creds(svc, &conn)?;
-    let job_id = uuid::Uuid::new_v4().simple().to_string();
     let quota_stamp = svc
         .zlib_quota
         .lock()
@@ -1147,8 +1180,8 @@ pub(crate) fn queue_download(
         })
         .unwrap_or_default();
     let handle = crate::download_jobs::insert_job(&svc.download_jobs, &job_id, titles.len());
-    crate::download_jobs::start(crate::download_jobs::DownloadJob {
-        job_id: job_id.clone(),
+    Ok(crate::download_jobs::DownloadJob {
+        job_id,
         titles: titles.clone(),
         requests,
         auto_shelve,
@@ -1165,8 +1198,86 @@ pub(crate) fn queue_download(
         session: svc.zlib.clone(),
         format_order,
         disabled_formats,
-    });
-    Ok(json!({"ok": true, "job_id": job_id, "queued": titles.len() as i64}))
+    })
+}
+
+/// 重启续跑：读 `download_queue` 表里剩下的行，按 `created_at` 顺序重新入队（状态 `queued`）。
+///
+/// 每行重建任务（沿用原 job_id）；重建失败（如未登录）时删掉该行并记日志，避免卡在队列里。
+pub(crate) fn resume_download_queue(svc: &AppService) {
+    // 只读表，读完立刻释放连接：后面 `build_download_job` 要再开连接，
+    // 两个连接同时在写库可能互相等锁（WAL 下也会遇到）。
+    let rows: Vec<(String, String, bool, String, i64)> = {
+        let Ok(conn) = svc.conn() else { return };
+        let mut stmt = match conn.prepare(
+            "SELECT job_id, items, auto_shelve, status, created_at \
+             FROM download_queue ORDER BY created_at ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .ok();
+        match mapped {
+            Some(iter) => iter.filter_map(|r| r.ok()).collect(),
+            None => return,
+        }
+    };
+    for (job_id, items, auto_shelve, status, created_at) in rows {
+        let requests: Vec<crate::download_jobs::DownloadRequest> =
+            serde_json::from_str::<Vec<Value>>(&items)
+                .map(|arr| {
+                    arr.into_iter()
+                        .map(|v| crate::download_jobs::DownloadRequest {
+                            title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                            author: v
+                                .get("author")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            cover: v
+                                .get("cover")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            format: v
+                                .get("format")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        })
+                        .filter(|r| !r.title.trim().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+        if requests.is_empty() {
+            if let Ok(conn) = svc.conn() {
+                let _ = conn.execute("DELETE FROM download_queue WHERE job_id = ?1", [&job_id]);
+            }
+            continue;
+        }
+        let titles: Vec<String> = requests.iter().map(|r| r.title.clone()).collect();
+        match build_download_job(svc, job_id.clone(), titles, requests, auto_shelve, &status) {
+            Ok(job) => {
+                svc.download_queue.enqueue(job, Some(created_at));
+            }
+            Err(message) => {
+                eprintln!("[下载] 续跑任务 {job_id} 重建失败，已丢弃：{message}");
+                if let Ok(conn) = svc.conn() {
+                    let _ = conn.execute("DELETE FROM download_queue WHERE job_id = ?1", [&job_id]);
+                }
+            }
+        }
+    }
 }
 
 /// 解析下载入参：`items:[{title,author,cover,format}]`（新写法）与 `titles:[...]`（老写法）都能收。
@@ -1233,7 +1344,11 @@ fn parse_download_items(
                 continue;
             }
             titles.push(trimmed.to_string());
-            requests.push(crate::download_jobs::DownloadRequest::default());
+            // v3.11 去重按「书名 + 作者」：titles-only 老写法也要把书名放进请求，
+            // 否则 `find_duplicate_job` 会把空书名当成相同书，误判去重。
+            let mut request = crate::download_jobs::DownloadRequest::default();
+            request.title = trimmed.to_string();
+            requests.push(request);
         }
     }
     if titles.is_empty() {
@@ -1248,8 +1363,147 @@ fn parse_download_items(
 /// `download.status`：查后台下载任务的进度与结果。
 fn download_status(svc: &AppService, params: &Value) -> Result<Value, String> {
     let job_id = require_str(params, "job_id", "缺少下载任务号 job_id")?;
-    crate::download_jobs::snapshot(&svc.download_jobs, &job_id)
+    crate::download_jobs::snapshot(&svc.download_jobs, &svc.download_queue, &job_id)
         .ok_or_else(|| "下载任务不存在或已过期，请重新点下载".to_string())
+}
+
+/// `download.queue`：列出「下载中 / 排队中 / 最近结束」的任务。
+fn download_queue(svc: &AppService, _params: &Value) -> Result<Value, String> {
+    let queue = &svc.download_queue;
+    let mut running: Vec<Value> = Vec::new();
+    let mut queued: Vec<Value> = Vec::new();
+    // 运行中的在前、排队的按顺序。
+    if let Some(running_id) = queue.running_id() {
+        if let Some(item) = queue_item(svc, &running_id) {
+            running.push(item);
+        }
+    }
+    for job_id in queue.pending_ids() {
+        if let Some(item) = queue_item(svc, &job_id) {
+            queued.push(item);
+        }
+    }
+    // 最近结束：任务表里已结束的，按入队时间倒序，最多 10 条。
+    let mut recent: Vec<Value> = Vec::new();
+    if let Ok(map) = svc.download_jobs.lock() {
+        let mut entries: Vec<_> = map.iter().filter_map(|(job_id, handle)| {
+            let state = handle.lock().ok()?.clone();
+            if state.queued || state.running {
+                return None;
+            }
+            queue_item_from_state(svc, job_id, &state).map(|item| (state.created_at, item))
+        }).collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        recent = entries.into_iter().take(10).map(|(_, item)| item).collect();
+    }
+    Ok(json!({"ok": true, "running": running, "queued": queued, "recent": recent}))
+}
+
+/// `download.cancel`：取消一个任务（排队中立即失败；下载中下完当前本停止）。
+fn download_cancel(svc: &AppService, params: &Value) -> Result<Value, String> {
+    let job_id = require_str(params, "job_id", "缺少下载任务号 job_id")?;
+    match svc.download_queue.cancel(&job_id) {
+        crate::download_jobs::CancelOutcome::Queued => Ok(json!({"ok": true, "state": "failed"})),
+        crate::download_jobs::CancelOutcome::Running => Ok(json!({"ok": true, "state": "running"})),
+        crate::download_jobs::CancelOutcome::NotFound => {
+            Err("下载任务不存在或已过期".to_string())
+        }
+    }
+}
+
+/// 组装 `download.queue` 的一项（按 job_id 从队列 / 任务表取当前状态）。
+fn queue_item(svc: &AppService, job_id: &str) -> Option<Value> {
+    let state = {
+        let map = svc.download_jobs.lock().ok()?;
+        let handle = map.get(job_id)?.clone();
+        let state = handle.lock().ok()?.clone();
+        state
+    };
+    queue_item_from_state(svc, job_id, &state)
+}
+
+/// 组装 `download.queue` 的一项（给定任务号与状态快照）。
+fn queue_item_from_state(
+    svc: &AppService,
+    job_id: &str,
+    state: &crate::download_jobs::JobState,
+) -> Option<Value> {
+    // 书名：排队 / 运行中用请求里的（还没有结果）；结束后用结果里的。
+    let titles: Vec<Value> = if state.queued || state.running {
+        svc.download_queue
+            .job_titles(job_id)
+            .into_iter()
+            .map(Value::String)
+            .collect()
+    } else {
+        state
+            .results
+            .iter()
+            .filter_map(|item| item.get("title").cloned())
+            .collect()
+    };
+    // 作者（与 `titles` 下标对齐）：客户端按「书名 + 作者」匹配书架条目。
+    let authors: Vec<Value> = if state.queued || state.running {
+        svc.download_queue
+            .job_authors(job_id)
+            .into_iter()
+            .map(Value::String)
+            .collect()
+    } else {
+        state
+            .results
+            .iter()
+            .map(|item| {
+                Value::String(
+                    item.get("author")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect()
+    };
+    let state_name = if state.queued {
+        "queued"
+    } else if state.running {
+        "running"
+    } else if state.ok_count == 0 && state.total > 0 {
+        "failed"
+    } else {
+        "done"
+    };
+    let progress = if state.total == 0 {
+        1.0
+    } else {
+        (state.done as f64 / state.total as f64).min(1.0)
+    };
+    // 失败时优先给单本的具体原因（例如「打开详情页失败（HTTP 517）」），
+    // 没有再用整批的通用文案（「下载失败，请检查网络或稍后重试」）。
+    let error_text = if state_name == "failed" {
+        state
+            .results
+            .iter()
+            .filter_map(|item| item.get("error").and_then(Value::as_str))
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| state.error.clone())
+    } else {
+        state.error.clone()
+    };
+    Some(json!({
+        "job_id": job_id,
+        "titles": titles,
+        "authors": authors,
+        "state": state_name,
+        "position": svc.download_queue.position_of(job_id),
+        "done": state.done,
+        "total": state.total,
+        "ok_count": state.ok_count,
+        "progress": progress,
+        "error": error_text,
+        "created_at": state.created_at,
+    }))
 }
 
 fn download_history(svc: &AppService, params: &Value) -> Result<Value, String> {
@@ -1548,6 +1802,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("创建临时数据目录失败");
         let svc = AppService::new(Some(dir.path().to_path_buf()))
             .expect("创建测试服务失败");
+        // v3.11：队列默认用真实下载逻辑（会联网）；测试换成不联网的替身。
+        svc.download_queue
+            .set_runner(crate::download_jobs::noop_runner());
         Box::leak(Box::new(dir));
         (svc, guard)
     }
@@ -1709,5 +1966,123 @@ mod tests {
         assert_eq!(running["state"], "running", "{running}");
         assert_eq!(running["progress"], 0.4, "进度按完成本数算");
         assert_eq!(running["current"], "下一本", "运行中要给出正在下的书名");
+    }
+
+    #[test]
+    fn download_status_reports_queued_and_position() {
+        let (svc, _guard) = service();
+        seed_quota(&svc, "2026-12-29 09:00", 0, 10);
+        // 用阻塞 runner：A 运行中、B 排队中。
+        let gate = crate::download_jobs::new_gate();
+        svc.download_queue
+            .set_runner(crate::download_jobs::blocking_runner(
+                std::sync::mpsc::channel().0,
+                gate.clone(),
+            ));
+        let a = svc.dispatch("download.run", &json!({"titles": ["书A"]}));
+        let b = svc.dispatch("download.run", &json!({"titles": ["书B"]}));
+        let a_id = a["job_id"].as_str().unwrap().to_string();
+        let b_id = b["job_id"].as_str().unwrap().to_string();
+        crate::download_jobs::wait_until(|| {
+            svc.download_queue.running_id().as_deref() == Some(a_id.as_str())
+        });
+        // A 运行中：state=running、position=0、current=正在下的这本。
+        let sa = svc.dispatch("download.status", &json!({"job_id": a_id}));
+        assert_eq!(sa["state"], "running", "{sa}");
+        assert_eq!(sa["position"], 0, "{sa}");
+        assert_eq!(sa["current"], "书A", "{sa}");
+        // B 排队：state=queued、position=1。
+        let sb = svc.dispatch("download.status", &json!({"job_id": b_id}));
+        assert_eq!(sb["state"], "queued", "{sb}");
+        assert_eq!(sb["position"], 1, "{sb}");
+        crate::download_jobs::open_gate(&gate);
+        crate::download_jobs::wait_until(|| svc.download_queue.running_id().is_none());
+    }
+
+    #[test]
+    fn download_queue_lists_running_queued_recent() {
+        let (svc, _guard) = service();
+        seed_quota(&svc, "2026-12-29 09:00", 0, 10);
+        let gate = crate::download_jobs::new_gate();
+        svc.download_queue
+            .set_runner(crate::download_jobs::blocking_runner(
+                std::sync::mpsc::channel().0,
+                gate.clone(),
+            ));
+        let a = svc.dispatch("download.run", &json!({"titles": ["书A"]}));
+        let b = svc.dispatch("download.run", &json!({"titles": ["书B"]}));
+        let a_id = a["job_id"].as_str().unwrap().to_string();
+        let b_id = b["job_id"].as_str().unwrap().to_string();
+        crate::download_jobs::wait_until(|| {
+            svc.download_queue.running_id().as_deref() == Some(a_id.as_str())
+        });
+        // 造一个「最近结束」的任务：直接放进任务表。
+        let handle = crate::download_jobs::insert_job(&svc.download_jobs, "dl-recent", 1);
+        {
+            let mut state = handle.lock().unwrap();
+            state.running = false;
+            state.queued = false;
+            state.done = 1;
+            state.ok_count = 1;
+            state.created_at = 1000;
+            state.results = vec![json!({"ok": true, "title": "书C"})];
+        }
+        let v = svc.dispatch("download.queue", &json!({}));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["running"][0]["job_id"], a_id, "{v}");
+        assert_eq!(v["running"][0]["state"], "running", "{v}");
+        assert_eq!(v["queued"][0]["job_id"], b_id, "{v}");
+        assert_eq!(v["queued"][0]["state"], "queued", "{v}");
+        assert_eq!(v["queued"][0]["position"], 1, "{v}");
+        assert_eq!(v["recent"][0]["job_id"], "dl-recent", "{v}");
+        assert_eq!(v["recent"][0]["state"], "done", "{v}");
+        crate::download_jobs::open_gate(&gate);
+        crate::download_jobs::wait_until(|| svc.download_queue.running_id().is_none());
+    }
+
+    #[test]
+    fn download_queue_recent_failure_reports_specific_book_error() {
+        let (svc, _guard) = service();
+        let handle = crate::download_jobs::insert_job(&svc.download_jobs, "dl-fail", 1);
+        {
+            let mut state = handle.lock().unwrap();
+            state.running = false;
+            state.queued = false;
+            state.done = 1;
+            state.total = 1;
+            state.ok_count = 0;
+            state.results = vec![json!({
+                "ok": false,
+                "title": "书A",
+                "error": "下载失败：打开详情页失败（HTTP 517）",
+            })];
+            state.error = "下载失败，请检查网络或稍后重试".to_string();
+        }
+        let v = svc.dispatch("download.queue", &json!({}));
+        let recent = v["recent"].as_array().expect("recent 应是数组");
+        let item = recent
+            .iter()
+            .find(|item| item["job_id"] == "dl-fail")
+            .expect("最近结束里应有这个失败任务");
+        assert_eq!(item["state"], "failed", "{item}");
+        assert_eq!(
+            item["error"], "下载失败：打开详情页失败（HTTP 517）",
+            "失败原因要用单本的具体错误，而不是整批的通用文案：{item}"
+        );
+    }
+
+    #[test]
+    fn download_cancel_rejects_unknown_job_in_chinese() {
+        let (svc, _guard) = service();
+        let v = svc.dispatch("download.cancel", &json!({"job_id": "不存在"}));
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "下载任务不存在或已过期", "{v}");
+        // 缺 job_id：中文错误。
+        let v2 = svc.dispatch("download.cancel", &json!({}));
+        assert_eq!(v2["ok"], false, "{v2}");
+        assert!(
+            v2["error"].as_str().unwrap().contains("job_id"),
+            "{v2}"
+        );
     }
 }

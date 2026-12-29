@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
+import '../widgets/download_queue_sheet.dart';
 import '../widgets/download_wait.dart';
 
 /// Z-Library：登录 / 退出、获取最新网址、授权与隐私、搜索与下载、下载记录。
@@ -68,6 +70,10 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
   bool _historyLoading = false;
   String _historyError = '';
 
+  /// v3.11 AC3：下载队列卡片上的计数（运行中 / 排队中）。
+  int _queueRunning = 0;
+  int _queueQueued = 0;
+
   /// 授权与隐私开关当前值（键 → 值）；没读到设置时取契约默认值。
   final Map<String, bool> _privacy = <String, bool>{};
   List<String> _recentSearch = const <String>[];
@@ -129,6 +135,23 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
       await _refreshQuota();
     }
     await _loadPrivacy();
+    await _loadQueueSummary();
+  }
+
+  /// v3.11 AC3：读下载队列的计数（运行中 / 排队中），失败保持旧值。
+  Future<void> _loadQueueSummary() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call('download.queue');
+      if (!mounted || res['ok'] != true) return;
+      setState(() {
+        _queueRunning = (res['running'] is List) ? (res['running'] as List).length : 0;
+        _queueQueued = (res['queued'] is List) ? (res['queued'] as List).length : 0;
+      });
+    } catch (_) {
+      // 队列取不到不影响 Z-Library 页。
+    }
   }
 
   Future<void> _refreshQuota() async {
@@ -825,6 +848,8 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
           if (_loadError.isNotEmpty) _errorBox(_loadError),
           _statusCard(),
           _accountCard(),
+          // v3.11 AC3：下载队列入口（账号卡下方、下载记录上方）。
+          _queueCard(),
           _privacyCard(),
           _searchCard(),
           if (_downloadResults.isNotEmpty) _downloadResultsCard(),
@@ -995,12 +1020,81 @@ class _ZlibraryScreenState extends State<ZlibraryScreen> {
             ),
         ],
       ),
+      // v3.11 AC5：登录按钮旁的注册入口（用系统浏览器打开 Z-Library 注册页）。
+      Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+          onPressed: _busy ? null : _openRegistration,
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            minimumSize: const Size(0, 32),
+          ),
+          child: Text(
+            _configured ? '注册新账号' : '没有账号？去 Z-Library 注册',
+            style: TextStyle(fontSize: 12.5, color: kPrimary),
+          ),
+        ),
+      ),
       const SizedBox(height: 6),
       Text(
         '密码只保存在本机加密存储中；刷新网址会依次探测可用入口。',
         style: TextStyle(fontSize: 11, color: kMuted, height: 1.5),
       ),
     ]);
+  }
+
+  /// v3.11 AC5：用系统浏览器打开 `${当前 Z-Library 地址}/registration`。
+  ///
+  /// 地址为空时用默认 `https://z-lib.by/registration`；打不开时提示。
+  Future<void> _openRegistration() async {
+    final String base = _address.trim().replaceAll(RegExp(r'/+$'), '');
+    final String url = base.isEmpty
+        ? 'https://z-lib.by/registration'
+        : '$base/registration';
+    final bool ok = await launchUrl(
+      Uri.parse(url),
+      mode: LaunchMode.externalApplication,
+    );
+    if (!ok) _showSnack('没有可用的浏览器');
+  }
+
+  /// v3.11 AC3：下载队列卡片（显示运行中 / 排队中计数），点开队列面板。
+  Widget _queueCard() {
+    final String summary;
+    if (_queueRunning > 0 || _queueQueued > 0) {
+      final List<String> parts = <String>[];
+      if (_queueRunning > 0) parts.add('下载中 $_queueRunning');
+      if (_queueQueued > 0) parts.add('排队 $_queueQueued');
+      summary = parts.join(' · ');
+    } else {
+      summary = '队列为空';
+    }
+    return _card('下载队列', <Widget>[
+      InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: _openQueue,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(
+            children: <Widget>[
+              Icon(Icons.queue_music, size: 18, color: kPrimary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  summary,
+                  style: TextStyle(fontSize: 13, color: kInk),
+                ),
+              ),
+              Icon(Icons.chevron_right, size: 18, color: kMuted),
+            ],
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  void _openQueue() {
+    showDownloadQueueSheet(context, _bridge);
   }
 
   Widget _searchCard() {

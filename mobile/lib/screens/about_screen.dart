@@ -1,10 +1,20 @@
 import 'package:flutter/material.dart';
 
+import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
 
 /// 关于：版本号与开源许可入口。
 class AboutPage extends StatelessWidget {
   const AboutPage({super.key});
+
+  /// 版本号：读引擎给的（`app.info` 的 `version`，与设置页同源）；
+  /// 引擎不可用时显示兜底版本号。
+  static const String _fallbackVersion = '3.11.0';
+
+  String get _version {
+    final String v = '${NativeBridge.instance?.info['version'] ?? ''}'.trim();
+    return v.isEmpty ? _fallbackVersion : v;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -23,7 +33,7 @@ class AboutPage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('每日书单 App 3.0.0',
+                Text('每日书单 App $_version',
                     style: TextStyle(fontSize: 16, color: kInk, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 6),
                 Text(
@@ -64,7 +74,8 @@ class AboutPage extends StatelessWidget {
         title: const Text('开源许可'),
         content: const SingleChildScrollView(
           child: Text(
-            '本 App 采用 MIT 许可。'
+            // v3.11 AC6：许可证改 GPL-3.0，并注明内嵌的开源阅读（Legado）来源。
+            '本 App 采用 GPL-3.0 许可；本地书阅读器内嵌开源阅读（LegadoTeam/legado，GPL-3.0，详见 NOTICE）。'
             '第三方组件：Flutter（BSD-3）、Dart SDK、Rust crates（MIT / Apache-2.0 双许可）、'
             'Z-Library 与书源社区共享数据。',
             style: TextStyle(fontSize: 12, height: 1.6),

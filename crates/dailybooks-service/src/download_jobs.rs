@@ -7,11 +7,15 @@ use dailybooks_net::zlib::{Quota, ZlibClient};
 use dailybooks_store as store;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+/// 本地缓存额度用完时，队列工作线程直接跳过下载用的文案（与 `queue_download` 提交时一致）。
+pub(crate) const QUOTA_EXHAUSTED_MSG: &str =
+    "今日下载额度已用完，明天再试（额度按 Z-Library 每天 10 本计算）";
 
 /// 单个下载任务的进度与结果。
 #[derive(Debug, Clone, Default)]
@@ -19,6 +23,16 @@ pub(crate) struct JobState {
     /// 创建顺序号：超过上限时淘汰最早的那个。
     pub started: u64,
     pub running: bool,
+    /// v3.11：还在排队中（未轮到工作线程执行）。
+    pub queued: bool,
+    /// v3.11：被要求取消（当前这本下完后停止，剩余本不下载）。
+    pub cancelled: bool,
+    /// v3.11：入队序号（用于排序；重启后按 `created_at` 重新编号）。
+    pub created_seq: u64,
+    /// v3.11：入队时间（Unix 秒，`download.queue` 的 `created_at`）。
+    pub created_at: i64,
+    /// v3.11：真正「正在下载」的书名（不是上一次完成的那本）。
+    pub current: String,
     pub total: usize,
     pub done: usize,
     pub ok_count: usize,
@@ -46,8 +60,11 @@ static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 注册一个任务并返回它的句柄。
 pub(crate) fn insert_job(map: &JobMap, job_id: &str, total: usize) -> JobHandle {
+    let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let handle = Arc::new(Mutex::new(JobState {
-        started: JOB_SEQ.fetch_add(1, Ordering::Relaxed),
+        started: seq,
+        created_seq: seq,
+        created_at: store::now_secs() as i64,
         running: true,
         total,
         ..Default::default()
@@ -79,15 +96,18 @@ pub(crate) fn insert_job(map: &JobMap, job_id: &str, total: usize) -> JobHandle 
 }
 
 /// 读一个任务的状态（给 `download.status` 用）。
-pub(crate) fn snapshot(map: &JobMap, job_id: &str) -> Option<Value> {
+///
+/// `queue` 用于计算排队位置：排队中为第几位（从 1 起），否则 0。
+pub(crate) fn snapshot(map: &JobMap, queue: &DownloadQueue, job_id: &str) -> Option<Value> {
     let handle = {
         let guard = map.lock().ok()?;
         guard.get(job_id).cloned()?
     };
     let state = handle.lock().ok()?.clone();
-    // 三态：全部失败时是 `failed`，而不是含糊的 `done`。
-    let finished = !state.running;
-    let state_name = if !finished {
+    // 状态四态：排队中 / 运行中 / 完成 / 失败（全部失败时是 `failed`）。
+    let state_name = if state.queued {
+        "queued".to_string()
+    } else if state.running {
         "running".to_string()
     } else if state.ok_count == 0 && state.total > 0 {
         "failed".to_string()
@@ -100,20 +120,27 @@ pub(crate) fn snapshot(map: &JobMap, job_id: &str) -> Option<Value> {
         (state.done as f64 / state.total as f64).min(1.0)
     };
     // 正在下载时给「正在下的那本」（通知栏标题用）；结束后留空。
+    // 兜底：老任务没记 `current` 时回退到「上一次完成的那本」，避免通知栏空白。
     let current = if state.running {
-        state
-            .results
-            .last()
-            .and_then(|item| item.get("title").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string()
+        if state.current.is_empty() {
+            state
+                .results
+                .last()
+                .and_then(|item| item.get("title").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string()
+        } else {
+            state.current.clone()
+        }
     } else {
         String::new()
     };
+    let position = queue.position_of(job_id);
     Some(json!({
         "ok": true,
         "job_id": job_id,
         "state": state_name,
+        "position": position,
         "progress": progress,
         "current": current,
         "done": state.done,
@@ -123,10 +150,12 @@ pub(crate) fn snapshot(map: &JobMap, job_id: &str) -> Option<Value> {
         "quota_remaining": state.quota_remaining,
         "error": state.error,
         "note": state.note,
+        "created_at": state.created_at,
     }))
 }
 
 /// 一次下载任务的输入（线程里自己开数据库连接）。
+#[derive(Clone)]
 pub(crate) struct DownloadJob {
     pub job_id: String,
     pub titles: Vec<String>,
@@ -164,10 +193,396 @@ pub(crate) struct DownloadRequest {
 }
 
 /// 起后台线程执行下载；结束后写下载记录、扣减额度缓存。
-pub(crate) fn start(job: DownloadJob) {
-    let _ = std::thread::Builder::new()
-        .name("zlib-download".to_string())
-        .spawn(move || run(job));
+///
+/// v3.11：不再直接起线程，下载任务统一走 [`DownloadQueue::enqueue`] 串行执行
+/// （同一时间只跑一个任务，后加入的排队等待）。
+
+// ------------------------------------------------------------------ v3.11：串行下载队列
+
+/// 排队中的任务：完整任务 + 入队时间。
+struct QueuedJob {
+    job: DownloadJob,
+}
+
+struct QueueInner {
+    /// 等待执行的 job_id（队首最先）。
+    pending: VecDeque<String>,
+    /// 正在执行的 job_id（同一时间最多一个）。
+    running: Option<String>,
+    /// 排队中 + 运行中的任务（结束后移出；最近结果留在 `JobMap` 里供 `recent` 查询）。
+    jobs: HashMap<String, QueuedJob>,
+    /// 工作线程是否已启动（避免重复起线程）。
+    worker_started: bool,
+    /// 要求工作线程退出（`AppService` 析构时置位）。
+    shutdown: bool,
+}
+
+/// v3.11：串行下载队列。
+///
+/// - 常驻工作线程 `zlib-download-queue`：同一时间只执行一个任务；
+/// - 排队中 / 下载中的任务按「书名 + 作者」去重；
+/// - 任务结束（成功 / 失败 / 取消）时删除 `download_queue` 表里对应行；
+/// - 重启后由 `AppService::new` 读表重新入队（续跑）。
+pub(crate) struct DownloadQueue {
+    inner: Mutex<QueueInner>,
+    cond: Condvar,
+    /// 实际执行下载的函数；默认 `run_job`，测试可注入假实现（避免真联网）。
+    runner: Mutex<Arc<dyn Fn(DownloadJob) + Send + Sync>>,
+}
+
+impl DownloadQueue {
+    /// 用真实下载逻辑构造队列（生产路径）。
+    pub(crate) fn with_real_runner() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(QueueInner {
+                pending: VecDeque::new(),
+                running: None,
+                jobs: HashMap::new(),
+                worker_started: false,
+                shutdown: false,
+            }),
+            cond: Condvar::new(),
+            runner: Mutex::new(Arc::new(|job: DownloadJob| run(job))),
+        })
+    }
+
+    /// 测试用：换一个下载执行器（在入队前调用，避免真联网）。
+    pub(crate) fn set_runner(&self, runner: Arc<dyn Fn(DownloadJob) + Send + Sync>) {
+        if let Ok(mut guard) = self.runner.lock() {
+            *guard = runner;
+        }
+    }
+
+    /// 入队一个任务：标记 `queued`、写 `download_queue` 表、唤醒工作线程。
+    ///
+    /// `created_at` 传 `None` 时用当前时间（新任务）；重启续跑时传原来的值。
+    pub(crate) fn enqueue(&self, job: DownloadJob, created_at: Option<i64>) {
+        let created = created_at.unwrap_or_else(|| store::now_secs() as i64);
+        if let Ok(mut state) = job.handle.lock() {
+            state.queued = true;
+            state.running = false;
+            state.cancelled = false;
+            state.created_at = created;
+        }
+        let job_id = job.job_id.clone();
+        // 先落库（幂等：`INSERT OR REPLACE`，续跑时原行仍在，重写一次无害）。
+        if let Ok(conn) = store::open(&job.db_path) {
+            persist_enqueue(&conn, &job, created);
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            // 同任务已存在（重复入队）：不重复排。
+            if inner.jobs.contains_key(&job_id) || inner.pending.contains(&job_id) {
+                return;
+            }
+            inner.jobs.insert(job_id.clone(), QueuedJob { job });
+            inner.pending.push_back(job_id);
+        }
+        self.cond.notify_all();
+    }
+
+    /// 按「书名 + 作者」去重：已有一个排队中 / 下载中任务含相同书名与作者时，返回它的 job_id。
+    pub(crate) fn find_duplicate_job(&self, requests: &[DownloadRequest]) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        for (job_id, queued) in inner.jobs.iter() {
+            let active = inner.running.as_deref() == Some(job_id)
+                || inner.pending.iter().any(|id| id == job_id);
+            if !active {
+                continue;
+            }
+            for req in &queued.job.requests {
+                for new_req in requests {
+                    if dedupe_key(&req.title, &req.author)
+                        == dedupe_key(&new_req.title, &new_req.author)
+                    {
+                        return Some(job_id.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 排队位置：排队中为第几位（从 1 起），否则 0。
+    pub(crate) fn position_of(&self, job_id: &str) -> usize {
+        let inner = self.inner.lock().unwrap();
+        if inner.running.as_deref() == Some(job_id) {
+            return 0;
+        }
+        inner
+            .pending
+            .iter()
+            .position(|id| id == job_id)
+            .map(|index| index + 1)
+            .unwrap_or(0)
+    }
+
+    /// 当前运行中的 job_id（没有则 `None`）。
+    pub(crate) fn running_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().running.clone()
+    }
+
+    /// 排队中的 job_id（按顺序）。
+    pub(crate) fn pending_ids(&self) -> Vec<String> {
+        self.inner.lock().unwrap().pending.iter().cloned().collect()
+    }
+
+    /// 排队中 / 运行中任务的书名列表（`download.queue` 的 `titles`）。
+    pub(crate) fn job_titles(&self, job_id: &str) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .jobs
+            .get(job_id)
+            .map(|queued| queued.job.titles.clone())
+            .unwrap_or_default()
+    }
+
+    /// 排队中 / 运行中任务的作者列表（与 `titles` 下标对齐；`download.queue` 的 `authors`）。
+    ///
+    /// 客户端按「书名 + 作者」匹配书架条目，同名不同作者不串。
+    pub(crate) fn job_authors(&self, job_id: &str) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let Some(queued) = inner.jobs.get(job_id) else {
+            return Vec::new();
+        };
+        queued
+            .job
+            .titles
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                queued
+                    .job
+                    .requests
+                    .get(index)
+                    .map(|request| request.author.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// 取消一个任务。
+    ///
+    /// - 排队中：移出队列、标 `failed`、`error="已取消"`；
+    /// - 下载中：置 `cancelled`，当前这本下完就停（由 `run_job` 检查）；
+    /// - 找不到：返回 `NotFound`。
+    pub(crate) fn cancel(&self, job_id: &str) -> CancelOutcome {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.running.as_deref() == Some(job_id) {
+            if let Some(queued) = inner.jobs.get(job_id) {
+                if let Ok(mut state) = queued.job.handle.lock() {
+                    state.cancelled = true;
+                }
+            }
+            return CancelOutcome::Running;
+        }
+        if let Some(pos) = inner.pending.iter().position(|id| id == job_id) {
+            inner.pending.remove(pos);
+            if let Some(queued) = inner.jobs.remove(job_id) {
+                if let Ok(mut state) = queued.job.handle.lock() {
+                    state.queued = false;
+                    state.running = false;
+                    state.cancelled = true;
+                    state.error = "已取消".to_string();
+                }
+                if let Ok(conn) = store::open(&queued.job.db_path) {
+                    persist_delete(&conn, job_id);
+                }
+            }
+            return CancelOutcome::Queued;
+        }
+        CancelOutcome::NotFound
+    }
+
+    /// 启动常驻工作线程（每个队列只起一次）。
+    pub(crate) fn ensure_worker(self: &Arc<Self>) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.worker_started {
+                return;
+            }
+            inner.worker_started = true;
+        }
+        let queue = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("zlib-download-queue".to_string())
+            .spawn(move || worker_loop(queue));
+    }
+
+    /// 让工作线程在下一轮退出（`AppService` 析构时调用；不阻塞当前任务）。
+    pub(crate) fn shutdown(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.shutdown = true;
+        self.cond.notify_all();
+    }
+}
+
+/// 取消的结果。
+pub(crate) enum CancelOutcome {
+    /// 排队中：已移出队列并标为失败（`error="已取消"`）。
+    Queued,
+    /// 下载中：已置 `cancelled`，当前这本下完后停止。
+    Running,
+    /// 找不到这个任务。
+    NotFound,
+}
+
+/// 工作线程：串行取队头任务，额度够就跑，否则标失败跳过；收尾删除持久化行。
+///
+/// 任务从 `pending` 取出后仍留在 `jobs`（去重 / `download.queue` 的书名要用），
+/// 跑完才移除。
+fn worker_loop(queue: Arc<DownloadQueue>) {
+    loop {
+        let (job_id, job) = {
+            let mut inner = queue.inner.lock().unwrap();
+            loop {
+                if inner.shutdown {
+                    return;
+                }
+                if let Some(id) = inner.pending.pop_front() {
+                    let job = match inner.jobs.get(&id) {
+                        Some(queued) => {
+                            if let Ok(mut state) = queued.job.handle.lock() {
+                                state.queued = false;
+                                state.running = true;
+                            }
+                            queued.job.clone()
+                        }
+                        None => continue,
+                    };
+                    inner.running = Some(id.clone());
+                    break (id, job);
+                }
+                inner = queue.cond.wait(inner).unwrap();
+            }
+        };
+        // 额度用完：直接标失败、用额度文案，不下载，继续下一个（队列不会卡住）。
+        if quota_exhausted(&job) {
+            if let Ok(mut state) = job.handle.lock() {
+                state.running = false;
+                state.queued = false;
+                state.error = QUOTA_EXHAUSTED_MSG.to_string();
+            }
+        } else {
+            let runner = queue.runner.lock().unwrap().clone();
+            runner(job.clone());
+        }
+        // 任务结束（成功 / 失败 / 取消）：删掉持久化行，并移出活动表。
+        if let Ok(conn) = store::open(&job.db_path) {
+            persist_delete(&conn, &job.job_id);
+        }
+        let mut inner = queue.inner.lock().unwrap();
+        inner.jobs.remove(&job_id);
+        inner.running = None;
+        queue.cond.notify_all();
+    }
+}
+
+/// 本地缓存额度是否已用完（内存优先，冷启动回退读持久化；额度未知时不拦）。
+fn quota_exhausted(job: &DownloadJob) -> bool {
+    let quota = job
+        .quota
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned())
+        .or_else(|| {
+            let conn = store::open(&job.db_path).ok()?;
+            store::get_state(&conn, "zlib_quota")
+                .ok()
+                .flatten()
+                .and_then(|value| serde_json::from_value::<Quota>(value).ok())
+        });
+    quota
+        .map(|q| q.limit > 0 && q.remaining <= 0)
+        .unwrap_or(false)
+}
+
+/// 「书名 + 作者」去重键。
+fn dedupe_key(title: &str, author: &str) -> String {
+    format!(
+        "{}|{}",
+        title.trim().to_lowercase(),
+        author.trim().to_lowercase()
+    )
+}
+
+/// 入队时写 `download_queue` 表。
+fn persist_enqueue(conn: &Connection, job: &DownloadJob, created_at: i64) {
+    let items: Vec<Value> = job
+        .requests
+        .iter()
+        .map(|r| {
+            json!({
+                "title": r.title,
+                "author": r.author,
+                "cover": r.cover,
+                "format": r.format,
+            })
+        })
+        .collect();
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO download_queue(job_id, items, auto_shelve, status, created_at) \
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            job.job_id,
+            serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string()),
+            if job.auto_shelve { 1 } else { 0 },
+            job.shelve_status,
+            created_at,
+        ],
+    );
+}
+
+/// 任务结束时删 `download_queue` 表里对应行。
+fn persist_delete(conn: &Connection, job_id: &str) {
+    let _ = conn.execute("DELETE FROM download_queue WHERE job_id = ?1", [job_id]);
+}
+
+/// 是否已被要求取消（工作线程 / `run_job` 在每本书开始前检查）。
+fn job_cancelled(job: &DownloadJob) -> bool {
+    job.handle.lock().map(|state| state.cancelled).unwrap_or(false)
+}
+
+/// 被取消时给剩余书一条「已取消」的结果。
+fn cancelled_outcome(title: &str) -> DownloadOutcome {
+    DownloadOutcome {
+        ok: false,
+        title: title.to_string(),
+        error: "已取消".to_string(),
+        ..Default::default()
+    }
+}
+
+/// 测试替身：不联网，把任务直接标成「失败（未执行真实下载）」。
+/// 供 `handlers_net` / `handlers_bookshelf` 等用 `AppService` 的测试换掉默认 runner。
+#[cfg(test)]
+pub(crate) fn noop_runner() -> Arc<dyn Fn(DownloadJob) + Send + Sync> {
+    Arc::new(|job: DownloadJob| {
+        if let Ok(mut state) = job.handle.lock() {
+            state.running = false;
+            state.queued = false;
+            state.done = job.titles.len();
+            state.results = job
+                .titles
+                .iter()
+                .map(|title| {
+                    json!({
+                        "ok": false,
+                        "title": title,
+                        "error": "测试替身：未执行真实下载",
+                        "file": "",
+                        "ext": "",
+                        "author": "",
+                        "cover": "",
+                        "size": 0,
+                        "rating": 0.0,
+                        "seconds": 0.0,
+                    })
+                })
+                .collect();
+            state.error = "测试替身：未执行真实下载".to_string();
+        }
+    })
 }
 
 /// 一整批下载最多等 20 分钟。
@@ -245,6 +660,17 @@ fn run_job(job: DownloadJob) {
     let mut results = Vec::with_capacity(job.titles.len());
     let started = Instant::now();
     for (index, title) in job.titles.iter().enumerate() {
+        // 取消（v3.11）：当前这本已下完，剩余本不下载，统一标「已取消」。
+        if job_cancelled(&job) {
+            for remaining in job.titles.iter().skip(index) {
+                results.push(Ok(cancelled_outcome(remaining)));
+            }
+            break;
+        }
+        // 记录「正在下的这本」（`download.status` 的 `current`）。
+        if let Ok(mut state) = job.handle.lock() {
+            state.current = title.clone();
+        }
         // 整批限时：一本卡满 600 秒时，后面的书不再一本本硬等。
         if started.elapsed().as_secs() >= MAX_JOB_SECS {
             let remaining = job.titles.len() - index;
@@ -349,7 +775,9 @@ fn run_job(job: DownloadJob) {
         state.ok_count = ok_count;
         state.results = out;
         state.quota_remaining = quota_remaining;
-        if ok_count == 0 {
+        if state.cancelled {
+            state.error = "已取消".to_string();
+        } else if ok_count == 0 {
             state.error = "下载失败，请检查网络或稍后重试".to_string();
         }
     }
@@ -586,8 +1014,128 @@ fn decrement_quota(
 }
 
 #[cfg(test)]
+// ------------------------------------------------------------------ v3.11 队列测试替身（供本模块与 handlers_* 共用）
+
+/// 放行闸门（`Mutex<bool>` + `Condvar`）：测试线程打开后，所有等待的 runner 继续。
+#[cfg(test)]
+pub(crate) type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+#[cfg(test)]
+pub(crate) fn new_gate() -> Gate {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn open_gate(gate: &Gate) {
+    let (lock, cond) = &**gate;
+    *lock.lock().unwrap() = true;
+    cond.notify_all();
+}
+
+/// 假 runner：把任务标成运行，通知测试，然后阻塞等待放行；放行后全部标成功。
+#[cfg(test)]
+pub(crate) fn blocking_runner(
+    started: std::sync::mpsc::Sender<String>,
+    gate: Gate,
+) -> Arc<dyn Fn(DownloadJob) + Send + Sync> {
+    Arc::new(move |job: DownloadJob| {
+        if let Ok(mut state) = job.handle.lock() {
+            state.running = true;
+            state.queued = false;
+            state.current = job.titles.first().cloned().unwrap_or_default();
+        }
+        let _ = started.send(job.job_id.clone());
+        let (lock, cond) = &*gate;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = cond.wait(open).unwrap();
+        }
+        if let Ok(mut state) = job.handle.lock() {
+            state.running = false;
+            state.done = job.titles.len();
+            state.ok_count = job.titles.len();
+            state.results = job
+                .titles
+                .iter()
+                .map(|t| json!({"ok": true, "title": t, "error": ""}))
+                .collect();
+        }
+    })
+}
+
+/// 构造一个测试下载任务（不联网；句柄注册进 `map`，便于 `snapshot` 查询）。
+#[cfg(test)]
+pub(crate) fn test_job(map: &JobMap, job_id: &str, titles: &[&str], db_path: PathBuf) -> DownloadJob {
+    let requests: Vec<DownloadRequest> = titles
+        .iter()
+        .map(|t| DownloadRequest {
+            title: t.to_string(),
+            author: "作者".to_string(),
+            cover: String::new(),
+            format: "epub".to_string(),
+        })
+        .collect();
+    DownloadJob {
+        job_id: job_id.to_string(),
+        titles: titles.iter().map(|s| s.to_string()).collect(),
+        requests,
+        auto_shelve: false,
+        shelve_status: "want".to_string(),
+        client: Arc::new(ZlibClient::new("https://z-lib.by", "t@example.com", "p")),
+        dest_dir: PathBuf::from("/tmp/dailybooks-queue-test"),
+        prefer: None,
+        db_path,
+        password: "p".to_string(),
+        quota: Arc::new(Mutex::new(Some(Quota {
+            used: 0,
+            limit: 10,
+            remaining: 10,
+            checked_at: "2026-12-29 09:00".to_string(),
+            ..Default::default()
+        }))),
+        handle: insert_job(map, job_id, titles.len()),
+        quota_stamp: "2026-12-29 09:00".to_string(),
+        fallback_bases: Vec::new(),
+        session: Arc::new(Mutex::new(None)),
+        format_order: Vec::new(),
+        disabled_formats: Vec::new(),
+    }
+}
+
+/// 用假 runner 直接构造一个队列（不联网）。
+#[cfg(test)]
+pub(crate) fn queue_with(
+    runner: Arc<dyn Fn(DownloadJob) + Send + Sync>,
+) -> Arc<DownloadQueue> {
+    Arc::new(DownloadQueue {
+        inner: Mutex::new(QueueInner {
+            pending: VecDeque::new(),
+            running: None,
+            jobs: HashMap::new(),
+            worker_started: false,
+            shutdown: false,
+        }),
+        cond: Condvar::new(),
+        runner: Mutex::new(runner),
+    })
+}
+
+/// 轮询直到条件成立（最多 3 秒），否则 panic。
+#[cfg(test)]
+pub(crate) fn wait_until(cond: impl Fn() -> bool) {
+    for _ in 0..150 {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("等待条件超时");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AppService;
 
     #[test]
     fn job_map_prunes_finished_jobs() {
@@ -1438,5 +1986,337 @@ mod tests {
             bad.base,
             "备用入口全坏时 last_good.address 不应被改"
         );
+    }
+
+    // ---------------------------------------------------------- v3.11 AC3：串行下载队列
+
+    #[test]
+    fn queue_runs_jobs_one_at_a_time() {
+        let _home = TestHome::new();
+        let db_path = _home.0.path().join("queue-serial.db");
+        let _ = store::open(&db_path).unwrap();
+        let map = new_job_map();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let gate = new_gate();
+        let queue = queue_with(blocking_runner(started_tx, gate.clone()));
+        queue.ensure_worker();
+
+        queue.enqueue(test_job(&map, "job-a", &["书A"], db_path.clone()), None);
+        queue.enqueue(test_job(&map, "job-b", &["书B"], db_path.clone()), None);
+
+        // A 先跑；B 在 A 结束前不开始。
+        assert_eq!(
+            started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "job-a"
+        );
+        assert_eq!(queue.running_id().as_deref(), Some("job-a"), "A 应在运行");
+        assert_eq!(
+            queue.pending_ids(),
+            vec!["job-b".to_string()],
+            "B 应还在排队"
+        );
+        assert_eq!(queue.position_of("job-b"), 1, "排队位置从 1 起");
+        assert_eq!(queue.position_of("job-a"), 0, "运行中的位置为 0");
+        // 入队要写 `download_queue` 表（重启续跑靠它）。
+        let conn = store::open(&db_path).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM download_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "入队应把两个任务都写进表");
+
+        // 放行 A，B 才开跑。
+        open_gate(&gate);
+        assert_eq!(
+            started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "job-b"
+        );
+        assert_eq!(queue.running_id().as_deref(), Some("job-b"));
+
+        wait_until(|| queue.running_id().is_none());
+        queue.shutdown();
+    }
+
+    #[test]
+    fn cancel_queued_job_marks_failed_and_skips() {
+        let _home = TestHome::new();
+        let db_path = _home.0.path().join("queue-cancel-queued.db");
+        let _ = store::open(&db_path).unwrap();
+        let map = new_job_map();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let gate = new_gate();
+        let queue = queue_with(blocking_runner(started_tx, gate.clone()));
+        queue.ensure_worker();
+
+        queue.enqueue(test_job(&map, "job-a", &["书A"], db_path.clone()), None);
+        queue.enqueue(test_job(&map, "job-b", &["书B"], db_path.clone()), None);
+        assert_eq!(
+            started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "job-a",
+            "A 先跑"
+        );
+
+        // 取消排队中的 B。
+        assert!(matches!(queue.cancel("job-b"), CancelOutcome::Queued));
+        assert!(
+            !queue.pending_ids().contains(&"job-b".to_string()),
+            "B 应移出队列"
+        );
+        let snap = snapshot(&map, &queue, "job-b").expect("B 的状态应可查");
+        assert_eq!(snap["state"], "failed", "{snap}");
+        assert_eq!(snap["error"], "已取消", "{snap}");
+        assert_eq!(snap["position"], 0);
+
+        // 放行 A 后，B 不再被执行（只有 A 一个结果）。
+        open_gate(&gate);
+        wait_until(|| queue.running_id().is_none());
+        let a_snap = snapshot(&map, &queue, "job-a").unwrap();
+        assert_eq!(a_snap["state"], "done");
+        queue.shutdown();
+    }
+
+    #[test]
+    fn cancel_running_job_stops_after_current_book() {
+        let _home = TestHome::new();
+        let db_path = _home.0.path().join("queue-cancel-running.db");
+        let _ = store::open(&db_path).unwrap();
+        let map = new_job_map();
+        let (after_first_tx, after_first_rx) = std::sync::mpsc::channel();
+        let gate = new_gate();
+        let wait_gate = gate.clone();
+        // 模拟 `run_job`：每本开始前检查取消，下完第一本后等测试放行。
+        let runner: Arc<dyn Fn(DownloadJob) + Send + Sync> = Arc::new(move |job: DownloadJob| {
+            let mut results: Vec<DownloadOutcome> = Vec::new();
+            for (index, title) in job.titles.iter().enumerate() {
+                if job_cancelled(&job) {
+                    for remaining in job.titles.iter().skip(index) {
+                        results.push(cancelled_outcome(remaining));
+                    }
+                    break;
+                }
+                if let Ok(mut state) = job.handle.lock() {
+                    state.current = title.clone();
+                }
+                results.push(DownloadOutcome {
+                    ok: true,
+                    title: title.clone(),
+                    file: format!("/tmp/{title}.epub"),
+                    ext: "epub".to_string(),
+                    ..Default::default()
+                });
+                if index == 0 {
+                    let _ = after_first_tx.send(());
+                    let (lock, cond) = &*wait_gate;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cond.wait(open).unwrap();
+                    }
+                }
+            }
+            let ok_count = results.iter().filter(|r| r.ok).count();
+            if let Ok(mut state) = job.handle.lock() {
+                state.running = false;
+                state.queued = false;
+                state.done = results.len();
+                state.ok_count = ok_count;
+                state.results = results
+                    .iter()
+                    .map(|r| {
+                        json!({"ok": r.ok, "title": r.title, "error": r.error, "file": r.file, "ext": r.ext})
+                    })
+                    .collect();
+                if state.cancelled {
+                    state.error = "已取消".to_string();
+                }
+            }
+        });
+        let queue = queue_with(runner);
+        queue.ensure_worker();
+
+        queue.enqueue(test_job(&map, "job-run", &["书一", "书二"], db_path.clone()), None);
+        assert!(
+            after_first_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok(),
+            "第一本应下完"
+        );
+        // 下载中取消：置 cancelled。
+        assert!(matches!(queue.cancel("job-run"), CancelOutcome::Running));
+        open_gate(&gate);
+
+        wait_until(|| {
+            snapshot(&map, &queue, "job-run")
+                .map(|s| s["state"].as_str() != Some("running"))
+                .unwrap_or(false)
+        });
+        let snap = snapshot(&map, &queue, "job-run").unwrap();
+        assert_eq!(snap["ok_count"], 1, "第一本成功：{snap}");
+        assert_eq!(snap["done"], 2, "两本都记录了（第二本标已取消）：{snap}");
+        assert_eq!(snap["results"][1]["error"], "已取消", "{snap}");
+        assert_eq!(snap["error"], "已取消", "{snap}");
+        queue.shutdown();
+    }
+
+    #[test]
+    fn queue_skips_job_when_quota_used_up() {
+        let _home = TestHome::new();
+        let db_path = _home.0.path().join("queue-quota.db");
+        let conn = store::open(&db_path).unwrap();
+        let map = new_job_map();
+        let mut job = test_job(&map, "job-q", &["书X"], db_path.clone());
+        job.quota = Arc::new(Mutex::new(Some(Quota {
+            used: 10,
+            limit: 10,
+            remaining: 0,
+            checked_at: "2026-12-29 09:00".to_string(),
+            ..Default::default()
+        })));
+        // 若额度检查失效、runner 被调用，测试立即失败。
+        let queue = queue_with(Arc::new(|_job: DownloadJob| {
+            panic!("额度用完不应执行下载");
+        }));
+        queue.ensure_worker();
+        queue.enqueue(job, None);
+
+        wait_until(|| {
+            snapshot(&map, &queue, "job-q")
+                .map(|s| s["state"].as_str() == Some("failed"))
+                .unwrap_or(false)
+        });
+        let snap = snapshot(&map, &queue, "job-q").unwrap();
+        assert_eq!(snap["state"], "failed");
+        assert!(
+            snap["error"].as_str().unwrap().contains("额度已用完"),
+            "{snap}"
+        );
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM download_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "额度用完的任务结束后应删表行");
+        queue.shutdown();
+    }
+
+    #[test]
+    fn download_queue_dedupes_same_title_author() {
+        let _home = TestHome::new();
+        let db_path = _home.0.path().join("queue-dedupe.db");
+        let _ = store::open(&db_path).unwrap();
+        let map = new_job_map();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let gate = new_gate();
+        let queue = queue_with(blocking_runner(started_tx, gate.clone()));
+        queue.ensure_worker();
+
+        queue.enqueue(test_job(&map, "job-dup", &["同一本书"], db_path.clone()), None);
+        assert_eq!(
+            started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "job-dup"
+        );
+        // 同「书名 + 作者」再入队 → 返回已有 job_id。
+        let dup_req = vec![DownloadRequest {
+            title: "同一本书".to_string(),
+            author: "作者".to_string(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            queue.find_duplicate_job(&dup_req).as_deref(),
+            Some("job-dup"),
+            "同书名同作者应去重"
+        );
+        // 不同作者不串。
+        let diff_req = vec![DownloadRequest {
+            title: "同一本书".to_string(),
+            author: "别的作者".to_string(),
+            ..Default::default()
+        }];
+        assert!(
+            queue.find_duplicate_job(&diff_req).is_none(),
+            "作者不同不应去重"
+        );
+        open_gate(&gate);
+        wait_until(|| queue.running_id().is_none());
+        queue.shutdown();
+    }
+
+    #[test]
+    fn queue_persists_and_resumes_after_restart() {
+        // 入队后重建 AppService（同一临时库），断言任务重新出现且状态 queued。
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("创建临时数据目录失败");
+        let db = dir.path().to_path_buf();
+        let job_id = "resume-job-123".to_string();
+        {
+            // 第一个服务：模拟「上次运行入队后进程退出」——直接往表里留一行。
+            let svc = AppService::new(Some(db.clone())).expect("创建服务失败");
+            seed_zlib_for_queue_test(&svc);
+            let conn = svc.conn().expect("连接失败");
+            conn.execute(
+                "INSERT INTO download_queue(job_id, items, auto_shelve, status, created_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    job_id,
+                    json!([{"title": "斗破苍穹", "author": "天蚕土豆", "cover": "", "format": "epub"}]).to_string(),
+                    1,
+                    "want",
+                    store::now_secs() as i64,
+                ],
+            )
+            .expect("写表失败");
+        }
+        // 第二个服务（模拟重启）：续跑同一任务，job_id 沿用。
+        let release_gate = new_gate();
+        let svc2 = crate::AppService::new_with_runner(
+            Some(db),
+            blocking_runner(std::sync::mpsc::channel().0, release_gate.clone()),
+        )
+        .expect("重启服务失败");
+        let snap = svc2.dispatch("download.status", &json!({"job_id": job_id}));
+        assert_eq!(snap["job_id"], job_id, "{snap}");
+        let state = snap["state"].as_str().unwrap_or("");
+        assert!(
+            state == "queued" || state == "running",
+            "重启后任务应重新出现（queued/running），实际 {state}：{snap}"
+        );
+        assert_eq!(snap["total"], 1, "{snap}");
+        // 额度：重启后任务被工作线程接走前，仍留在队列里。
+        assert!(
+            svc2.download_queue.running_id().as_deref() == Some(job_id.as_str())
+                || svc2.download_queue.pending_ids().contains(&job_id),
+            "任务应在活动队列里"
+        );
+        open_gate(&release_gate); // 放行，让任务收尾（不阻塞测试结束）
+        drop(svc2);
+        drop(guard);
+    }
+
+    /// 给队列续跑测试种子一个「已登录」的账号与可用额度（不联网）。
+    fn seed_zlib_for_queue_test(svc: &AppService) {
+        let conn = svc.conn().expect("连接失败");
+        let key = svc.secret_key_path();
+        store::set_secret_with_key(
+            &conn,
+            &key,
+            dailybooks_core::config::SECRET_ZLIB_EMAIL,
+            "t@example.com",
+        )
+        .expect("写邮箱失败");
+        store::set_secret_with_key(
+            &conn,
+            &key,
+            dailybooks_core::config::SECRET_ZLIB_PASSWORD,
+            "secret",
+        )
+        .expect("写密码失败");
+        store::set_state(
+            &conn,
+            "zlib_quota",
+            &json!({
+                "used": 0,
+                "limit": 10,
+                "remaining": 10,
+                "reset_text": "明日 0 点",
+                "checked_at": "2026-12-29 09:00",
+            }),
+        )
+        .expect("写额度失败");
     }
 }

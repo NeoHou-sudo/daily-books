@@ -77,12 +77,16 @@ class _ScriptBridge extends NativeBridge {
 class _ShelfBridge extends NativeBridge {
   _ShelfBridge({
     this.jobId = 'j1',
+    this.downloadError = '',
     this.status = const <Map<String, dynamic>>[],
   }) {
     available = true;
   }
 
   final String jobId;
+
+  /// v3.11 AC2：`bookshelf.add` 排队失败时回传的 `download_error`（没有 `job_id`）。
+  final String downloadError;
   final List<Map<String, dynamic>> status;
   final List<Map<String, dynamic>> shelfAdds = <Map<String, dynamic>>[];
   int statusCalls = 0;
@@ -95,7 +99,12 @@ class _ShelfBridge extends NativeBridge {
     switch (method) {
       case 'bookshelf.add':
         shelfAdds.add(Map<String, dynamic>.from(params));
-        if (jobId.isEmpty) return <String, dynamic>{'ok': true};
+        if (jobId.isEmpty) {
+          if (downloadError.isNotEmpty) {
+            return <String, dynamic>{'ok': true, 'download_error': downloadError};
+          }
+          return <String, dynamic>{'ok': true};
+        }
         return <String, dynamic>{'ok': true, 'job_id': jobId};
       case 'download.status':
         final int index =
@@ -185,11 +194,19 @@ class _ZlibBridge extends NativeBridge {
 
 /// 书籍详情页用的假引擎。
 class _DetailBridge extends NativeBridge {
-  _DetailBridge({this.status = const <Map<String, dynamic>>[]}) {
+  _DetailBridge({
+    this.status = const <Map<String, dynamic>>[],
+    this.jobId = 'j1',
+    this.downloadError = '',
+  }) {
     available = true;
   }
 
   final List<Map<String, dynamic>> status;
+
+  /// v3.11 AC2：`bookshelf.add` 排队失败时回传的 `download_error`（没有 `job_id`）。
+  final String jobId;
+  final String downloadError;
   final List<Map<String, dynamic>> shelfAdds = <Map<String, dynamic>>[];
   int statusCalls = 0;
   int zlibStatusCalls = 0;
@@ -209,7 +226,13 @@ class _DetailBridge extends NativeBridge {
         };
       case 'bookshelf.add':
         shelfAdds.add(Map<String, dynamic>.from(params));
-        return <String, dynamic>{'ok': true, 'job_id': 'j1'};
+        if (jobId.isEmpty) {
+          if (downloadError.isNotEmpty) {
+            return <String, dynamic>{'ok': true, 'download_error': downloadError};
+          }
+          return <String, dynamic>{'ok': true};
+        }
+        return <String, dynamic>{'ok': true, 'job_id': jobId};
       case 'download.status':
         final int index =
             statusCalls < status.length ? statusCalls : status.length - 1;
@@ -532,6 +555,32 @@ void main() {
     expect(bridge.statusCalls, 0);
   });
 
+  testWidgets('推荐卡片加入书架：没排上队且引擎回传 download_error 时，提示里写出原因',
+      (WidgetTester tester) async {
+    // v3.11 AC2：额度用尽等排队失败，`bookshelf.add` 回 `download_error`（没有 job_id）。
+    final _ShelfBridge bridge = _ShelfBridge(
+      jobId: '',
+      downloadError: '今日下载额度已用完，明天再试',
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: 170,
+            child: FeedCard(title: '甲', aspect: 2 / 3, bridge: bridge),
+          ),
+        ),
+      ),
+    ));
+
+    await tester.tap(find.byIcon(Icons.add_shopping_cart_outlined));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('已加入书架，但没开始下载：今日下载额度已用完，明天再试'), findsOneWidget);
+    expect(find.text('已加入书架：甲'), findsNothing);
+    expect(bridge.statusCalls, 0);
+  });
+
   testWidgets('详情页下载：bookshelf.add{download:true} → 轮询 → 成功提示并刷新额度',
       (WidgetTester tester) async {
     final _DetailBridge bridge = _DetailBridge(
@@ -614,6 +663,37 @@ void main() {
     expect(find.textContaining('已下载并加入书架'), findsNothing);
   });
 
+  testWidgets('详情页下载：没排上队且引擎回传 download_error 时，提示里写出原因',
+      (WidgetTester tester) async {
+    // v3.11 AC2：额度用尽等排队失败，`bookshelf.add` 回 `download_error`（没有 job_id）。
+    final _DetailBridge bridge = _DetailBridge(
+      jobId: '',
+      downloadError: '今日下载额度已用完，明天再试',
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: BookDetailScreen(
+        item: const FeedItem(title: '甲', author: '作者甲'),
+        bridge: bridge,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.dragUntilVisible(
+      find.text('从 Z-Library 下载'),
+      find.byType(ListView),
+      const Offset(0, -200),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从 Z-Library 下载'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    // 页面上的提示与提示条都带具体原因，不再只说「已加入书架」。
+    expect(find.text('已加入书架，但没开始下载：今日下载额度已用完，明天再试'), findsWidgets);
+    expect(find.text('已加入书架'), findsNothing);
+    expect(find.textContaining('已下载并加入书架'), findsNothing);
+  });
+
   testWidgets('Z-Library 下载：items 带封面/作者/格式，显示进度并在完成后刷新额度',
       (WidgetTester tester) async {
     final _ZlibBridge bridge = _ZlibBridge();
@@ -667,5 +747,26 @@ void main() {
     await tester.drag(find.byType(ListView), const Offset(0, 2000));
     await tester.pumpAndSettle();
     expect(find.textContaining('已用 3 / 10 · 剩余 7'), findsOneWidget);
+  });
+
+  test('waitDownload：引擎原因自带的「下载失败：」前缀不重复出现', () async {
+    final _ScriptBridge prefixed = _ScriptBridge(<Map<String, dynamic>>[
+      _done(<Map<String, dynamic>>[
+        <String, dynamic>{
+          'ok': false,
+          'title': '甲',
+          'error': '下载失败：打开详情页失败（HTTP 517）',
+        },
+      ]),
+    ]);
+    final DownloadPoll poll = await waitDownload(
+      prefixed,
+      jobId: 'j1',
+      title: '甲',
+      tick: const Duration(milliseconds: 1),
+    );
+    expect(poll.state, 'failed');
+    expect(poll.error, '打开详情页失败（HTTP 517）');
+    expect(poll.error!.startsWith('下载失败'), isFalse);
   });
 }

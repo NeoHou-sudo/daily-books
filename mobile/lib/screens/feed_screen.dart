@@ -321,11 +321,14 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     _coverWarm.clear();
     // 新一轮拉取时重置「被过滤」判定，避免上一轮的状态影响这一轮的空态。
     _filteredOut = false;
-    // v3.10 AC1：额度请求不再阻塞拉取（它是右侧浮条，非关键路径）。
-    unawaited(_loadQuota());
+    // v3.11 AC4：额度与推荐一起刷，两者都完成才算刷新结束（下拉 / 换一批的圈才收）。
+    final Future<void> quota = _loadQuota();
     await _ensureSynced(seq, shuffle: shuffle);
     if (seq != _seq || !mounted) return;
-    final Map<String, dynamic> res = await _fetchStart(shuffle: shuffle);
+    final Map<String, dynamic> res = await Future.wait<dynamic>(<Future<dynamic>>[
+      _fetchStart(shuffle: shuffle),
+      quota,
+    ]).then((List<dynamic> values) => values[0] as Map<String, dynamic>);
     if (seq != _seq || !mounted) return;
     _applyStart(res);
     _warmCovers(_startItems);
@@ -504,6 +507,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   /// 这里不带 shuffle：登录回来要的是「把书架标记对上」，不是换一批。
   Future<void> refresh() => _refresh();
 
+  /// v3.11 AC1：书架「去搜书」跳到推荐页后，填书名并直接开始搜索。
+  Future<void> startSearch(String query) async {
+    _searchController.text = query;
+    await _doSearch();
+  }
+
   /// 换一批：下拉与右上角按钮都走这里。
   Future<void> shuffleBatch() => _refresh(shuffle: true);
 
@@ -520,6 +529,8 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     // 只按本栏自己的 loading 挡：首屏 `feed.start` 还在返回时（`_loading` 为真），
     // 其它栏的第一页也要能取，否则首屏永远只有 `today` 一栏。
     if (column == null || column.loading) return;
+    // v3.11 AC4：栏头「刷新本栏」也顺带联网刷新一次额度。
+    if (shuffle) unawaited(_loadQuota());
     final int seq = _seq;
     final int generation = column.loadingSeq++;
     column.loading = true;

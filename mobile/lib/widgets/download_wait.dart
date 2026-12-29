@@ -56,6 +56,8 @@ class DownloadJobStatus {
     this.total = 0,
     this.error,
     this.note = '',
+    this.queued = false,
+    this.position = 0,
   });
 
   factory DownloadJobStatus.fromJson(Map<String, dynamic> json) {
@@ -69,8 +71,10 @@ class DownloadJobStatus {
     final Object? remaining = json['quota_remaining'];
     final String error = '${json['error'] ?? ''}'.trim();
     final String note = '${json['note'] ?? ''}'.trim();
+    // v3.11 AC3：排队状态由 `state == "queued"` 决定（排队时为第几位）。
+    final String state = '${json['state'] ?? ''}';
     return DownloadJobStatus(
-      state: '${json['state'] ?? ''}',
+      state: state,
       results: results,
       current: '${json['current'] ?? ''}'.trim(),
       okCount: _intOf(json['ok_count']),
@@ -80,6 +84,8 @@ class DownloadJobStatus {
       total: _intOf(json['total']),
       error: error.isEmpty ? null : error,
       note: note,
+      queued: state == 'queued',
+      position: _intOf(json['position']),
     );
   }
 
@@ -98,8 +104,82 @@ class DownloadJobStatus {
   /// 引擎给的当前步骤说明（例如「正在换入口重试…」）；为空时用默认文案。
   final String note;
 
+  /// v3.11 AC3：这个任务还在排队（没轮到下载）。
+  final bool queued;
+
+  /// v3.11 AC3：排队中的位置（从 1 起）；非排队为 0。
+  final int position;
+
   /// 任务已跑完（全部成功 / 部分成功 / 全失败都算）。
   bool get finished => state == 'done' || state == 'failed' || state == 'error';
+
+  /// v3.11 AC3：排队中的进度文案；非排队为空串。
+  String get progressText => queued ? '排队中（第 $position 位）' : '';
+}
+
+/// v3.11 AC3：`download.queue` 里的一条任务（运行中 / 排队中 / 最近结束共用）。
+class QueueJob {
+  const QueueJob({
+    required this.jobId,
+    this.titles = const <String>[],
+    this.authors = const <String>[],
+    this.state = '',
+    this.position = 0,
+    this.done = 0,
+    this.total = 0,
+    this.okCount = 0,
+    this.progress = 0,
+    this.error = '',
+    this.createdAt = 0,
+  });
+
+  factory QueueJob.fromJson(Map<String, dynamic> json) {
+    final Object? rawTitles = json['titles'];
+    final List<String> titles = rawTitles is List
+        ? rawTitles
+            .whereType<String>()
+            .map((String s) => s.trim())
+            .where((String s) => s.isNotEmpty)
+            .toList()
+        : <String>[];
+    final Object? rawAuthors = json['authors'];
+    final List<String> authors = rawAuthors is List
+        ? rawAuthors
+            .whereType<String>()
+            .map((String s) => s.trim())
+            .toList()
+        : <String>[];
+    return QueueJob(
+      jobId: '${json['job_id'] ?? ''}',
+      titles: titles,
+      authors: authors,
+      state: '${json['state'] ?? ''}',
+      position: _intOf(json['position']),
+      done: _intOf(json['done']),
+      total: _intOf(json['total']),
+      okCount: _intOf(json['ok_count']),
+      progress: json['progress'] is num ? json['progress'] as num : 0,
+      error: '${json['error'] ?? ''}'.trim(),
+      createdAt: _intOf(json['created_at']),
+    );
+  }
+
+  final String jobId;
+  final List<String> titles;
+
+  /// 与 [titles] 下标对齐的作者（引擎没有给时为空表）。
+  final List<String> authors;
+  final String state;
+  final int position;
+  final int done;
+  final int total;
+  final int okCount;
+  final num progress;
+  final String error;
+  final int createdAt;
+
+  /// 还在队列里（运行中 / 排队中），界面上要给「取消」按钮。
+  bool get active => state == 'running' || state == 'queued';
 }
 
 int _intOf(Object? raw) {
@@ -134,6 +214,9 @@ String downloadTickText(String title, int done, int total, int seconds) {
 ///
 /// 返回值：`done` / `failed`（引擎三态）、`timeout`（超时）、`cancelled`（调用方取消）。
 /// [onTick] 在每轮轮询时回调（状态 + 给界面看的文案）。
+///
+/// v3.11 AC3：任务在排队（`state == "queued"`）时不算失败——只是没轮到，
+/// 超时放宽到 30 分钟；排队期间进度文案显示「排队中（第 N 位）」。
 Future<DownloadJobStatus> waitDownloadJob(
   NativeBridge bridge, {
   required String jobId,
@@ -147,10 +230,11 @@ Future<DownloadJobStatus> waitDownloadJob(
     return const DownloadJobStatus(state: 'cancelled');
   }
   final DateTime started = DateTime.now();
-  final DateTime deadline = started.add(timeout);
   await DownloadNotification.show('每日书单', '正在下载《$title》…');
+  // v3.11 AC3：见过一次排队就把超时放宽到 30 分钟（排队只是没轮到）。
+  bool sawQueued = false;
   try {
-    while (DateTime.now().isBefore(deadline)) {
+    while (true) {
       if (isCancelled != null && isCancelled()) {
         return const DownloadJobStatus(state: 'cancelled');
       }
@@ -171,19 +255,27 @@ Future<DownloadJobStatus> waitDownloadJob(
       }
       final DownloadJobStatus status = DownloadJobStatus.fromJson(res);
       if (status.finished) return status;
+      if (status.queued) sawQueued = true;
+      final Duration limit = sawQueued ? const Duration(minutes: 30) : timeout;
+      if (!DateTime.now().isBefore(started.add(limit))) {
+        return const DownloadJobStatus(state: 'timeout');
+      }
       final int secs = DateTime.now().difference(started).inSeconds;
       final String name = status.current.isNotEmpty ? status.current : title;
-      final String message = status.note.isNotEmpty
-          ? status.note
-          : downloadTickText(name, status.done, status.total, secs);
+      final String message = status.queued
+          ? status.progressText
+          : (status.note.isNotEmpty
+              ? status.note
+              : downloadTickText(name, status.done, status.total, secs));
       DownloadNotification.update(
         '每日书单',
-        downloadProgressLine(name, status.done, status.total),
+        status.queued
+            ? status.progressText
+            : downloadProgressLine(name, status.done, status.total),
       );
       onTick?.call(status, message);
       await Future<void>.delayed(tick);
     }
-    return const DownloadJobStatus(state: 'timeout');
   } finally {
     await DownloadNotification.hide();
   }
@@ -191,6 +283,19 @@ Future<DownloadJobStatus> waitDownloadJob(
 
 /// 等后台下载任务结束：每 [tick] 问一次 `download.status`，最多等 [timeout]。
 ///
+/// 引擎的单本失败原因自带「下载失败：」前缀（`NetError::Download` 的文案），
+/// 调用方提示时还会再加一次前缀；这里统一去掉，避免出现「下载失败：下载失败：…」。
+String _stripDownloadPrefix(String raw) {
+  String text = raw.trim();
+  for (final String prefix in const <String>['下载失败：', '下载失败:']) {
+    if (text.startsWith(prefix)) {
+      text = text.substring(prefix.length).trim();
+      break;
+    }
+  }
+  return text;
+}
+
 /// 单本下载用（推荐卡片 / 详情页 / 搜索结果）；多本进度看 [waitDownloadJob]。
 /// [onTick] 在每轮轮询时回调，用于刷新界面上的进度文案。
 ///
@@ -238,15 +343,16 @@ Future<DownloadPoll> waitDownload(
     }
     final Map<String, dynamic> first = results.first;
     if (first['ok'] != true) {
-      final String reason = '${first['error'] ?? ''}'.trim();
+      final String reason = _stripDownloadPrefix('${first['error'] ?? ''}');
       return withMeta('failed', error: reason.isEmpty ? '下载失败' : reason);
     }
     return withMeta('done', ok: true, result: first);
   }
   if (job.state == 'failed' || job.state == 'error') {
-    final String reason = (job.error ?? '').trim();
-    final String firstError =
-        results.isEmpty ? '' : '${results.first['error'] ?? ''}'.trim();
+    final String reason = _stripDownloadPrefix(job.error ?? '');
+    final String firstError = results.isEmpty
+        ? ''
+        : _stripDownloadPrefix('${results.first['error'] ?? ''}');
     // 单本的具体原因优先（例如「没有可下载的版本」），没有再退回整批的错误。
     final String message = firstError.isNotEmpty
         ? firstError

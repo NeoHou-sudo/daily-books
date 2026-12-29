@@ -205,8 +205,12 @@ void main() {
     await tester.pumpWidget(_app(const AboutPage()));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('每日书单 App 3.0.0'), findsOneWidget);
+    // v3.11 AC6：版本读引擎（拿不到显示 3.11.0），许可证改 GPL-3.0。
+    expect(find.textContaining('每日书单 App 3.11.0'), findsOneWidget);
     expect(find.text('开源许可'), findsOneWidget);
+    await tester.tap(find.text('开源许可'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('GPL-3.0'), findsOneWidget);
   });
 
   testWidgets('数据页渲染本机数据与推荐设置', (WidgetTester tester) async {

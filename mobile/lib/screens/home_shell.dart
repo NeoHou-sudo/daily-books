@@ -67,7 +67,17 @@ class _HomeShellState extends State<HomeShell> {
   Widget _buildPage(int index) {
     // 开源阅读式布局：书架是首页，推荐与「我的」是新增的入口。
     if (index == 0) {
-      return BookshelfScreen(key: _shelfKey, bridge: widget.bridge);
+      return BookshelfScreen(
+        key: _shelfKey,
+        bridge: widget.bridge,
+        // v3.11 AC1：书架没文件没书源的书「去搜书」→ 切到推荐页并填书名搜索。
+        onFindBook: (String title) {
+          _select(1);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _feedKey.currentState?.startSearch(title);
+          });
+        },
+      );
     }
     if (index == 2) {
       return SettingsScreen(

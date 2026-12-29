@@ -157,6 +157,7 @@ fn bookshelf_add(svc: &AppService, params: &Value) -> Result<Value, String> {
     let item = store::add_book(&conn, &input).map_err(|e| e.to_string())?;
     // 先关掉这个连接再入队：下载线程自己会再开一个。
     drop(conn);
+    let mut download_error: Option<String> = None;
     let job_id = if want_download {
         // 幂等：入架按书名判重，下载线程里的自动入架也会再判一次重，重复点只下载一份。
         let request = crate::download_jobs::DownloadRequest {
@@ -181,6 +182,7 @@ fn bookshelf_add(svc: &AppService, params: &Value) -> Result<Value, String> {
             // 入架已经成功：下载排队失败要能看到中文原因，但整体仍算成功。
             Err(message) => {
                 eprintln!("[书架] 排队下载失败：{message}");
+                download_error = Some(message);
                 None
             }
         }
@@ -190,6 +192,10 @@ fn bookshelf_add(svc: &AppService, params: &Value) -> Result<Value, String> {
     let mut out = json!({"ok": true, "item": item});
     if let Some(id) = job_id {
         out["job_id"] = json!(id);
+    }
+    // v3.11 AC2：下载没排上队时给出中文原因（`ok` 仍为 true，条目已入架）。
+    if let Some(reason) = download_error {
+        out["download_error"] = json!(reason);
     }
     Ok(out)
 }
@@ -561,6 +567,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("创建临时数据目录失败");
         let svc = AppService::new(Some(dir.path().to_path_buf()))
             .expect("创建测试服务失败");
+        // v3.11：队列默认用真实下载逻辑（会联网）；测试换成不联网的替身。
+        svc.download_queue
+            .set_runner(crate::download_jobs::noop_runner());
         Box::leak(Box::new(dir));
         (svc, guard)
     }
@@ -843,6 +852,49 @@ mod tests {
             svc.download_jobs.lock().unwrap().len(),
             2,
             "额度用尽不该起线程"
+        );
+    }
+
+    #[test]
+    fn bookshelf_add_with_download_returns_download_error_when_quota_used_up() {
+        let (svc, _guard) = service();
+        seed_zlib(&svc);
+        // 额度用完。
+        let conn = svc.conn().expect("连接数据库失败");
+        store::set_state(
+            &conn,
+            "zlib_quota",
+            &json!({"used": 10, "limit": 10, "remaining": 0, "reset_text": "", "checked_at": "2026-12-27 09:00"}),
+        )
+        .expect("写额度失败");
+        drop(conn);
+        {
+            let mut guard = svc.zlib_quota.lock().unwrap();
+            *guard = Some(dailybooks_net::zlib::Quota {
+                used: 10,
+                limit: 10,
+                remaining: 0,
+                checked_at: "2026-12-27 09:00".to_string(),
+                ..Default::default()
+            });
+        }
+        // v3.11 AC2：入架成功（ok=true），但下载没排上队，返回体带 download_error。
+        let blocked = svc.dispatch("bookshelf.add", &json!({"title": "额度用尽", "download": true}));
+        assert_eq!(blocked["ok"], true, "入架本身应成功：{blocked}");
+        assert_eq!(blocked["item"]["title"], "额度用尽", "{blocked}");
+        assert!(blocked.get("job_id").is_none(), "{blocked}");
+        assert!(
+            blocked["download_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("额度已用完")),
+            "应给出中文原因：{blocked}"
+        );
+        // 不带 download：没有 download_error。
+        let plain = svc.dispatch("bookshelf.add", &json!({"title": "额度用尽二"}));
+        assert_eq!(plain["ok"], true, "{plain}");
+        assert!(
+            plain.get("download_error").is_none(),
+            "不下载时不该有 download_error：{plain}"
         );
     }
 }

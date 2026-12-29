@@ -174,8 +174,14 @@ class _FeedCardState extends State<FeedCard> {
       _shelved = true;
     });
     if (jobId.isEmpty) {
-      // 额度用尽 / 未配置下载：书已进书架，但没排队下载。
-      _showSnack('已加入书架：${widget.title}');
+      // v3.11 AC2：额度用尽 / 未配置下载时，引擎会回传具体原因（`download_error`）。
+      final String downloadError = '${res['download_error'] ?? ''}'.trim();
+      if (downloadError.isNotEmpty) {
+        _showSnack('已加入书架，但没开始下载：$downloadError');
+      } else {
+        // 额度用尽 / 未配置下载：书已进书架，但没排队下载。
+        _showSnack('已加入书架：${widget.title}');
+      }
       return;
     }
     _showSnack('已加入书架，正在后台下载…');

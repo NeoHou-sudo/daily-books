@@ -189,6 +189,8 @@ pub struct AppService {
     pub(crate) zlib_sync: Arc<zlib_sync::SyncState>,
     /// 后台下载任务表（`download.run` 起线程，`download.status` 查进度）。
     pub(crate) download_jobs: download_jobs::JobMap,
+    /// v3.11：串行下载队列（同一时间只跑一个任务；重启后自动续跑）。
+    pub(crate) download_queue: Arc<download_jobs::DownloadQueue>,
 }
 
 impl AppService {
@@ -198,6 +200,22 @@ impl AppService {
     /// 进程环境变量 `DAILY_BOOKS_HOME` 指向该目录，保证 store / crypto 的全局路径函数
     /// （密钥文件 `secret.key` 等）与本次数据目录一致。并发测试请用全局 Mutex 串行化。
     pub fn new(data_home: Option<PathBuf>) -> Result<Self, String> {
+        Self::new_impl(data_home, None)
+    }
+
+    /// 测试用：用自定义下载执行器建服务（在启动续跑前换掉默认的联网下载逻辑）。
+    #[cfg(test)]
+    pub(crate) fn new_with_runner(
+        data_home: Option<PathBuf>,
+        runner: Arc<dyn Fn(download_jobs::DownloadJob) + Send + Sync>,
+    ) -> Result<Self, String> {
+        Self::new_impl(data_home, Some(runner))
+    }
+
+    fn new_impl(
+        data_home: Option<PathBuf>,
+        runner_override: Option<Arc<dyn Fn(download_jobs::DownloadJob) + Send + Sync>>,
+    ) -> Result<Self, String> {
         let home = match data_home {
             Some(path) => {
                 let mut path = expand_tilde_path(&path);
@@ -226,7 +244,12 @@ impl AppService {
             feed_sessions: Mutex::new(std::collections::HashMap::new()),
             zlib_sync: Arc::new(zlib_sync::SyncState::default()),
             download_jobs: download_jobs::new_job_map(),
+            download_queue: download_jobs::DownloadQueue::with_real_runner(),
         };
+        // 测试注入的下载执行器要在续跑 / 起线程之前生效，避免真的联网。
+        if let Some(runner) = runner_override {
+            svc.download_queue.set_runner(runner);
+        }
         // 启动时把上次的下载额度读进内存：冷启动也能按额度扣减，不再「今天一本没扣」。
         if let Some(quota) = store::get_state(&conn, "zlib_quota")
             .ok()
@@ -237,6 +260,9 @@ impl AppService {
                 *guard = Some(quota);
             }
         }
+        // v3.11 AC3：重启续跑——把上次没下完的队列重新入队，再起工作线程。
+        crate::handlers_net::resume_download_queue(&svc);
+        svc.download_queue.ensure_worker();
         svc.apply_tts_settings(&settings);
         Ok(svc)
     }
@@ -322,5 +348,12 @@ impl AppService {
             Ok(value) => value,
             Err(_) => err("后端内部错误（已捕获）"),
         }
+    }
+}
+
+impl Drop for AppService {
+    fn drop(&mut self) {
+        // 让下载队列工作线程在下一轮退出（不阻塞正在下的那本）。
+        self.download_queue.shutdown();
     }
 }

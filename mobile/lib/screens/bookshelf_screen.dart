@@ -15,7 +15,10 @@ import '../widgets/shelf_board.dart';
 import '../widgets/info_pill.dart';
 import '../widgets/tag_chip.dart';
 import '../widgets/book_rating.dart';
+import '../widgets/download_wait.dart' show QueueJob;
+import '../widgets/feed_card.dart' show feedItemFromJson;
 import 'achievements_screen.dart';
+import 'book_detail_screen.dart';
 import 'reader_screen.dart';
 
 /// 开源阅读能解析的本地格式见 `../reader/legado_channel.dart` 的 `legadoFormats`。
@@ -35,9 +38,12 @@ Future<bool> legadoEmbedEnabled() async {
 ///
 /// 数据全部来自 Rust 引擎（[NativeBridge]）；引擎不可用时显示提示并保留旧功能。
 class BookshelfScreen extends StatefulWidget {
-  const BookshelfScreen({super.key, this.bridge});
+  const BookshelfScreen({super.key, this.bridge, this.onFindBook});
 
   final NativeBridge? bridge;
+
+  /// v3.11 AC1：没文件没书源的书点开，「去搜书」跳到推荐页并填书名搜索。
+  final void Function(String title)? onFindBook;
 
   @override
   State<BookshelfScreen> createState() => BookshelfScreenState();
@@ -74,6 +80,13 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
 
   /// 「阅读生涯」小卡片的数据；取不到就不显示这张卡片。
   Map<String, dynamic> _lifetime = const <String, dynamic>{};
+
+  /// v3.11 AC1：当前下载队列里的任务（运行中 / 排队中）。
+  ///
+  /// 没文件没书源的书点开时用它判断「正在下载 / 排队第 N」，并给卡片状态 pill。
+  /// 主键是「书名|作者」（小写）；引擎没给作者的任务放 `_queueNoAuthor`，按书名兜底。
+  Map<String, QueueJob> _queueByKey = <String, QueueJob>{};
+  Map<String, QueueJob> _queueNoAuthor = <String, QueueJob>{};
 
   bool _selectionMode = false;
   final Set<int> _selected = <int>{};
@@ -128,12 +141,14 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     await _loadGroups();
     await _loadItems();
     await _loadLifetime();
+    await _loadQueue();
   }
 
   Future<void> _refresh() async {
     await _loadGroups();
     await _loadItems();
     await _loadLifetime();
+    await _loadQueue();
   }
 
   Future<void> _loadGroups() async {
@@ -201,6 +216,47 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     setState(() {
       _lifetime = res['ok'] == true ? res : const <String, dynamic>{};
     });
+  }
+
+  /// v3.11 AC1：读下载队列（`download.queue`），按书名记下运行中 / 排队中的任务。
+  ///
+  /// 失败不抛异常（取不到队列不影响书架显示）。
+  Future<void> _loadQueue() async {
+    final NativeBridge? bridge = _bridge;
+    if (bridge == null) return;
+    try {
+      final Map<String, dynamic> res = await bridge.call('download.queue');
+      if (!mounted || res['ok'] != true) return;
+      final Map<String, QueueJob> byKey = <String, QueueJob>{};
+      final Map<String, QueueJob> noAuthor = <String, QueueJob>{};
+      // 只关心还在队列里的（运行中 / 排队中）；最近结束的不显示下载状态。
+      for (final String key in const <String>['running', 'queued']) {
+        final Object? raw = res[key];
+        if (raw is! List) continue;
+        for (final Object? item in raw) {
+          if (item is! Map) continue;
+          final QueueJob job =
+              QueueJob.fromJson(Map<String, dynamic>.from(item));
+          for (int i = 0; i < job.titles.length; i++) {
+            final String title = job.titles[i].trim();
+            if (title.isEmpty) continue;
+            final String author =
+                i < job.authors.length ? job.authors[i].trim() : '';
+            if (author.isEmpty) {
+              noAuthor[title.toLowerCase()] = job;
+            } else {
+              byKey[_queueKey(title, author)] = job;
+            }
+          }
+        }
+      }
+      setState(() {
+        _queueByKey = byKey;
+        _queueNoAuthor = noAuthor;
+      });
+    } catch (_) {
+      // 队列取不到不影响书架。
+    }
   }
 
   void _openAchievements() {
@@ -594,11 +650,84 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         );
       }
     } else {
-      _showSnack('这本书没有可打开的本地文件或书源');
+      // v3.11 AC1：没文件没书源 → 给「去搜书 / 去详情页下载」出口，不再只弹一句提示。
+      await _showNotDownloadedDialog(entry);
       return;
     }
     if (!mounted) return;
     await _loadItems();
+  }
+
+  /// 下载队列的匹配键：「书名|作者」（都转小写、去首尾空格）。
+  static String _queueKey(String title, String author) =>
+      '${title.trim().toLowerCase()}|${author.trim().toLowerCase()}';
+
+  /// 找一本书对应的下载任务：先按「书名 + 作者」，引擎没给作者时按书名兜底。
+  QueueJob? _queueJobOf(Map<String, dynamic> entry) {
+    final String title = _textOf(entry['title'], fallback: '未命名').trim();
+    final String author = _textOf(entry['author']).trim();
+    if (author.isNotEmpty) {
+      final QueueJob? exact = _queueByKey[_queueKey(title, author)];
+      if (exact != null) return exact;
+    }
+    return _queueNoAuthor[title.toLowerCase()];
+  }
+
+  /// v3.11 AC1：没文件没书源的书点开时的出口。
+  ///
+  /// 正在下载 / 排队 → 只提示「正在下载中（排队第 N 位）」；
+  /// 否则弹对话框：去搜书（推荐页填书名搜索）或去详情页下载。
+  Future<void> _showNotDownloadedDialog(Map<String, dynamic> entry) async {
+    final String title = _textOf(entry['title'], fallback: '未命名');
+    // 先读一次最新的队列，判断这本书是否正在下载 / 排队。
+    await _loadQueue();
+    if (!mounted) return;
+    final QueueJob? job = _queueJobOf(entry);
+    if (job != null && job.active) {
+      if (job.state == 'queued') {
+        _showSnack('$title正在下载中（排队第 ${job.position} 位），下载好就能打开');
+      } else {
+        _showSnack('$title正在下载中，下载好就能打开');
+      }
+      return;
+    }
+    final bool? goSearch = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialog) => AlertDialog(
+        title: Text('$title还没下载到本地',
+            style: const TextStyle(fontSize: 15)),
+        content: const Text(
+          '它加入了书架，但当时没下载（可能是当日下载额度用完了）。'
+          '可以去详情页重新下载，或者搜一下这本书。',
+          style: TextStyle(fontSize: 13, height: 1.6),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialog).pop(true),
+            child: const Text('去搜书'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialog).pop(false),
+            child: const Text('去详情页下载'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (goSearch == true) {
+      widget.onFindBook?.call(title);
+    } else if (goSearch == false) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (BuildContext context) => BookDetailScreen(
+            item: feedItemFromJson(entry),
+            bridge: _bridge,
+          ),
+        ),
+      );
+      // 从详情页回来：书架条目可能已可打开，重新读一遍。
+      if (mounted) await _loadAll();
+    }
   }
 
   /// 本地书是否走开源阅读：开关开 + 格式受支持。
@@ -1373,7 +1502,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
             onLongPressBook: (Map<String, dynamic> entry) =>
                 _showBookActions(entry),
             progressOf: _percentOf,
-            overlayOf: _shelfRatingBadge,
+            overlayOf: _shelfOverlay,
           ),
         ),
       );
@@ -1450,6 +1579,8 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     final int pct = percent.round();
     // v3.10 AC8：我在书架里给这本书的评分（0–5 星，含明确的零分）。
     final RatingPreload rating = ratingPreloadOf(entry);
+    // v3.11 AC1：没文件没书源的书显示下载状态（下载中 / 排队第 N / 待下载）。
+    final String downloadStatus = _downloadStatusOf(entry);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -1530,6 +1661,8 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
                   InfoPill(text: _statusLabel(status)),
                   if (groupName.isNotEmpty) InfoPill(text: groupName),
                   if (category.isNotEmpty) InfoPill(text: category),
+                  // v3.11 AC1：没文件没书源的书显示下载状态 pill。
+                  if (downloadStatus.isNotEmpty) InfoPill(text: downloadStatus),
                 ],
               ),
               const SizedBox(height: 8),
@@ -1677,6 +1810,58 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         ),
       ),
     );
+  }
+
+  // ------------------------------------------------ v3.11 AC1 下载状态
+
+  /// 没文件没书源的书：显示下载状态（有任务「下载中 xx%」/「排队第 N」，没任务「待下载」）。
+  ///
+  /// 有本地文件或在线书源的书返回空串（不需要显示这个状态）。
+  String _downloadStatusOf(Map<String, dynamic> entry) {
+    final String filePath = _textOf(entry['file_path']);
+    final String sourceId = _textOf(entry['source_id']);
+    final String sourceUrl = _textOf(entry['source_url']);
+    if (filePath.isNotEmpty || sourceId.isNotEmpty || sourceUrl.isNotEmpty) {
+      return '';
+    }
+    final QueueJob? job = _queueJobOf(entry);
+    if (job == null) return '待下载';
+    if (job.state == 'queued') return '排队第 ${job.position}';
+    if (job.state == 'running') {
+      final int pct = (job.progress * 100).round().clamp(0, 100);
+      return '下载中 $pct%';
+    }
+    return '待下载';
+  }
+
+  /// 下载状态小 pill（仿真书架封面左上角用）。
+  Widget _downloadPill(String status) {
+    return Positioned(
+      left: 4,
+      top: 4,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: const Color(0xE6231C15),
+          borderRadius: BorderRadius.circular(9),
+        ),
+        child: Text(
+          status,
+          style: const TextStyle(
+              fontSize: 10, fontWeight: FontWeight.w600, color: Colors.white),
+        ),
+      ),
+    );
+  }
+
+  /// 仿真书架封面的 overlay：评分角标 + 下载状态 pill（两者可同时出现）。
+  Widget? _shelfOverlay(Map<String, dynamic> entry) {
+    final Widget? rating = _shelfRatingBadge(entry);
+    final String status = _downloadStatusOf(entry);
+    if (status.isEmpty) return rating;
+    final Widget pill = _downloadPill(status);
+    if (rating == null) return pill;
+    return Stack(children: <Widget>[rating, pill]);
   }
 
   /// 小对话框：复用详情页的星级控件（[BookRating]），选完立刻写库并刷新卡片。

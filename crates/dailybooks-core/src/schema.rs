@@ -239,6 +239,15 @@ CREATE TABLE IF NOT EXISTS card_cache (
     author     TEXT NOT NULL DEFAULT '',
     fetched_at REAL NOT NULL DEFAULT 0
 );
+
+-- v3.11 AC3: 下载队列持久化（重启后排队中的任务自动继续）
+CREATE TABLE IF NOT EXISTS download_queue (
+    job_id      TEXT PRIMARY KEY,
+    items       TEXT NOT NULL,          -- JSON: [{title, author, cover, format}]
+    auto_shelve INTEGER NOT NULL DEFAULT 1,
+    status      TEXT NOT NULL DEFAULT 'want',
+    created_at  INTEGER NOT NULL
+);
 "#;
 
 pub const SCHEMA_VERSION: &str = "3";
@@ -335,6 +344,16 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "downloads", "cover", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "douban_content", "rating", "REAL NOT NULL DEFAULT 0")?;
     ensure_column(conn, "douban_content", "votes", "INTEGER NOT NULL DEFAULT 0")?;
+    // v3.11 AC3：下载队列持久化表（旧库补建，幂等；重启后排队任务自动继续）。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS download_queue (
+            job_id      TEXT PRIMARY KEY,
+            items       TEXT NOT NULL,
+            auto_shelve INTEGER NOT NULL DEFAULT 1,
+            status      TEXT NOT NULL DEFAULT 'want',
+            created_at  INTEGER NOT NULL
+        );",
+    )?;
     let missing: i64 = conn.query_row(
         "SELECT COUNT(*) FROM catalog_books WHERE dedupe_key = ''",
         [],

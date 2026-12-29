@@ -461,9 +461,16 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       }
       final String jobId = '${added['job_id'] ?? ''}';
       if (jobId.isEmpty) {
-        // 额度用尽 / 未配置下载：书已进书架，但引擎没有排队下载。
-        setState(() => _downloadMsg = '已加入书架，但没有开始下载（今日额度可能已用尽）');
-        _snack('已加入书架');
+        // v3.11 AC2：引擎没排上队时回传具体原因（额度用完 / 未登录等）。
+        final String downloadError = '${added['download_error'] ?? ''}'.trim();
+        if (downloadError.isNotEmpty) {
+          setState(() => _downloadMsg = '已加入书架，但没开始下载：$downloadError');
+          _snack('已加入书架，但没开始下载：$downloadError');
+        } else {
+          // 额度用尽 / 未配置下载：书已进书架，但引擎没有排队下载。
+          setState(() => _downloadMsg = '已加入书架，但没有开始下载（今日额度可能已用尽）');
+          _snack('已加入书架');
+        }
         await _loadQuota();
         return;
       }
