@@ -16,6 +16,7 @@ import 'package:flutter/services.dart' show FontLoader;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/config_store.dart';
 import 'reader_theme.dart';
 import 'legado_channel.dart';
 
@@ -941,6 +942,13 @@ Future<void> syncFontFromLegado() async {
 
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     final String currentId = prefs.getString(ReaderPrefsKeys.kFontId) ?? '';
+    // v3.14：用户在 App 里明确选过字体（且不是上次从开源阅读采纳的）就以 App 为准，
+    // 不再每次启动被开源阅读的字体覆盖；没选过（或上次就是跟着开源阅读变的）才采纳。
+    final ConfigStore? cfgStore = ConfigStore.instance;
+    if (cfgStore != null && cfgStore.isUserSet(ReaderPrefsKeys.kFontId)) {
+      final String? by = cfgStore.userSetBy(ReaderPrefsKeys.kFontId);
+      if (by != 'legado') return;
+    }
     final String baseName = source.path.split(Platform.pathSeparator).last;
     final String family = _fontFamilyName(baseName);
     if (family.isEmpty) return;
@@ -967,6 +975,7 @@ Future<void> syncFontFromLegado() async {
     if (currentId != 'custom:$family') {
       await prefs.setString(ReaderPrefsKeys.kFontId, 'custom:$family');
     }
+    await cfgStore?.markUserSet(ReaderPrefsKeys.kFontId, by: 'legado');
   } catch (_) {
     // 拿不到开源阅读的字体（非 Android / 通道不可用）不影响启动。
   }

@@ -155,6 +155,15 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   /// 预热封面时最多预热几本（下一批的前若干本，别一次把整批都拉）。
   static const int _coverWarmCount = 6;
 
+  /// v3.14：后台同步最多让界面等这么久，超时后先显示本地已有推荐（同步继续在后台跑）。
+  static const int _syncPollDeadlineSecs = 20;
+
+  /// v3.14：同一时间只允许一个额度请求在飞（点多次推荐 / 多次切回前台不叠加）。
+  Future<void>? _quotaInflight;
+
+  /// v3.14：后台同步成功后，如果首屏已经先画出来了，自动再拉一次新数据。
+  bool _pendingReloadAfterSync = false;
+
   /// 首屏自动取几栏的第一页（多了让用户滑到底自己加载，避免一次打满请求）。
   static const int _initialColumns = 2;
 
@@ -321,18 +330,35 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     _coverWarm.clear();
     // 新一轮拉取时重置「被过滤」判定，避免上一轮的状态影响这一轮的空态。
     _filteredOut = false;
-    // v3.11 AC4：额度与推荐一起刷，两者都完成才算刷新结束（下拉 / 换一批的圈才收）。
-    final Future<void> quota = _loadQuota();
-    await _ensureSynced(seq, shuffle: shuffle);
-    if (seq != _seq || !mounted) return;
-    final Map<String, dynamic> res = await Future.wait<dynamic>(<Future<dynamic>>[
-      _fetchStart(shuffle: shuffle),
-      quota,
-    ]).then((List<dynamic> values) => values[0] as Map<String, dynamic>);
-    if (seq != _seq || !mounted) return;
-    _applyStart(res);
-    _warmCovers(_startItems);
-    setState(() => _loading = false);
+    try {
+      // v3.14（修 v3.11 回归）：首屏不再等联网额度，也不让额度请求排在 feed.start 前面。
+      // Rust 引擎调用是单线程排队的：先把同步状态问完、再取推荐，最后才发额度请求。
+      await _ensureSynced(seq, shuffle: shuffle);
+      if (seq != _seq || !mounted) return;
+      final Map<String, dynamic> res = await _fetchStart(shuffle: shuffle);
+      if (seq != _seq || !mounted) return;
+      _applyStart(res);
+      _warmCovers(_startItems);
+      final Future<void> quota = _loadQuota();
+      if (shuffle) {
+        // 下拉刷新 / 换一批：额度也刷新完再收圈（v3.11 AC4）。
+        await quota;
+      } else {
+        unawaited(quota);
+      }
+    } catch (e) {
+      if (seq == _seq && mounted) {
+        setState(() => _error = '加载推荐失败：$e');
+      }
+    } finally {
+      if (seq == _seq && mounted) {
+        setState(() => _loading = false);
+        if (_pendingReloadAfterSync) {
+          _pendingReloadAfterSync = false;
+          unawaited(_refresh());
+        }
+      }
+    }
   }
 
   void _clearColumns() {
@@ -358,16 +384,33 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   ///
   /// v3.7 AC3：先读本地缓存秒出，再联网刷新一次（`zlib.quota`），
   /// 刷新失败就保留缓存值，不影响推荐列表。
-  Future<void> _loadQuota() async {
+  Future<void> _loadQuota() {
+    final Future<void>? inflight = _quotaInflight;
+    if (inflight != null) return inflight;
+    final Future<void> task = _loadQuotaNow();
+    _quotaInflight = task;
+    void clear() {
+      if (identical(_quotaInflight, task)) _quotaInflight = null;
+    }
+    task.then((_) => clear(), onError: (Object _) => clear());
+    return task;
+  }
+
+  Future<void> _loadQuotaNow() async {
     final NativeBridge? bridge = _bridge;
     if (bridge == null) return;
     // v3.10 AC6：两个额度请求并行发（以前串行 await，下拉刷新要白等两个往返）。
-    final Future<Map<String, dynamic>> statusCall =
-        bridge.call('zlib.status').catchError((Object _) =>
-            const <String, dynamic>{'ok': false});
-    final Future<Map<String, dynamic>> quotaCall =
-        bridge.call('zlib.quota').catchError((Object _) =>
-            const <String, dynamic>{'ok': false});
+    // v3.14：额度是浮条上的非关键信息，最多等 5 秒；超时先不显示，别把刷新圈一直吊着。
+    const Duration limit = Duration(seconds: 5);
+    const Map<String, dynamic> failed = <String, dynamic>{'ok': false};
+    final Future<Map<String, dynamic>> statusCall = bridge
+        .call('zlib.status')
+        .timeout(limit, onTimeout: () => failed)
+        .catchError((Object _) => failed);
+    final Future<Map<String, dynamic>> quotaCall = bridge
+        .call('zlib.quota')
+        .timeout(limit, onTimeout: () => failed)
+        .catchError((Object _) => failed);
     final Map<String, dynamic> status = await statusCall;
     final Map<String, dynamic> quota = await quotaCall;
     if (!mounted) return;
@@ -403,7 +446,9 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     if (status['ok'] != true) return;
     final bool syncing = status['syncing'] == true;
     if (syncing) {
-      await _pollSync(seq, shuffle: shuffle);
+      // v3.14：已经在同步 → 放后台盯着，不挡首屏（本地已有推荐先出来）。
+      final int attempt = (status['attempt'] as num?)?.toInt() ?? 0;
+      unawaited(_trackSync(seq, attempt: attempt, shuffle: shuffle));
       return;
     }
     final Object? age = status['age_secs'];
@@ -430,76 +475,106 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       }
       return;
     }
-    _pollSync(seq, shuffle: shuffle);
+    if (sync['syncing'] != true) return; // skipped / 已完成
+    final int attempt = (sync['attempt'] as num?)?.toInt() ?? 0;
+    unawaited(_trackSync(seq, attempt: attempt, shuffle: shuffle));
   }
 
-  /// 每 1 秒问一次同步进度，显示在加载圈下面；同步结束后重拉推荐流。
-  Future<void> _pollSync(int seq, {bool shuffle = false}) async {
+  /// v3.14：盯着后台同步（不挡首屏）。
+  ///
+  /// 结束判定只看「我发起的那一轮」（`attempt` 序号）是否结束——不再拿上次残留在数据库里的
+  /// `sync_done / last_at` 猜；并且加了总时限 [_syncPollDeadlineSecs]，到点就停，
+  /// 本地推荐先显示，同步继续在后台跑。成功结束后如首屏已经画出来，会自动再拉一次新数据。
+  Future<bool> _trackSync(int seq, {required int attempt, bool shuffle = false}) async {
     final NativeBridge? bridge = _bridge;
-    if (bridge == null) return;
+    if (bridge == null) return false;
     _polling = true;
-    setState(() {
-      _syncing = true;
-      _syncStep = '正在同步 Z-Library 数据…';
-    });
-    int idleRounds = 0;
-    while (mounted && seq == _seq) {
-      Map<String, dynamic> status;
-      try {
-        status = await bridge.call('zlib.sync_status');
-      } catch (_) {
-        return;
-      }
-      if (!mounted || seq != _seq) return;
-      if (status['ok'] != true) {
-        // 引擎不认 sync_status（老版本）：不再轮询，直接去拉推荐流。
-        _stopSyncPolling();
-        return;
-      }
-      final bool syncing = status['syncing'] == true;
-      final Object? failed = status['failed'];
-      final List<String> failedText = failed is List
-          ? failed.whereType<String>().toList()
-          : <String>[];
-      final String step = '${status['step'] ?? ''}'.trim();
-      final Object? lastAt = status['last_at'];
-      final bool lastAtPos = lastAt is num && lastAt.toDouble() > 0;
+    if (mounted) {
       setState(() {
-        _syncing = syncing;
-        if (step.isNotEmpty) _syncStep = step;
+        _syncing = true;
+        _syncStep = '正在同步 Z-Library 数据…';
       });
-      if (!syncing && (status['sync_done'] == true || lastAtPos || failedText.isNotEmpty)) {
-        _stopSyncPolling();
-        if (failedText.isEmpty) {
-          await _resetAndStart(shuffle: shuffle);
-        }
-        return;
-      }
-      // 同步还没开始（引擎在排队）：隔一会儿再问，最多问几次，避免一直转圈。
-      if (!syncing) {
-        idleRounds++;
-        if (idleRounds >= 5) {
-          _stopSyncPolling();
-          return;
-        }
-      }
-      try {
-        await Future<void>.delayed(const Duration(seconds: 1));
-      } catch (_) {
-        return;
-      }
-      if (_disposed) return;
     }
-    if (seq == _seq) _stopSyncPolling();
+    int waitedSeconds = 0;
+    int idleRounds = 0;
+    try {
+      while (mounted && seq == _seq && !_disposed) {
+        Map<String, dynamic> status;
+        try {
+          status = await bridge.call('zlib.sync_status');
+        } catch (_) {
+          return false;
+        }
+        if (!mounted || seq != _seq) return false;
+        if (status['ok'] != true) return false; // 老引擎不认 sync_status
+        final bool syncing = status['syncing'] == true;
+        final Object? failed = status['failed'];
+        final List<String> failedText = failed is List
+            ? failed.whereType<String>().toList()
+            : <String>[];
+        final String step = '${status['step'] ?? ''}'.trim();
+        final Object? lastAt = status['last_at'];
+        final bool lastAtPos = lastAt is num && lastAt.toDouble() > 0;
+        final bool hasAttempt = status.containsKey('finished_attempt');
+        final int finished = (status['finished_attempt'] as num?)?.toInt() ?? 0;
+        final int current = (status['attempt'] as num?)?.toInt() ?? 0;
+        if (mounted && seq == _seq) {
+          setState(() {
+            _syncing = syncing;
+            if (step.isNotEmpty) _syncStep = step;
+          });
+        }
+        final bool doneByAttempt =
+            attempt > 0 && hasAttempt && finished >= attempt && !syncing;
+        // 兼容没有 attempt 字段的老引擎/测试假数据：沿用旧判定。
+        final bool doneLegacy = attempt == 0 &&
+            !syncing &&
+            (status['sync_done'] == true || lastAtPos || failedText.isNotEmpty);
+        if (doneByAttempt || doneLegacy) {
+          final bool ok = failedText.isEmpty;
+          // 只有带 attempt 序号的新引擎才自动重拉：老引擎/假数据没有序号，重拉会再次进入同一判定造成循环。
+          if (ok && attempt > 0) {
+            if (!_loading && !_refreshing && mounted && seq == _seq) {
+              // 首屏已经画出来了：同步完成后再拉一次新推荐（只触发一次，不递归等同步）。
+              _pendingReloadAfterSync = false;
+              unawaited(_refresh());
+            } else {
+              _pendingReloadAfterSync = true;
+            }
+          }
+          return ok;
+        }
+        // 同步还没真正开始（在排队）：最多问 5 次。
+        if (!syncing) {
+          idleRounds++;
+          if (idleRounds >= 5 || (attempt > 0 && current == 0)) return false;
+        }
+        if (waitedSeconds >= _syncPollDeadlineSecs) {
+          // 到点了还在同步：界面不再等，本地推荐照常显示。
+          return false;
+        }
+        waitedSeconds++;
+        try {
+          await Future<void>.delayed(const Duration(seconds: 1));
+        } catch (_) {
+          return false;
+        }
+      }
+      return false;
+    } finally {
+      if (seq == _seq && mounted) _stopSyncPolling();
+      _polling = false;
+    }
   }
 
   void _stopSyncPolling() {
     _polling = false;
     if (_syncing) {
-      setState(() {
-        _syncing = false;
-        _syncStep = '';
-      });
+      _syncing = false;
+      _syncStep = '';
+      if (mounted) {
+        setState(() {});
+      }
     }
   }
 
@@ -542,7 +617,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         cursor: column.cursor,
         shuffle: shuffle,
       );
-      if (!mounted || seq != _seq) return;
+      if (!mounted) return;
+      if (seq != _seq) {
+        // v3.14：新一轮刷新已经开始，但本栏还是当前请求就顺手把 loading 收掉。
+        if (column.loadingSeq == generation + 1) column.loading = false;
+        return;
+      }
       // 本栏已有更新的请求在跑（[generation] 过时）：它的结果不该覆盖新请求。
       if (column.loadingSeq != generation + 1) return;
       if (res['ok'] != true) {
@@ -579,8 +659,12 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         });
       }
     } catch (e) {
-      if (!mounted || _seq != seq || column.loadingSeq != generation + 1) return;
-      column.loading = false;
+      if (!mounted) return;
+      if (column.loadingSeq == generation + 1) column.loading = false;
+      if (_seq != seq || column.loadingSeq != generation + 1) {
+        setState(() {});
+        return;
+      }
       column.error = '加载失败：$e';
       setState(() {});
     }
@@ -736,8 +820,11 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         return res;
       }
       // feed 未实现（未知方法），继续兜底。
-    } catch (_) {
-      // 继续兜底。
+    } catch (e) {
+      // v3.14：异常要给出错误提示，不能吞成「没有推荐」。
+      if (mounted) setState(() => _error = '加载推荐失败：$e');
+      _exhausted = true;
+      return const <String, dynamic>{'ok': false, 'books': <FeedItem>[]};
     }
     _exhausted = true;
     return const <String, dynamic>{'ok': true, 'books': <FeedItem>[]};
@@ -915,16 +1002,25 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       _loading = true;
       _error = '';
     });
-    await bridge.init();
-    if (!mounted) return;
-    if (bridge.available) {
-      await _loadShelvedTitles();
-      await _resetAndStart();
-    } else {
-      setState(() {
-        _loading = false;
-        _error = bridge.lastError.isEmpty ? '仍未连接到 Rust 引擎' : bridge.lastError;
-      });
+    try {
+      await bridge.init();
+      if (!mounted) return;
+      if (bridge.available) {
+        await _loadShelvedTitles();
+        await _resetAndStart();
+      } else {
+        setState(() {
+          _loading = false;
+          _error = bridge.lastError.isEmpty ? '仍未连接到 Rust 引擎' : bridge.lastError;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '连接引擎失败：$e';
+        });
+      }
     }
   }
 
@@ -971,7 +1067,7 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     // v3.8 AC1：同步 / 首次加载 / 刷新在没书时只显示「一个」转圈 + 当前步骤。
     // v3.10 AC1：整页没有卡片时，同步 / 首次加载 / 下拉刷新 / 换一批一律只画
     // 这一个居中圈；下拉的圈在 [_buildBody] 里被换成空占位，不会出现两个。
-    if ((_syncing || _loading || _refreshing) && _hasNoCards) {
+    if ((_syncing || _loading || _refreshing) && _hasNoCards && _error.isEmpty) {
       final String step = _syncStep.isNotEmpty
           ? _syncStep
           : (_syncing
@@ -1348,8 +1444,8 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       _snack('请先登录 Z-Library，再在推荐页搜索下载');
       return;
     }
-    // 每次进入搜索页（发搜索）先刷新一次额度。
-    await _loadQuota();
+    // 每次进入搜索页（发搜索）先刷新一次额度（v3.14：不阻塞搜索本身）。
+    unawaited(_loadQuota());
     if (!mounted) return;
     setState(() {
       _searching = true;
@@ -1357,26 +1453,35 @@ class FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       _searchError = '';
     });
     final int seq = ++_searchSeq;
-    final Map<String, dynamic> res =
-        await bridge.call('zlib.search', <String, dynamic>{'keyword': keyword});
-    if (!mounted || seq != _searchSeq) return;
-    setState(() {
-      _searching = false;
-      if (res['ok'] != true) {
-        _searchError = '${res['error'] ?? '搜索失败'}';
-        return;
+    try {
+      final Map<String, dynamic> res =
+          await bridge.call('zlib.search', <String, dynamic>{'keyword': keyword});
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _searching = false;
+        if (res['ok'] != true) {
+          _searchError = '${res['error'] ?? '搜索失败'}';
+          return;
+        }
+        _searchDone = true;
+        final Object? cards = res['cards'];
+        _searchCards = cards is List
+            ? cards
+                .whereType<Map>()
+                .map((Map e) => Map<String, dynamic>.from(e))
+                .toList()
+            : <Map<String, dynamic>>[];
+        final Object? hidden = res['hidden'];
+        _searchHidden = hidden is num ? hidden.toInt() : 0;
+      });
+    } catch (e) {
+      if (mounted && seq == _searchSeq) {
+        setState(() {
+          _searching = false;
+          _searchError = '搜索失败：$e';
+        });
       }
-      _searchDone = true;
-      final Object? cards = res['cards'];
-      _searchCards = cards is List
-          ? cards
-              .whereType<Map>()
-              .map((Map e) => Map<String, dynamic>.from(e))
-              .toList()
-          : <Map<String, dynamic>>[];
-      final Object? hidden = res['hidden'];
-      _searchHidden = hidden is num ? hidden.toInt() : 0;
-    });
+    }
   }
 
   /// 搜索结果里点「下载」：`download.run`（带封面/作者/格式，`auto_shelve: true`）→ 轮询。

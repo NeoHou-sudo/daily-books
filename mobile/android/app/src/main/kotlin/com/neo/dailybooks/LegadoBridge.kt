@@ -47,6 +47,8 @@ object LegadoBridge {
                 "getReadTime" -> result.success(getReadTime(call))
                 "getFont" -> result.success(getFont())
                 "getReplaceMode" -> result.success(getReplaceMode())
+                "setReplaceMode" -> result.success(setReplaceMode(call))
+                "getReaderStyle" -> result.success(getReaderStyle())
                 else -> result.notImplemented()
             }
         }
@@ -70,11 +72,12 @@ object LegadoBridge {
             val replaceRules = call.argument<List<Map<String, Any?>>>("replaceRules")
             syncReplaceRules(replaceRules)
             val book = appDb.bookDao.getBook(bookUrl) ?: return "书未找到: $bookUrl"
-            // 开关跟着规则走：有规则就打开（EPUB 本地书默认关闭，见 Book.kt getUseReplaceRule），
-            // 没规则（总开关关 / 没有适用规则）就关掉，否则改完设置回到书里还是替换后的文字。
-            val wantReplace = !replaceRules.isNullOrEmpty()
-            if (book.getUseReplaceRule() != wantReplace) {
-                book.setUseReplaceRule(wantReplace)
+            // v3.14：有 App 规则就把这本书的替换开关打开（EPUB 本地书默认关闭，
+            // 见 Book.kt getUseReplaceRule）；App 没有适用规则时不再强制关掉 ——
+            // 那样会把用户自己在开源阅读里给这本书排好的规则一起关掉。
+            // App 同步的规则已经删空，开关留着不会有副作用。
+            if (!replaceRules.isNullOrEmpty() && !book.getUseReplaceRule()) {
+                book.setUseReplaceRule(true)
                 appDb.bookDao.update(book)
             }
             // 让开源阅读重新按最新规则处理正文：同一进程里再次打开同一本书时，阅读器会复用
@@ -189,8 +192,8 @@ object LegadoBridge {
         call.argument<String>("backgroundColor")?.takeIf { it.startsWith("#") }?.let { hex ->
             cfg.bgType = 0
             cfg.bgStr = hex
-            cfg.bgTypeNight = 0
-            cfg.bgStrNight = hex
+            // v3.14：只改白天背景；以前顺带把夜间背景也改成同一个颜色，
+            // 用户在开源阅读里单独设的夜间背景会被冲掉。
             touched = true
         }
         if (touched) ReadBookConfig.save()
@@ -231,8 +234,39 @@ object LegadoBridge {
         )
     }
 
+    /** v3.14：读开源阅读当前的阅读样式（字号 / 行距 / 翻页 / 颜色 / 字体 / 听书语速）。
+     *  App 打开书时先记一份，回到 App 时再读一次对比，用户在开源阅读里改过的项同步回 App。 */
+    fun getReaderStyle(): Map<String, Any?> {
+        val cfg = ReadBookConfig.durConfig
+        val color = cfg.curTextColor()
+        return mapOf(
+            "textSize" to ReadBookConfig.textSize,
+            "lineSpacingExtra" to ReadBookConfig.lineSpacingExtra,
+            "pageAnim" to ReadBookConfig.pageAnim,
+            "textFont" to ReadBookConfig.textFont,
+            "systemTypefaces" to AppConfig.systemTypefaces,
+            "textColor" to String.format("#%06X", color and 0xFFFFFF),
+            "bgType" to cfg.bgType,
+            "bgStr" to cfg.bgStr,
+            "bgTypeNight" to cfg.bgTypeNight,
+            "bgStrNight" to cfg.bgStrNight,
+            "ttsSpeechRate" to AppConfig.ttsSpeechRate,
+            "nightTheme" to AppConfig.isNightTheme,
+        )
+    }
+
     /** v3.13：开源阅读有没有开「手动净化规则」（开了会盖掉 App 的替换设置）。 */
     fun getReplaceMode(): Boolean = AppConfig.manualReplaceRule
+
+    /**
+     * v3.14：关闭开源阅读的「手动净化规则」（只改这一个开关）。
+     * App 打开书前发现它开着会问用户，用户点「关闭并继续」时调用。
+     */
+    fun setReplaceMode(call: MethodCall): Boolean {
+        val want = call.argument<Boolean>("enabled") ?: false
+        if (AppConfig.manualReplaceRule != want) AppConfig.manualReplaceRule = want
+        return AppConfig.manualReplaceRule == want
+    }
 
     /**
      * 把 App「文字替换」规则同步进开源阅读规则表（v3.12 AC1）。
@@ -244,7 +278,11 @@ object LegadoBridge {
      */
     private fun syncReplaceRules(rules: List<Map<String, Any?>>?) {
         val dao = appDb.replaceRuleDao
-        val mine = dao.all.filter { it.group == "每日书单" }
+        // v3.14：开源阅读的 group 是「逗号分隔的一组分组名」，用户可能把 App 规则又加进了别的分组。
+        // 以前只删 `group == "每日书单"`，加了别组的就删不掉 → 重复叠加。
+        val mine = dao.all.filter { r ->
+            (r.group ?: "").split(',', '，').any { it.trim() == "每日书单" }
+        }
         if (mine.isNotEmpty()) dao.delete(*mine.toTypedArray())
         if (rules.isNullOrEmpty()) return
         rules.forEachIndexed { i, r ->
@@ -281,9 +319,15 @@ object LegadoBridge {
         val existing = dao.getBook(file.absolutePath)
         if (existing != null) {
             // 已登记过：只补进度（首次打开），避免把已有目录解析结果覆盖掉。
-            if (progressPercent > 0f && existing.totalChapterNum > 1) {
+            // v3.14：只有开源阅读里还没读过的书才拿 App 的进度来补。
+            // 以前每次打开都按 App 的进度改 durChapterIndex，用户在开源阅读里读到后面
+            // 再切回来会被拉回旧位置（且目录标题对不上）。
+            val untouched = existing.durChapterIndex == 0 &&
+                existing.durChapterPos == 0 &&
+                existing.durChapterTime == 0L
+            if (untouched && progressPercent > 0f && existing.totalChapterNum > 1) {
                 val index = (progressPercent * (existing.totalChapterNum - 1)).roundToInt()
-                dao.update(existing.copy(durChapterIndex = index))
+                dao.update(existing.copy(durChapterIndex = index, durChapterPos = 0))
             }
             return existing.bookUrl
         }
@@ -301,7 +345,12 @@ object LegadoBridge {
         )
         // 不能拿 preview=null 去撞 (name, author) 唯一索引（LocalBook.kt:301 会抛异常），
         // 所以先按主键判空，这里必然不存在。
-        dao.insertIgnore(book)
+        // v3.14：书架上已有同名同作者的另一本书时，insertIgnore 会悄悄跳过不插入，
+        // 之后查不到这行只会报「书未找到」，让人摸不着头脑。这里直接说清楚原因。
+        val rowId = dao.insertIgnore(book)
+        if (rowId <= 0) {
+            throw IllegalStateException("开源阅读书架里已有同名同作者的书（$title - $author），请先改书名或作者再试")
+        }
         return book.bookUrl
     }
 }

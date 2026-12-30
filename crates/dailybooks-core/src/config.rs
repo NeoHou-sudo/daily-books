@@ -154,7 +154,7 @@ pub fn default_settings() -> Value {
         // ---- v3: TTS ----
         "tts_enabled": false,
         "tts_voice": "",
-        "tts_rate": 180.0,               // 词/分钟（say -r / SAPI Rate 映射）
+        "tts_rate": 1.0,                 // 朗读倍速（0.5–2.0；v3.14 前是「词/分钟」，读取时自动换算）
         "tts_auto_next": true,
         "tts_backend": "auto",           // auto | say | sapi | spd | mock
         "tts_engine": "",                // 安卓朗读引擎包名（空 = 系统默认）
@@ -296,7 +296,13 @@ fn validate_value(key: &str, value: &Value) -> Option<Value> {
         }
         "tts_rate" => {
             let f = value.as_f64()?;
-            Some(json!(f.clamp(80.0, 400.0)))
+            if !f.is_finite() {
+                return None;
+            }
+            // v3.14：统一成倍速 0.5–2.0。旧版本存的是「词/分钟」（80–400，180 = 正常语速），
+            // 大于 2.0 的值按 ÷180 换算，旧设置升级后速度不变。
+            let mult = if f > 2.0 { f / 180.0 } else { f };
+            Some(json!(mult.clamp(0.5, 2.0)))
         }
         "backup_keep_days" => {
             let n = value.as_i64()?;

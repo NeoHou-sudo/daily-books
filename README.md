@@ -51,6 +51,40 @@ MOBI / AZW3 能打开，PDF 能重排；线上书库详情直接下载；推荐�
   <img src="docs/ship/2026-12-25-android-acceptance/11-release-feed-light.jpg" width="300" alt="安卓推荐页">
 </p>
 
+## v3.14.0 新增（2026-12-30）：EPUB 替换补齐 + 推荐页不转圈 + 设置配置文件
+
+- **EPUB 替换**：自带阅读器「仅本书」规则和开源阅读同一口径（书名带冒号、旧路径都能对上）；改成排版前替换 + 支持一句话被标签拆开也能整句替换；
+  开源阅读路径不再重复叠加规则、不再强行关掉书的替换开关、开着「手动净化规则」可一键关闭并继续；打开已读的书不再被书架进度拉回旧章节；
+  保存规则时对 HTML 转义 / 标签 / 换行 / 大小写给出中文提醒。
+- **推荐页不再一直转圈**：额度请求不挡首屏，同步状态按本次序号判断结束，20 秒兜底，异常会出可重试的错误而不是无限转圈。
+- **统一配置文件**：`dailybooks-config.json` 自动保存所有非机密设置（含文字替换规则）；数据页可导出 / 导入；
+  放 `Android/data/com.neo.dailybooks/files/` 里，重装第一次启动自动读回。
+- **设置谁最后改听谁的**：App 只推自己明确改过的项给开源阅读，没改过的默认值不再覆盖；在开源阅读里改的字号 / 行距 / 翻页 / 颜色 / 字体 / 语速会同步回 App。
+- **听书语速统一 0.5–2.0 倍速**（数据页显示「1.0 倍速」）；「阅读体验」页的字号 / 行距 / 字体和阅读器、开源阅读三处一致。
+
+> 已知限制：跨标签替换只处理不含空白的普通规则；自带阅读器搜「替换后的词」搜不到；开源阅读的 EPUB 替换在转纯文字后进行；
+> 重装后字体文件需重新导入；发版 CI 仍是调试签名。明细见验收记录。
+
+验收记录：[v3.14](docs/ship/2026-12-30-v314-evidence/)
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/02-builtin-animalfarm.jpg" width="230"><br>自带阅读器 EPUB：前言 Animal Farm → ANIMALFARM</td>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/03-builtin-stopthink.jpg" width="230"><br>自带阅读器 EPUB：crimestop → STOPTHINK</td>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/04-crossnode.jpg" width="230"><br>一句话被标签拆开也能整句替换</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/05-manual-dialog.jpg" width="230"><br>开源阅读开着「手动净化规则」：可一键关闭并继续</td>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/06-data-config.jpg" width="230"><br>数据页新增「导出 / 导入配置文件」</td>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/07-data-tts-speed.jpg" width="230"><br>听书语速统一为 1.0 倍速（0.5–2.0）</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/08-reader-prefs.jpg" width="230"><br>阅读体验页：改字号同时写进阅读器 / 开源阅读 / 配置</td>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/09-feed-loaded.jpg" width="230"><br>推荐页正常出卡片，不再一直转圈</td>
+    <td align="center"><img src="docs/ship/2026-12-30-v314-evidence/shots/10-about-314.jpg" width="230"><br>关于页显示 3.14.0</td>
+  </tr>
+</table>
+
 ## v3.13.0 新增（2026-12-29）：替换根因修复 + 阅读时长 / 书内搜索 / 自定义字体（双向）打通 + 阅读设置同步进开源阅读
 
 - **替换「还是不好使」的根因修掉**：OCR 重排入口不再把替换规则清掉；「仅本书」规则填书名、旧路径、开源阅读拷贝路径都能对上；

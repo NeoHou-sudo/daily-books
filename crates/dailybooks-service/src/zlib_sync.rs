@@ -53,6 +53,10 @@ struct Inner {
     counts: Counts,
     failed: Vec<String>,
     truncated: bool,
+    /// v3.14：本次同步的序号（每次新起同步 +1），前端用它判断「我发起的那次」是否结束。
+    attempt: u64,
+    /// v3.14：已经结束的最近一次同步序号（正常结束 / 出错 / panic 都会写）。
+    finished_attempt: u64,
 }
 
 /// 当前同步的实时状态（存在 `AppService` 里，线程和 handler 共享）。
@@ -77,14 +81,27 @@ impl SyncState {
             return false;
         }
         if let Ok(mut inner) = self.inner.lock() {
-            *inner = Inner::default();
+            let next = inner.attempt + 1;
+            // 保留上一轮的「已完成序号」，只把它当成历史；新一轮结束前 finished 不会追上 attempt。
+            let prev_finished = inner.finished_attempt.max(inner.attempt);
+            *inner = Inner {
+                attempt: next,
+                finished_attempt: prev_finished,
+                ..Inner::default()
+            };
         }
         true
+    }
+
+    /// 当前这次同步的序号（`try_begin` 成功后有效）。
+    pub(crate) fn current_attempt(&self) -> u64 {
+        self.inner.lock().map(|g| g.attempt).unwrap_or(0)
     }
 
     pub(crate) fn finish(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.step.clear();
+            inner.finished_attempt = inner.attempt;
         }
         self.running.store(false, Ordering::SeqCst);
     }
@@ -119,6 +136,8 @@ impl SyncState {
             "counts": inner.counts,
             "failed": inner.failed,
             "truncated": inner.truncated,
+            "attempt": inner.attempt,
+            "finished_attempt": inner.finished_attempt,
         })
     }
 }
@@ -151,8 +170,12 @@ pub(crate) fn start(job: SyncJob) -> bool {
         .name("zlib-sync".to_string())
         .spawn(move || {
             let guard = ResetGuard(state.clone());
-            if let Err(e) = run(&job) {
-                state.set_failed(vec![format!("同步失败：{e}")], false);
+            // v3.14：同步线程 panic 也要落一个失败态，不能让前端看到「结束了但没失败也没新数据」。
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)));
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => state.set_failed(vec![format!("同步失败：{e}")], false),
+                Err(_) => state.set_failed(vec!["同步失败：内部错误".to_string()], false),
             }
             drop(guard);
         });
@@ -503,6 +526,10 @@ fn preheat_searches(
     state.set_step("正在预热搜索缓存…", 70);
     let day = store::today_local();
     recommender::preheat_search_cache(conn, keywords, &day, &|kw| {
+        // v3.14：逐个词检查总预算，超了就不再联网（以前只在进循环前查一次，最多被拖到 16 个词）。
+        if started.elapsed() > TOTAL_BUDGET - SEARCH_PREHEAT_BUDGET {
+            return Vec::new();
+        }
         if kw.starts_with("完结") || kw == "全本" || kw == "全集" || kw == "套装" {
             // 全本栏目的词带年份筛（实测 102 → 34 条）。
             client.search_years(kw, taxonomy::COMPLETE_YEAR_FROM, "")
@@ -622,4 +649,47 @@ fn spawn_enrich_content(db_path: PathBuf) {
 /// 把 `zlib_sync` 状态重置为空（退出登录用）。
 pub(crate) fn clear_state(conn: &Connection) {
     let _ = store::set_state(conn, SYNC_STATE_KEY, &Value::Null);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v3.14：同步序号——try_begin 抢到后 attempt +1、结束时 finished_attempt 追上；
+    /// 重复 try_begin 被单飞挡住，不改变序号。
+    #[test]
+    fn attempt_and_finished_attempt_track_each_round() {
+        let state = SyncState::default();
+        assert_eq!(state.current_attempt(), 0);
+        assert_eq!(state.snapshot()["attempt"], 0);
+        assert_eq!(state.snapshot()["finished_attempt"], 0);
+
+        assert!(state.try_begin());
+        assert!(!state.try_begin(), "同步进行中不能再抢到第二次");
+        assert_eq!(state.current_attempt(), 1);
+        let snap = state.snapshot();
+        assert_eq!(snap["attempt"], 1);
+        assert_eq!(snap["finished_attempt"], 0, "还没结束前 finished 不追上");
+        assert_eq!(snap["syncing"], true);
+
+        state.finish();
+        let snap = state.snapshot();
+        assert_eq!(snap["attempt"], 1);
+        assert_eq!(snap["finished_attempt"], 1);
+        assert_eq!(snap["syncing"], false);
+
+        assert!(state.try_begin(), "上一轮结束后允许再开一轮");
+        assert_eq!(state.current_attempt(), 2);
+        let snap = state.snapshot();
+        assert_eq!(snap["attempt"], 2);
+        assert_eq!(snap["finished_attempt"], 1);
+
+        // 失败状态带进快照，但序号不乱。
+        state.set_failed(vec!["同步失败：测试".to_string()], false);
+        state.finish();
+        let snap = state.snapshot();
+        assert_eq!(snap["attempt"], 2);
+        assert_eq!(snap["finished_attempt"], 2);
+        assert!(!snap["failed"].as_array().unwrap().is_empty());
+    }
 }

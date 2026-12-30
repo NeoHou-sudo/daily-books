@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart' show SelectionArea, SelectedContent;
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/config_store.dart';
 import '../reader/bookmarks.dart';
 import '../reader/epub_pdf_view.dart';
 import '../reader/page_turn.dart';
@@ -583,6 +584,19 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
+  /// v3.14：给自带阅读器（EPUB / PDF 的 WebView）用的规则 JSON。
+  ///
+  /// 先用和开源阅读同一套 `rulesForBook` 按书名/路径归一化过滤，再把 scope/excludeScope
+  /// 清空（已按书筛过），这样自带阅读器和开源阅读对「仅本书」的判定完全一致。
+  String _builtinReplaceRulesJson() {
+    final List<ReplaceRule> picked = _replaceRules
+        .rulesForBook(bookKey: _replaceBookKey, title: _bookTitle)
+        .map((ReplaceRule r) => r.copyWith(scope: '', excludeScope: ''))
+        .toList();
+    return ReplaceRuleStore(enabled: _replaceRules.enabled, rules: picked)
+        .encodeJson();
+  }
+
   /// 对一段正文 / 标题执行当前替换规则（总开关关着或没有规则时原样返回）。
   Future<String> _applyRules(String text, {bool isTitle = false}) async {
     final ReplaceRuleStore store = _replaceRules;
@@ -592,6 +606,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         text,
         store.rules,
         bookKey: _replaceBookKey,
+        title: _bookTitle,
         isTitle: isTitle,
       );
       return result.text;
@@ -1363,6 +1378,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     try {
       await widget.bridge.call('settings.update', patch);
     } catch (_) {}
+    // v3.14：阅读设置改了同步写进统一配置文件。
+    unawaited(ConfigStore.instance?.persist() ?? Future<void>.value());
   }
 
   /// 应用新的阅读配置（字号 / 行距 / 背景 / 翻页方式…），并重排分页。
@@ -1372,6 +1389,8 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _applyConfig(ReaderConfig config) async {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await config.persist(prefs);
+    // v3.14：阅读器配置立刻进统一配置文件（不等防抖，退出阅读页时也不怕丢）。
+    unawaited(ConfigStore.instance?.persist() ?? Future<void>.value());
     final bool typographyChanged = config.fontSize != _config.fontSize ||
         config.lineHeight != _config.lineHeight ||
         config.paragraphSpacing != _config.paragraphSpacing ||
@@ -3255,7 +3274,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                 fontSize: _config.fontSize,
                 lineHeight: _config.lineHeight,
                 // 首屏就带上当前规则；规则变更走 setReplaceRules 下发，不重建 WebView。
-                replaceRulesJson: _replaceRules.encodeJson(),
+                replaceRulesJson: _builtinReplaceRulesJson(),
                 bookKey: _replaceBookKey,
               ),
             ),
@@ -3299,7 +3318,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _applyPdfReplaceRules() async {
     final PdfReaderViewState? state = _pdfKey.currentState;
     if (state == null) return;
-    await state.setReplaceRules(_replaceRules.encodeJson(), bookKey: _replaceBookKey);
+    await state.setReplaceRules(_builtinReplaceRulesJson(), bookKey: _replaceBookKey);
   }
 
   /// 把当前排版配置（字号 / 行距 / 段距 / 对齐 / 首行缩进 / 字重 / 页边距 / 字体族）
@@ -3333,7 +3352,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _applyEpubReplaceRules() async {
     final EpubReaderViewState? state = _epubKey.currentState;
     if (state == null) return;
-    await state.setReplaceRules(_replaceRules.encodeJson(), bookKey: _replaceBookKey);
+    await state.setReplaceRules(_builtinReplaceRulesJson(), bookKey: _replaceBookKey);
   }
 
   /// EPUB / PDF 翻页（按钮与滑动都走这里）。动画按设置里的「翻页方式」播：

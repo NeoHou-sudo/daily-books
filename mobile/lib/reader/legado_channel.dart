@@ -75,6 +75,21 @@ class LegadoBridge {
     return res == true;
   }
 
+  /// v3.14：读开源阅读当前的阅读样式（字号 / 行距 / 翻页 / 颜色 / 字体 / 听书语速）。
+  Future<Map<String, Object>?> getReaderStyle() async {
+    final dynamic res = await _channel.invokeMethod('getReaderStyle');
+    if (res is Map) return Map<String, Object>.from(res);
+    return null;
+  }
+
+  /// v3.14：设置开源阅读的「手动净化规则」开关（App 弹窗里用户点「关闭并继续」时用）。
+  Future<bool> setReplaceMode(bool enabled) async {
+    final dynamic res = await _channel.invokeMethod('setReplaceMode', <String, Object>{
+      'enabled': enabled,
+    });
+    return res == true;
+  }
+
   /// 读回阅读进度。行不存在时返回 null。
   ///
   /// 字段：`durChapterIndex` / `durChapterPos` / `durChapterTitle` /

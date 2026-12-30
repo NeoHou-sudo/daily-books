@@ -12,6 +12,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel, MissingPluginException;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/config_store.dart';
+
 /// 电量通道的原生方法名。
 const String batteryChannelName = 'dailybooks/battery';
 
@@ -771,6 +773,8 @@ class ReaderConfig {
         await prefs.setString(entry.key, '$value');
       }
     }
+    // v3.14：阅读设置改动后写进统一配置文件（延迟合并，滑块拖动不会连写）。
+    ConfigStore.schedulePersist();
   }
 
   /// 自定义文字色是否启用（空串表示用主题色）。

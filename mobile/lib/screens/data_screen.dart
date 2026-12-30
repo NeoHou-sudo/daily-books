@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api/gateway.dart';
+import '../config/config_store.dart';
 import '../local/local_client.dart';
 import '../rust/native_bridge.dart';
 import '../theme/app_theme.dart';
@@ -35,7 +38,8 @@ class _DataPageState extends State<DataPage> {
 
   // ---- 听书 TTS
   bool _ttsEnabled = false;
-  double _ttsRate = 180;
+  /// 朗读倍速（0.5–2.0）。v3.14 起统一成倍速；旧版本存的「词/分钟」读取时换算。
+  double _ttsRate = 1.0;
   bool _ttsAutoNext = true;
   bool _ttsSaving = false;
 
@@ -134,7 +138,7 @@ class _DataPageState extends State<DataPage> {
         final Object? rate = s['tts_rate'];
         setState(() {
           _ttsEnabled = s['tts_enabled'] == true;
-          _ttsRate = rate is num ? rate.toDouble().clamp(80.0, 400.0).toDouble() : 180.0;
+          _ttsRate = _normalizeTtsRate(rate);
           _ttsAutoNext = s['tts_auto_next'] != false;
         });
       }
@@ -194,6 +198,7 @@ class _DataPageState extends State<DataPage> {
         'book_count': _bookCount,
         'explore_ratio': _explore,
       });
+      await ConfigStore.instance?.persist();
       if (!mounted) return;
       setState(() {
         _savedBookCount = _bookCount;
@@ -291,6 +296,9 @@ class _DataPageState extends State<DataPage> {
       'tts_rate': _ttsRate,
       'tts_auto_next': _ttsAutoNext,
     });
+    if (res['ok'] == true) {
+      await ConfigStore.instance?.persist();
+    }
     if (!mounted) return;
     setState(() => _ttsSaving = false);
     if (res['ok'] != true) {
@@ -325,6 +333,7 @@ class _DataPageState extends State<DataPage> {
     final Map<String, dynamic> res = await bridge.call('backup.webdav.set', params);
     if (!mounted) return false;
     if (res['ok'] == true) {
+      await ConfigStore.instance?.persist();
       setState(() {
         if (password.isNotEmpty) {
           _webdavHasPassword = true;
@@ -615,6 +624,7 @@ class _DataPageState extends State<DataPage> {
               const SizedBox(height: 12),
             ],
             _dataCard(),
+            _configFileCard(),
             _recommendCard(),
             _tasteCard(),
             _ttsCard(),
@@ -662,6 +672,74 @@ class _DataPageState extends State<DataPage> {
       Text(
         '在电脑端打开 http://127.0.0.1:8000/api/export/bundle 导出 JSON 文件，传到手机后在上面「导入桌面数据」选择即可（纯本地解析）。',
         style: TextStyle(fontSize: 11, color: kMuted, height: 1.5),
+      ),
+    ]);
+  }
+
+  /// v3.14：统一配置文件——导出到手机可见目录 / 从文件导入。
+  Future<void> _exportConfig() async {
+    final ConfigStore? store = ConfigStore.instance;
+    if (store == null) {
+      _showSnack('配置文件还没准备好');
+      return;
+    }
+    final String? path = await store.exportToExternal();
+    if (!mounted) return;
+    if (path != null) {
+      _showSnack('已导出到：$path');
+    } else {
+      _showSnack('已导出到：${store.file?.path ?? 'App 私有目录'}');
+    }
+  }
+
+  Future<void> _importConfigFile() async {
+    final ConfigStore? store = ConfigStore.instance;
+    if (store == null) {
+      _showSnack('配置文件还没准备好');
+      return;
+    }
+    try {
+      const XTypeGroup group =
+          XTypeGroup(label: '配置文件', extensions: <String>['json']);
+      final XFile? file = await openFile(acceptedTypeGroups: <XTypeGroup>[group]);
+      if (file == null) return;
+      final ConfigImportResult res = await store.importFile(File(file.path));
+      if (!mounted) return;
+      _showSnack(res.message);
+      if (res.ok) await _load();
+    } catch (error) {
+      if (mounted) _showSnack('导入失败：$error');
+    }
+  }
+
+  Widget _configFileCard() {
+    return _card('配置文件（换手机 / 重装后自动恢复设置）', <Widget>[
+      Text(
+        '所有设置（主题、阅读样式、听书语速、推荐设置等）会自动保存在 App 的配置文件里。'
+        '换手机或卸载重装后，把导出的 dailybooks-config.json 放到 '
+        'Android/data/com.neo.dailybooks/files/ 目录，第一次打开 App 会自动读取；'
+        '也可以在这里手动导入。',
+        style: TextStyle(fontSize: 11, color: kMuted, height: 1.5),
+      ),
+      const SizedBox(height: 8),
+      Row(
+        children: <Widget>[
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _exportConfig,
+              icon: const Icon(Icons.upload_file_outlined, size: 18),
+              label: const Text('导出配置文件'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _importConfigFile,
+              icon: const Icon(Icons.download_outlined, size: 18),
+              label: const Text('导入配置文件'),
+            ),
+          ),
+        ],
       ),
     ]);
   }
@@ -792,21 +870,21 @@ class _DataPageState extends State<DataPage> {
           children: <Widget>[
             Text('语速', style: TextStyle(fontSize: 14, color: kInk)),
             const Spacer(),
-            Text('${_ttsRate.round()} 词/分钟',
+            Text('${_ttsRate.toStringAsFixed(1)} 倍速',
                 style: const TextStyle(
                     fontSize: 14, color: kPrimary, fontWeight: FontWeight.w600)),
           ],
         ),
         Slider(
-          value: _ttsRate.clamp(80.0, 400.0).toDouble(),
-          min: 80,
-          max: 400,
-          divisions: 64,
-          label: '${_ttsRate.round()}',
+          value: _ttsRate.clamp(0.5, 2.0).toDouble(),
+          min: 0.5,
+          max: 2.0,
+          divisions: 30,
+          label: '${_ttsRate.toStringAsFixed(1)}x',
           activeColor: kPrimary,
           onChanged: _ttsSaving
               ? null
-              : (double v) => setState(() => _ttsRate = v.roundToDouble()),
+              : (double v) => setState(() => _ttsRate = (v * 10).round() / 10),
           onChangeEnd: _ttsSaving ? null : (double v) => _saveTts(),
         ),
         SwitchListTile(
@@ -1134,4 +1212,15 @@ String _fileNameOf(Map<String, dynamic> file) {
   if (path.contains('/')) return path.split('/').last;
   if (path.contains('\\')) return path.split('\\').last;
   return path.isEmpty ? '备份文件' : path;
+}
+
+/// 把设置里的朗读语速统一成倍速 0.5–2.0。
+///
+/// v3.14 前设置里存的是「词/分钟」（180 = 正常语速）；大于 2 的值按 ÷180 换算。
+double _normalizeTtsRate(Object? raw) {
+  if (raw is! num) return 1.0;
+  final double f = raw.toDouble();
+  if (!f.isFinite || f <= 0) return 1.0;
+  final double mult = f > 2.0 ? f / 180.0 : f;
+  return mult.clamp(0.5, 2.0).toDouble();
 }

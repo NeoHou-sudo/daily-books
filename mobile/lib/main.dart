@@ -2,9 +2,11 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/engine.dart';
 import 'core/store.dart';
+import 'config/config_store.dart';
 import 'data/bundle_migrator.dart';
 import 'local/local_client.dart';
 import 'reader/reader_settings_sheet.dart' show loadSavedCustomFonts, syncFontFromLegado;
@@ -20,14 +22,6 @@ Future<void> main() async {
   final Directory dir = await getApplicationSupportDirectory();
   final File stateFile = File('${dir.path}/daily_books_state.json');
   final LocalEngine engine = LocalEngine(FileStateStore(stateFile));
-
-  // 外观偏好（主题 / 字体 / 书架布局），读取失败用默认值，不阻塞启动。
-  AppPrefs prefs;
-  try {
-    prefs = await AppPrefs.load();
-  } catch (_) {
-    prefs = await AppPrefs.load();
-  }
 
   // v3 Rust 引擎（可选）：加载失败不影响旧书单 / 书库 / 设置。
   final NativeBridge bridge = NativeBridge();
@@ -46,11 +40,31 @@ Future<void> main() async {
     }
   }
 
+  // v3.14：统一配置文件。启动时先读 `dailybooks-config.json`（新装没有就去
+  // `Android/data/com.neo.dailybooks/files/` 找一份），把里面的设置写回本机；
+  // 没有文件时用当前设置生成一份。必须在外观偏好读取之前，保证读到的是配置文件里的值。
+  try {
+    final SharedPreferences sp = await SharedPreferences.getInstance();
+    await ConfigStore.init(prefs: sp, bridge: bridge, dir: dir);
+  } catch (_) {
+    // 配置文件读写失败不影响启动。
+  }
+
+  // 外观偏好（主题 / 字体 / 书架布局），读取失败用默认值，不阻塞启动。
+  AppPrefs prefs;
+  try {
+    prefs = await AppPrefs.load();
+  } catch (_) {
+    prefs = await AppPrefs.load();
+  }
+
   // v3.13 AC6：启动时把上次导入的自定义字体重新注册（原来这个函数从没被调用，重启后会回退默认字体）。
   // v3.13 AC7：顺便把开源阅读里选的字体同步到 App（App 自己没选自定义字体时才采纳）。
   try {
     await loadSavedCustomFonts();
     await syncFontFromLegado();
+    // 启动时反向同步字体后，把结果记进配置文件（用户没自己选字体时才会采纳）。
+    await ConfigStore.instance?.persist(by: 'legado');
   } catch (_) {
     // 字体恢复失败不影响启动。
   }
@@ -95,6 +109,16 @@ class _DailyBooksAppState extends State<DailyBooksApp>
   @override
   void didChangePlatformBrightness() {
     if (mounted) setState(() {});
+  }
+
+  @override
+  Future<void> didChangeAppLifecycleState(AppLifecycleState state) async {
+    // v3.14：切到后台 / 离开时把当前设置写进统一配置文件，下次重装或升级自动恢复。
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      try {
+        await ConfigStore.instance?.persist();
+      } catch (_) {}
+    }
   }
 
   @override

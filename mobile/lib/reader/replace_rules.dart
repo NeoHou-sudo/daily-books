@@ -218,7 +218,11 @@ class ReplaceRuleStore {
   /// - 作用范围填书名（`三体`）→ 命中；
   /// - 填导入时的临时路径（`.../import_1730000_三体.txt`）→ 书重导入换了时间戳也命中；
   /// - 填开源阅读的拷贝路径（`.../legado/三体.txt`）→ 命中。
-  static bool _scopeMatches(String scope, String bookKey, String title) {
+  static bool _scopeMatches(String scope, String bookKey, String title) =>
+      scopeMatches(scope, bookKey, title);
+
+  /// 公开版（给 [applyReplaceRules] 用）：规则作用范围是否命中这本书。
+  static bool scopeMatches(String scope, String bookKey, String title) {
     if (bookKey.contains(scope) || title.contains(scope)) return true;
     final String s = _normScopeName(scope);
     if (s.isEmpty) return false;
@@ -384,6 +388,32 @@ ReplaceRuleValidation validateReplaceRule(ReplaceRule rule) {
   return const ReplaceRuleValidation(ok: true);
 }
 
+/// v3.14：保存前给用户的「可能匹配不到」提示（只提醒，不阻止保存）。
+///
+/// 依据：开源阅读打开 EPUB 时先把 HTML 转成纯文本（行内标签删掉、块级标签变换行和缩进、
+/// `&nbsp;` 等实体还原成字符），然后才套规则；匹配区分大小写。
+List<String> replaceRuleHints(ReplaceRule rule) {
+  final List<String> hints = <String>[];
+  final String p = rule.pattern;
+  if (p.isEmpty) return hints;
+  if (RegExp(r'&[a-zA-Z#0-9]+;').hasMatch(p)) {
+    hints.add('查找内容里有 &nbsp; 这类网页转义写法：打开书时它已经变回空格或符号，请改成实际显示的文字。');
+  }
+  if (p.contains('<') || p.contains('>')) {
+    hints.add('查找内容里带 < 或 >：开源阅读打开书时会先把排版标签去掉，正文里只剩纯文字，不需要写标签。');
+  }
+  if (p.contains('\n') || p.contains('\r')) {
+    hints.add('查找内容里有换行：打开书时整段会先拼成纯文字，跨行内容可能匹配不到，建议只匹配一句话里的文字。');
+  }
+  if (p != p.trim()) {
+    hints.add('查找内容开头或结尾有空格 / 换行：打开书时段首段尾的空白会被去掉，建议删掉首尾空白。');
+  }
+  if (!rule.isRegex && RegExp(r'[A-Za-z]').hasMatch(p)) {
+    hints.add('普通文字查找区分大小写（Crimestop 和 crimestop 算两个词）；要不分大小写，请勾「按正则匹配」并写成 (?i)原文字。');
+  }
+  return hints;
+}
+
 /// 纯函数：按顺序对一段文本执行所有适用规则。
 ///
 /// - 按 [ReplaceRule.order] 升序执行（同 order 保持传入顺序）；
@@ -398,6 +428,7 @@ Future<ReplaceResult> applyReplaceRules(
   String text,
   List<ReplaceRule> rules, {
   required String bookKey,
+  String title = '',
   bool isTitle = false,
   int timeoutMs = kReplaceRuleTimeoutMs,
 }) async {
@@ -416,13 +447,15 @@ Future<ReplaceResult> applyReplaceRules(
       skipped.add(rule.id);
       continue;
     }
+    // v3.14：与 rulesForBook 同一口径（书名 / 旧路径 / 拷贝路径 / 带不带扩展名都算命中），
+    // 以前自带阅读器这里只做原始 bookKey.contains，导致「仅本书」填书名时被跳过。
     final String scope = rule.scope.trim();
-    if (scope.isNotEmpty && !bookKey.contains(scope)) {
+    if (scope.isNotEmpty && !ReplaceRuleStore.scopeMatches(scope, bookKey, title)) {
       skipped.add(rule.id);
       continue;
     }
     final String exclude = rule.excludeScope.trim();
-    if (exclude.isNotEmpty && bookKey.contains(exclude)) {
+    if (exclude.isNotEmpty && ReplaceRuleStore.scopeMatches(exclude, bookKey, title)) {
       skipped.add(rule.id);
       continue;
     }

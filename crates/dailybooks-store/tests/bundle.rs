@@ -421,8 +421,8 @@ fn import_bundle_roundtrip_and_idempotent() {
     assert_eq!(loaded["theme"], "dark");
     assert_eq!(loaded["explore_ratio"], 0.3);
     assert_eq!(
-        loaded["tts_rate"], 180.0,
-        "未导入的键应补上默认值"
+        loaded["tts_rate"], 1.0,
+        "未导入的键应补上默认值（v3.14 起 tts_rate 是 0.5–2.0 倍速）"
     );
 
     // catalog

@@ -9,7 +9,7 @@ import '../reader/replace_rules.dart';
 /// 列表（启用开关 / 编辑 / 删除 / 上移下移）+ 新增 / 编辑对话框
 /// （查找、替换为、正则开关、作用范围、排除范围、作用于标题 / 正文）+ 导入导出 JSON。
 /// 规则存在 `SharedPreferences` 的 `reader_replace_rules` 键里，
-/// 由阅读页在正文分页之前执行（见 [ReplaceRule] 文件头注释）。
+/// 由阅读页在显示正文时执行（见 [ReplaceRule] 文件头注释）。
 class ReplaceRulesScreen extends StatefulWidget {
   const ReplaceRulesScreen({super.key, this.initialScope = ''});
 
@@ -281,11 +281,12 @@ class _ReplaceRulesScreenState extends State<ReplaceRulesScreen> {
                 _rulesCard(store),
                 const SizedBox(height: 12),
                 Text(
-                  '规则在正文分页之前执行：先把「查找」的内容换成「替换为」。'
-                  '作用范围留空对所有书生效；填了书名、书链接或本地文件路径就只对这些书生效。'
+                  '规则会把「查找」的内容换成「替换为」，对 App 自带的阅读器和开源阅读都生效。'
+                  '作用范围留空对所有书生效；填了书名、书链接或本地文件路径就只对这些书生效（书名不用带后缀）。'
                   '${widget.initialScope.trim().isEmpty ? '' : '从阅读页进来时，新增规则的作用范围会默认填成当前这本书（仅本书生效）。'}'
-                  '改完规则回到阅读页会自动按新规则重新排版。'
-                  '规则对本地书（开源阅读）和在线书都生效。',
+                  '改完规则回到阅读页会自动按新规则重新排版。\n'
+                  '开源阅读打开本地书（EPUB / TXT）前会先把书转成纯文字（去掉排版标签、换行变空格、符号还原），'
+                  '所以按书里实际看到的文字填「查找」即可，不要带 HTML 标签或 &nbsp; 这类写法；匹配区分大小写。',
                   style: TextStyle(
                     fontSize: 11,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -586,6 +587,17 @@ class _RuleFormDialogState extends State<_RuleFormDialog> {
                   style: const TextStyle(fontSize: 12, color: Color(0xFFC62828)),
                 ),
               ],
+              ...replaceRuleHints(_draft).map((String hint) => Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      hint,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFFB26A00),
+                        height: 1.4,
+                      ),
+                    ),
+                  )),
             ],
           ),
         ),

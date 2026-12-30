@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/config_store.dart';
 import '../reader/legado_channel.dart';
 import '../reader/ocr_channel.dart';
 import '../reader/replace_rules.dart';
@@ -802,11 +803,14 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         _showSnack('开源阅读打不开这本书：$error');
         return false;
       }
+      await _captureLegadoStyleSnapshot();
       // 等开源阅读的阅读界面退出（App 回到前台），再把它那一行的进度写回我们书架。
       // 超时只是兜底：正常路径一定会等到 resumed 事件。
       await returned.future.timeout(const Duration(hours: 3), onTimeout: () {});
       _legadoReturn = null;
       await _syncLegadoProgress(entry, target.path);
+      // v3.14：把用户在开源阅读里改过的阅读样式同步回 App。
+      await _syncLegadoStyle();
       // v3.13 AC8：开源阅读里读的时长并进阅读生涯（累计 / 今日 / 连续天数），并刷新顶部卡片。
       await _syncLegadoReadTime(entry, target.path);
       // v3.13 AC10：第一次读完回到书架时提示一次「书内搜索在哪」（在阅读页里弹会被阅读页盖住）。
@@ -980,10 +984,12 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
         _showSnack('开源阅读打不开识别结果：$error');
         return false;
       }
+      await _captureLegadoStyleSnapshot();
       await returned.future.timeout(const Duration(hours: 3), onTimeout: () {});
       _legadoReturn = null;
       // 注意：bookUrl 必须是 txt 路径（不是 pdf 路径）。
       await _syncLegadoProgress(entry, txtPath);
+      await _syncLegadoStyle();
       await _syncLegadoReadTime(entry, txtPath);
       await _maybeShowSearchHint();
       return true;
@@ -1018,46 +1024,211 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     ];
   }
 
-  /// App 当前的阅读设置（字号 / 行距 / 翻页 / 主题色 / 听书语速 / 自定义字体路径），
-  /// 打开本地书时同步给开源阅读（v3.13）。取不到的项不传，不覆盖开源阅读自己的设置。
+  /// v3.14：只把「用户在 App 里明确改过、且最后一次不是在开源阅读里改的」项同步给开源阅读。
+  ///
+  /// 以前每次打开书都把 App 的全部默认值（字号 18 / 行距 1.8 / 翻页覆盖…）灌进开源阅读，
+  /// 用户在开源阅读里调好的样式被冲掉。现在：
+  /// - 没改过的项不传 → 开源阅读保持原样；
+  /// - 用户最后一次在开源阅读里改的项（by = legado）不传 → 不会被 App 的旧值盖回去；
+  /// - 用户改过（by = app / file / migration）的项才传。
   Future<Map<String, dynamic>> _legadoReaderConfig() async {
     try {
+      final ConfigStore? store = ConfigStore.instance;
+      if (store == null) return const <String, dynamic>{};
+      bool push(String key) {
+        if (!store.isUserSet(key)) return false;
+        return store.userSetBy(key) != 'legado';
+      }
+
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       final ReaderConfig cfg = ReaderConfig.fromPrefs(prefs);
       final ReaderPalette palette = readerPaletteById(cfg.paletteId);
-      final Map<String, dynamic> config = <String, dynamic>{
-        'textSize': cfg.fontSize,
-        'lineHeight': cfg.lineHeight,
-        'pageTurn': cfg.pageTurn.id,
-        'textColor': cfg.customFg.isNotEmpty ? cfg.customFg : palette.hexForeground,
-        'backgroundColor': cfg.customBg.isNotEmpty ? cfg.customBg : palette.hexBackground,
-      };
-      if (cfg.fontId.startsWith('custom:')) {
-        final String p = customFontPath(cfg.fontId);
-        if (p.isNotEmpty) {
-          config['fontPath'] = p;
-        } else {
-          config['fontFamily'] = 'sans';
-        }
-      } else {
-        // 系统字体族：serif → 开源阅读 systemTypefaces=1，其它都按无衬线（0）。
-        config['fontFamily'] = cfg.fontId == 'serif' ? 'serif' : 'sans';
+      final Map<String, dynamic> config = <String, dynamic>{};
+
+      if (push(ReaderPrefsKeys.kFontSize)) {
+        config['textSize'] = cfg.fontSize;
       }
-      final NativeBridge? bridge = _bridge;
-      if (bridge != null) {
-        final Map<String, dynamic> res = await bridge.call('settings.get');
-        if (res['ok'] == true && res['settings'] is Map) {
-          final Map<String, dynamic> s = Map<String, dynamic>.from(res['settings'] as Map);
-          final Object? rate = s['tts_rate'];
-          if (rate is num) config['ttsRate'] = rate.toDouble().clamp(0.5, 2.0).toDouble();
-          final String engine = _textOf(s['tts_engine']);
-          if (engine.isNotEmpty) config['ttsEngine'] = engine;
+      if (push(ReaderPrefsKeys.kLineHeight)) {
+        config['lineHeight'] = cfg.lineHeight;
+      }
+      if (push(ReaderPrefsKeys.kPageTurn)) {
+        config['pageTurn'] = cfg.pageTurn.id;
+      }
+      final bool pushCustomFg = push(ReaderPrefsKeys.kCustomFg) && cfg.customFg.isNotEmpty;
+      final bool pushCustomBg = push(ReaderPrefsKeys.kCustomBg) && cfg.customBg.isNotEmpty;
+      final bool pushPalette = push(ReaderPrefsKeys.kPaletteId) && !cfg.followSystem;
+      if (pushCustomFg) {
+        config['textColor'] = cfg.customFg;
+      } else if (pushPalette) {
+        config['textColor'] = palette.hexForeground;
+      }
+      if (pushCustomBg) {
+        config['backgroundColor'] = cfg.customBg;
+      } else if (pushPalette) {
+        config['backgroundColor'] = palette.hexBackground;
+      }
+      if (push(ReaderPrefsKeys.kFontId)) {
+        if (cfg.fontId.startsWith('custom:')) {
+          final String p = customFontPath(cfg.fontId);
+          if (p.isNotEmpty) {
+            config['fontPath'] = p;
+          } else {
+            config['fontFamily'] = 'sans';
+          }
+        } else {
+          // 系统字体族：serif → 开源阅读 systemTypefaces=1，其它都按无衬线（0）。
+          config['fontFamily'] = cfg.fontId == 'serif' ? 'serif' : 'sans';
         }
+      }
+      if (push('engine.tts_rate')) {
+        final Object? rate = store.valueOf('engine.tts_rate');
+        if (rate is num) {
+          final double f = rate.toDouble();
+          final double mult = f > 2.0 ? f / 180.0 : f;
+          config['ttsRate'] = mult.clamp(0.5, 2.0).toDouble();
+        }
+      }
+      if (push('engine.tts_engine')) {
+        final String engine = _textOf(store.valueOf('engine.tts_engine'));
+        if (engine.isNotEmpty) config['ttsEngine'] = engine;
       }
       return config;
     } catch (_) {
       return const <String, dynamic>{};
     }
+  }
+
+  /// 打开书后立刻记一份开源阅读当前样式快照（此刻等于刚同步过去的状态），
+  /// 回来时再读一次对比，就能知道用户在开源阅读里改了什么。
+  Future<void> _captureLegadoStyleSnapshot() async {
+    try {
+      final Map<String, Object>? style = await const LegadoBridge().getReaderStyle();
+      if (style != null) {
+        await ConfigStore.instance?.setLegadoSnapshot('reader_style', style, by: 'app');
+      }
+    } catch (_) {}
+  }
+
+  /// 从开源阅读回来：对比样式快照，用户在开源阅读里改过的项同步回 App（最后一次改的那边为准）。
+  Future<void> _syncLegadoStyle() async {
+    try {
+      final ConfigStore? store = ConfigStore.instance;
+      if (store == null) return;
+      final Map<String, Object>? cur = await const LegadoBridge().getReaderStyle();
+      if (cur == null) return;
+      final Object? snapRaw = store.legadoSnapshot('reader_style');
+      final Map<String, dynamic> snapshot = snapRaw is Map
+          ? Map<String, dynamic>.from(snapRaw)
+          : <String, dynamic>{};
+      bool changed(String key) => snapshot.isEmpty || snapshot[key] != cur[key];
+
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final Map<String, dynamic> prefPatch = <String, dynamic>{};
+      final Map<String, dynamic> enginePatch = <String, dynamic>{};
+
+      if (changed('textSize')) {
+        final Object? v = cur['textSize'];
+        if (v is num && v >= 10 && v <= 48) {
+          prefPatch[ReaderPrefsKeys.kFontSize] = v.toDouble().clamp(12.0, 32.0).toDouble();
+        }
+      }
+      if (changed('lineSpacingExtra')) {
+        final Object? extra = cur['lineSpacingExtra'];
+        final Object? size = cur['textSize'];
+        if (extra is num && size is num) {
+          final double lh = 1.0 + extra.toDouble() / (size.toDouble() < 12 ? 12 : size.toDouble());
+          prefPatch[ReaderPrefsKeys.kLineHeight] =
+              (lh.clamp(1.2, 3.0) * 20).round() / 20;
+        }
+      }
+      if (changed('pageAnim')) {
+        const Map<int, String> animToId = <int, String>{
+          0: 'cover',
+          1: 'swipe',
+          2: 'simulation',
+          3: 'scroll',
+          4: 'none',
+          5: 'fade',
+        };
+        final String? id = animToId[(cur['pageAnim'] as num?)?.toInt()];
+        if (id != null) prefPatch[ReaderPrefsKeys.kPageTurn] = id;
+      }
+      if (changed('textColor')) {
+        final String hex = _textOf(cur['textColor']);
+        if (RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(hex)) {
+          prefPatch[ReaderPrefsKeys.kCustomFg] = hex;
+        }
+      }
+      if (changed('bgStr') || changed('bgType')) {
+        final String hex = _textOf(cur['bgStr']);
+        if ((cur['bgType'] as num?)?.toInt() == 0 &&
+            RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(hex)) {
+          prefPatch[ReaderPrefsKeys.kCustomBg] = hex;
+        }
+      }
+      if (changed('textFont') || changed('systemTypefaces')) {
+        final String path = _textOf(cur['textFont']);
+        if (path.isEmpty) {
+          final int sys = (cur['systemTypefaces'] as num?)?.toInt() ?? 1;
+          prefPatch[ReaderPrefsKeys.kFontId] = sys == 1 ? 'serif' : 'sans';
+        } else {
+          // 开源阅读选的是字体文件：如果 App 里已导入同名（同路径）字体就对应过去。
+          String? matched;
+          for (final ReaderFont f in readerFontList()) {
+            if (!f.id.startsWith('custom:')) continue;
+            if (customFontPath(f.id) == path) {
+              matched = f.id;
+              break;
+            }
+          }
+          if (matched == null) {
+            final String base = path.split(Platform.pathSeparator).last;
+            final int dot = base.lastIndexOf('.');
+            final String family = (dot > 0 ? base.substring(0, dot) : base).trim();
+            if (family.isNotEmpty && customFontPaths.containsKey('custom:$family')) {
+              matched = 'custom:$family';
+            }
+          }
+          if (matched != null) prefPatch[ReaderPrefsKeys.kFontId] = matched;
+        }
+      }
+      if (changed('ttsSpeechRate')) {
+        final Object? sr = cur['ttsSpeechRate'];
+        if (sr is num) {
+          final double mult = ((sr.toDouble() + 5) / 10).clamp(0.5, 2.0).toDouble();
+          enginePatch['tts_rate'] = mult;
+        }
+      }
+
+      if (prefPatch.isNotEmpty) {
+        final Map<String, String> kinds = <String, String>{
+          ReaderPrefsKeys.kFontSize: 'double',
+          ReaderPrefsKeys.kLineHeight: 'double',
+          ReaderPrefsKeys.kPageTurn: 'string',
+          ReaderPrefsKeys.kCustomFg: 'string',
+          ReaderPrefsKeys.kCustomBg: 'string',
+          ReaderPrefsKeys.kFontId: 'string',
+        };
+        for (final MapEntry<String, dynamic> e in prefPatch.entries) {
+          if (kinds[e.key] == 'double') {
+            await prefs.setDouble(e.key, (e.value as num).toDouble());
+          } else {
+            await prefs.setString(e.key, '${e.value}');
+          }
+        }
+      }
+      if (enginePatch.isNotEmpty) {
+        final NativeBridge? bridge = _bridge;
+        if (bridge != null && bridge.available) {
+          await bridge.call('settings.update', enginePatch);
+        }
+      }
+      await store.setLegadoSnapshot('reader_style', cur, by: 'legado');
+      if (prefPatch.isNotEmpty || enginePatch.isNotEmpty) {
+        // 记成「最后一次是开源阅读改的」，下次打开不再用 App 的旧值盖回去。
+        await store.persist(by: 'legado');
+      }
+    } catch (_) {}
   }
 
   /// v3.13 AC3：每次启动第一次打开带规则的 PDF 时讲解一次（阅读页会盖住书架上的提示，所以用对话框）。
@@ -1083,13 +1254,36 @@ class BookshelfScreenState extends State<BookshelfScreen> with WidgetsBindingObs
     );
   }
 
+  /// v3.14：开源阅读开着「手动净化规则」时会盖掉 App 的替换设置。
+  /// 以前只让用户自己去开源阅读里关；现在弹窗里可以直接「关闭并继续」。
   Future<void> _warnIfManualReplaceMode() async {
     if (_manualReplaceHintShown) return;
     try {
-      final bool manual = await LegadoBridge().getReplaceMode();
-      if (manual && mounted) {
-        _manualReplaceHintShown = true;
-        await _showLegadoNotice('开源阅读里开着「手动净化规则」，它会盖掉 App 的替换设置。请到开源阅读的「替换管理」里把它关掉。');
+      final LegadoBridge legado = LegadoBridge();
+      final bool manual = await legado.getReplaceMode();
+      if (!manual || !mounted) return;
+      _manualReplaceHintShown = true;
+      final bool? disable = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext ctx) => AlertDialog(
+          title: const Text('提示'),
+          content: const Text(
+            '开源阅读里开着「手动净化规则」，它会盖掉 App 的替换设置。是否关闭它并继续打开这本书？',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('知道了'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('关闭并继续'),
+            ),
+          ],
+        ),
+      );
+      if (disable == true) {
+        await legado.setReplaceMode(false);
       }
     } catch (_) {}
   }

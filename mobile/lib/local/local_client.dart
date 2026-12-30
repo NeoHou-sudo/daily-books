@@ -173,10 +173,34 @@ class LocalClient implements BooksGateway {
   }
 
   @override
-  Future<Map<String, dynamic>> settings() async => engine.settings;
+  Future<Map<String, dynamic>> settings() async {
+    // v3.14：Rust 引擎在线时以它为准（以前这里永远读 Dart 旧引擎的
+    // `daily_books_state.json`，数据页改的值 Rust 引擎根本看不到）。
+    final NativeBridge? b = bridge;
+    if (b != null && b.available) {
+      try {
+        final Map<String, dynamic> res = await b.call('settings.get');
+        if (res['ok'] == true && res['settings'] is Map) {
+          return Map<String, dynamic>.from(res['settings'] as Map);
+        }
+      } catch (_) {}
+    }
+    return engine.settings;
+  }
 
   @override
   Future<void> updateSettings(Map<String, dynamic> values) async {
+    final NativeBridge? b = bridge;
+    if (b != null && b.available) {
+      try {
+        final Map<String, dynamic> res = await b.call('settings.update', values);
+        if (res['ok'] == true) return;
+        throw ApiException('保存设置失败：${res['error'] ?? '未知错误'}');
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        throw ApiException('保存设置失败：$e');
+      }
+    }
     engine.updateSettings(values);
   }
 

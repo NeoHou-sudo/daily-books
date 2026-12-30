@@ -930,25 +930,36 @@ const String _epubTemplate = r'''<!DOCTYPE html>
         return { enabled: true, rules: [] };
       }
     }
-    // 对一段文字按规则替换；isTitle 为真时只看「作用于目录标题」的规则，
+    // 单条规则是否对这段文本生效；isTitle 为真时只看「作用于目录标题」的规则，
     // 否则看「作用于正文」的规则（与 applyReplaceRules 同一口径）。
-    function replaceText(text, isTitle) {
-      if (!text || !replaceStore.enabled || !replaceStore.rules.length) return text;
-      var rules = replaceStore.rules.slice().sort(function (a, b) {
+    // v3.14：自带阅读器的「仅本书」范围已在 Dart 侧按书名归一化过滤后下发，
+    // 这里保留原始 bookKey 判断只是兜底。
+    function ruleAllowed(rule, isTitle) {
+      if (!rule || rule.enabled === false) return false;
+      var pattern = rule.pattern == null ? '' : String(rule.pattern);
+      if (!pattern) return false;
+      var inScope = isTitle ? !!rule.scopeTitle : (rule.scopeContent !== false);
+      if (!inScope) return false;
+      var scope = rule.scope == null ? '' : String(rule.scope).trim();
+      if (scope && replaceBookKey.indexOf(scope) < 0) return false;
+      var exclude = rule.excludeScope == null ? '' : String(rule.excludeScope).trim();
+      if (exclude && replaceBookKey.indexOf(exclude) >= 0) return false;
+      return true;
+    }
+    function sortedRules() {
+      return replaceStore.rules.slice().sort(function (a, b) {
         return (Number(a.order) || 0) - (Number(b.order) || 0);
       });
+    }
+    // 对一段文字按规则替换。
+    function replaceText(text, isTitle) {
+      if (!text || !replaceStore.enabled || !replaceStore.rules.length) return text;
+      var rules = sortedRules();
       var out = text;
       for (var i = 0; i < rules.length; i++) {
         var rule = rules[i];
-        if (rule.enabled === false) continue;
-        var pattern = rule.pattern == null ? '' : String(rule.pattern);
-        if (!pattern) continue;
-        var inScope = isTitle ? !!rule.scopeTitle : (rule.scopeContent !== false);
-        if (!inScope) continue;
-        var scope = rule.scope == null ? '' : String(rule.scope).trim();
-        if (scope && replaceBookKey.indexOf(scope) < 0) continue;
-        var exclude = rule.excludeScope == null ? '' : String(rule.excludeScope).trim();
-        if (exclude && replaceBookKey.indexOf(exclude) >= 0) continue;
+        if (!ruleAllowed(rule, isTitle)) continue;
+        var pattern = String(rule.pattern);
         var replacement = rule.replacement == null ? '' : String(rule.replacement);
         try {
           if (rule.isRegex) {
@@ -959,6 +970,89 @@ const String _epubTemplate = r'''<!DOCTYPE html>
         } catch (e) {}
       }
       return out;
+    }
+    // v3.14：跨节点字面量替换。
+    // EPUB 正文经常把一句话拆在多个行内标签里（如 <em>、<span>、<a>），
+    // 单看每个文本节点都匹配不到整句。这里按块级元素（p / li / h1 等）把文字拼起来找，
+    // 再按字符位置把命中的部分从原节点删掉，并把替换文字写进第一个节点。
+    // 只处理不含空白的普通字面量规则；正则规则仍按单节点执行。
+    function collectTextNodes(root, out) {
+      var walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      var n;
+      while ((n = walker.nextNode())) out.push(n);
+      return out;
+    }
+    function crossNodeLiteralRules(isTitle) {
+      var rules = sortedRules();
+      var out = [];
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (!ruleAllowed(r, isTitle) || r.isRegex) continue;
+        var pattern = String(r.pattern);
+        if (!pattern.trim() || /\s/.test(pattern)) continue;
+        out.push(r);
+      }
+      return out;
+    }
+    function replaceInBlockLiteral(block, rule) {
+      var pattern = String(rule.pattern);
+      var replacement = rule.replacement == null ? '' : String(rule.replacement);
+      if (replacement.indexOf(pattern) >= 0) return; // 替换文字本身含原文，避免死循环
+      var searchFrom = 0;
+      for (var guard = 0; guard < 500; guard++) {
+        var nodes = [];
+        collectTextNodes(block, nodes);
+        if (!nodes.length) return;
+        var full = '';
+        var ranges = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var v = String(nodes[i].nodeValue || '');
+          ranges.push([full.length, full.length + v.length]);
+          full += v;
+        }
+        var pos = full.indexOf(pattern, searchFrom);
+        if (pos < 0) return;
+        var end = pos + pattern.length;
+        var first = -1, last = -1;
+        for (var j = 0; j < ranges.length; j++) {
+          if (ranges[j][1] > pos && ranges[j][0] < end) {
+            if (first < 0) first = j;
+            last = j;
+          }
+        }
+        if (first < 0) return;
+        for (var k = first; k <= last; k++) {
+          var range = ranges[k];
+          var val = String(nodes[k].nodeValue || '');
+          var st = Math.max(pos, range[0]) - range[0];
+          var en = Math.min(end, range[1]) - range[0];
+          if (k === first) {
+            nodes[k].nodeValue = val.slice(0, st) + replacement + val.slice(en);
+          } else {
+            nodes[k].nodeValue = val.slice(0, st) + val.slice(en);
+          }
+        }
+        searchFrom = pos + replacement.length;
+        if (searchFrom > full.length) return;
+      }
+    }
+    function applyCrossNodeLiteral(doc) {
+      try {
+        var body = doc && doc.body;
+        if (!body || !replaceStore.enabled || !replaceStore.rules.length) return;
+        var sel = 'p,li,blockquote,dd,dt,h1,h2,h3,h4,h5,h6';
+        var blocks = body.querySelectorAll(sel);
+        for (var i = 0; i < blocks.length; i++) {
+          var block = blocks[i];
+          // 嵌套块（如 li 里还有 p）交给最里面那层处理，避免同一段换两次。
+          if (block.querySelector && block.querySelector(sel)) continue;
+          var tag = block.nodeName ? String(block.nodeName).toLowerCase() : '';
+          var isTitle = tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' ||
+              tag === 'h5' || tag === 'h6';
+          var rules = crossNodeLiteralRules(isTitle);
+          for (var r = 0; r < rules.length; r++) replaceInBlockLiteral(block, rules[r]);
+        }
+      } catch (e) {}
     }
     // 把一节里的文本节点按规则替换：标题（h1–h6 / title）走标题规则，其余走正文规则。
     // 原文记在节点上，规则变了能按原文重算（不会越换越长）。
@@ -980,6 +1074,7 @@ const String _epubTemplate = r'''<!DOCTYPE html>
           var replaced = replaceText(n.__replaceRaw, isTitle);
           if (replaced !== n.nodeValue) n.nodeValue = replaced;
         }
+        applyCrossNodeLiteral(doc);
       } catch (e) {}
     }
     function applyReplaceToAll() {
@@ -1063,6 +1158,13 @@ const String _epubTemplate = r'''<!DOCTYPE html>
       rendition.on('relocated', function (location) {
         emitProgress(location);
       });
+      // v3.14：在排版之前替换（spine 内容钩子比 rendition 钩子更早触发）：
+      // 先改源文档再交给 epub.js 排版，分页和定位都按替换后的文字算。
+      try {
+        book.spine.hooks.content.register(function (doc) {
+          if (doc) applyReplaceToDocument(doc);
+        });
+      } catch (e) {}
       // 每个 section 渲染前做文字替换与配色覆盖（epub.js 的内容钩子）。
       try {
         rendition.hooks.content.register(function (contents) {
@@ -1162,6 +1264,14 @@ const String _epubTemplate = r'''<!DOCTYPE html>
           try {
             replaceStore = loadReplaceStore(rulesJson);
             if (typeof bookKey === 'string') replaceBookKey = bookKey;
+            // v3.14：清掉各节已缓存的解析结果，翻回看过的节时也会重新走 spine 钩子，
+            // 不会还显示旧规则换出来的文字。
+            try {
+              var cached = (book.spine && book.spine.spineItems) ? book.spine.spineItems : [];
+              for (var ci = 0; ci < cached.length; ci++) {
+                if (cached[ci] && typeof cached[ci].unload === 'function') cached[ci].unload();
+              }
+            } catch (e) {}
             applyReplaceToAll();
             if (rendition) {
               var cfi = currentCfi || initialCfi || '';
@@ -1389,6 +1499,10 @@ const String _epubTemplate = r'''<!DOCTYPE html>
 </body>
 </html>
 ''';
+
+/// 供测试检查 EPUB 页面脚本内容（正式代码请用 [_epubTemplate]）。
+const String epubTemplateSource = _epubTemplate;
+
 
 // ------------------------------------------------------------------ PDF
 

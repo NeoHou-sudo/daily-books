@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/config_store.dart';
+
 /// 全局外观偏好（主题 / 字体 / 书架与推荐页布局）。
 ///
 /// 数据存在 SharedPreferences，App 启动时加载一次；修改后立即通知界面刷新。
@@ -70,6 +72,7 @@ class AppPrefs extends ChangeNotifier {
         ThemeMode.system => 'system',
       },
     );
+    ConfigStore.schedulePersist();
   }
 
   Future<void> setFontFamily(String family) async {
@@ -77,6 +80,7 @@ class AppPrefs extends ChangeNotifier {
     _fontFamily = family;
     notifyListeners();
     await _prefs.setString(kFontFamily, family);
+    ConfigStore.schedulePersist();
   }
 
   Future<void> setFontSize(double value) async {
@@ -85,6 +89,7 @@ class AppPrefs extends ChangeNotifier {
     _fontSize = v;
     notifyListeners();
     await _prefs.setDouble(kFontSize, v);
+    ConfigStore.schedulePersist();
   }
 
   Future<void> setLineHeight(double value) async {
@@ -93,6 +98,7 @@ class AppPrefs extends ChangeNotifier {
     _lineHeight = v;
     notifyListeners();
     await _prefs.setDouble(kLineHeight, v);
+    ConfigStore.schedulePersist();
   }
 
   Future<void> setShelfView(String value) async {
@@ -101,6 +107,7 @@ class AppPrefs extends ChangeNotifier {
     _shelfView = v;
     notifyListeners();
     await _prefs.setString(kShelfView, v);
+    ConfigStore.schedulePersist();
   }
 
   Future<void> setFeedLayout(String value) async {
@@ -109,6 +116,7 @@ class AppPrefs extends ChangeNotifier {
     _feedLayout = v;
     notifyListeners();
     await _prefs.setString(kFeedLayout, v);
+    ConfigStore.schedulePersist();
   }
 }
 

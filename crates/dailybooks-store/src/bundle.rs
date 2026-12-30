@@ -21,15 +21,42 @@ use crate::{now_secs, today_local, with_savepoint, StoreError, StoreResult};
 
 /// 导出包格式标识（与 v2 保持一致）。
 pub const BUNDLE_FORMAT: &str = "daily-books-bundle-v1";
-/// 允许写进导出包的设置项（纯偏好，不含凭证 / 本机路径）。
+/// 允许写进导出包的设置项（与 `dailybooks_core::config::SETTING_KEYS` 对齐；
+/// 不含凭证 / 本机路径 / 个人服务地址，v3.14 起包含阅读、听书、备份、书源等全部非敏感偏好）。
 pub const BUNDLE_SAFE_SETTING_KEYS: &[&str] = &[
     "book_count",
-    "explore_ratio",
     "format_priority",
     "format_disabled",
+    "explore_ratio",
     "auto_refill",
-    "catalog_page_size",
     "theme",
+    "llm_enabled",
+    "catalog_page_size",
+    "reader_theme",
+    "reader_font_size",
+    "reader_line_height",
+    "reader_font_family",
+    "reader_page_mode",
+    "tts_enabled",
+    "tts_voice",
+    "tts_rate",
+    "tts_auto_next",
+    "tts_backend",
+    "tts_engine",
+    "tts_voice_locale",
+    "webdav_dir",
+    "webdav_auto_sync",
+    "webdav_sync_mode",
+    "backup_enabled",
+    "backup_keep_days",
+    "backup_include_db",
+    "bookshelf_default_group",
+    "source_auto_cache",
+    "source_timeout_secs",
+    "zlib_allow_library",
+    "zlib_allow_downloads",
+    "zlib_record_search",
+    "zlib_hide_cbz",
 ];
 /// `catalog_snapshot` 在 `door_state` 里的键（与 core catalog 一致）。
 pub const SNAPSHOT_STATE_KEY: &str = "catalog_snapshot";

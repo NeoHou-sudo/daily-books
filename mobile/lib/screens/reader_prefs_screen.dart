@@ -1,12 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/config_store.dart';
+import '../reader/reader_theme.dart';
+import '../rust/native_bridge.dart';
 import '../theme/app_prefs.dart';
 import '../theme/app_theme.dart';
 
 /// 阅读体验：主题、正文字号、行距、字体、书架样式。
 ///
-/// 内容从原设置页平铺区原样搬来，行为不变（改的是 [AppPrefs]，App 级生效）。
+/// v3.14：字号 / 行距 / 字体改成直接改阅读器真正读取的那份配置
+/// （`reader_font_size_pref` / `reader_line_height_pref` / `reader_font_id`），
+/// 同时同步到 App 外观偏好和引擎设置——以前这里只写旧键，阅读器读的是另一套键，
+/// 出现「设置页改了、进书没变」。
 /// v3.12 AC5 增加「本地书用开源阅读阅读」开关（偏好键 `reader.legado_embed`，
 /// 默认开，是本地书替换出问题时的退路）。
 class ReaderPrefsPage extends StatefulWidget {
@@ -21,19 +29,35 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
   static const String _legadoEmbedKey = 'reader.legado_embed';
 
   bool _legadoEmbed = true;
+  ReaderConfig _cfg = ReaderConfig();
+  AppPrefs? _appPrefs;
+  bool _loaded = false;
 
   @override
   void initState() {
     super.initState();
-    _loadLegadoEmbed();
+    _load();
   }
 
-  Future<void> _loadLegadoEmbed() async {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _appPrefs = AppPrefsScope.maybeOf(context);
+  }
+
+  Future<void> _load() async {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final ReaderConfig cfg = ReaderConfig.fromPrefs(prefs);
       if (!mounted) return;
-      setState(() => _legadoEmbed = prefs.getBool(_legadoEmbedKey) ?? true);
-    } catch (_) {}
+      setState(() {
+        _cfg = cfg;
+        _legadoEmbed = prefs.getBool(_legadoEmbedKey) ?? true;
+        _loaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loaded = true);
+    }
   }
 
   Future<void> _setLegadoEmbed(bool value) async {
@@ -41,7 +65,41 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_legadoEmbedKey, value);
+      await ConfigStore.instance?.persist();
     } catch (_) {}
+  }
+
+  /// 改阅读器配置：写回阅读器键 + 同步 App 外观偏好 + 引擎设置 + 配置文件。
+  Future<void> _update(void Function(ReaderConfig cfg) mutate) async {
+    mutate(_cfg);
+    setState(() {});
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await _cfg.persist(prefs);
+      final AppPrefs? app = _appPrefs;
+      if (app != null) {
+        await app.setFontSize(_cfg.fontSize);
+        await app.setLineHeight(_cfg.lineHeight);
+        await app.setFontFamily(_appFontFamilyOf(_cfg.fontId));
+      }
+      final NativeBridge? bridge = NativeBridge.instance;
+      if (bridge != null && bridge.available) {
+        unawaited(bridge.call('settings.update', <String, dynamic>{
+          'reader_theme': _cfg.paletteId,
+          'reader_font_size': _cfg.fontSize,
+          'reader_line_height': _cfg.lineHeight,
+        }));
+      }
+      ConfigStore.schedulePersist();
+    } catch (_) {}
+  }
+
+  /// 阅读器字体 id → App 全局字体族名（AppPrefs.fontFamily）。
+  String _appFontFamilyOf(String fontId) {
+    if (fontId == 'serif') return 'Noto Serif CJK SC';
+    if (fontId == 'sans') return 'Noto Sans CJK SC';
+    if (fontId.startsWith('custom:')) return fontId.substring('custom:'.length);
+    return '';
   }
 
   @override
@@ -51,7 +109,7 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 28),
         children: <Widget>[
-          _appearanceCard(context),
+          if (_loaded) _appearanceCard(context),
           _readerCard(context),
         ],
       ),
@@ -84,6 +142,10 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
   Widget _appearanceCard(BuildContext context) {
     final AppPrefs prefs = AppPrefsScope.of(context);
     final Color muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final List<ReaderFont> fonts = readerFontList();
+    final String currentFont = fonts.any((ReaderFont f) => f.id == _cfg.fontId)
+        ? _cfg.fontId
+        : 'serif';
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: _card('外观与字体', <Widget>[
@@ -118,15 +180,15 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
             Text('正文字号', style: TextStyle(fontSize: 12, color: kMuted)),
             Expanded(
               child: Slider(
-                value: prefs.fontSize,
-                min: 14,
-                max: 30,
-                divisions: 16,
-                label: prefs.fontSize.round().toString(),
-                onChanged: prefs.setFontSize,
+                value: _cfg.fontSize.clamp(ReaderConfig.minFontSize, ReaderConfig.maxFontSize),
+                min: ReaderConfig.minFontSize,
+                max: ReaderConfig.maxFontSize,
+                divisions: 20,
+                label: _cfg.fontSize.round().toString(),
+                onChanged: (double v) => _update((ReaderConfig c) => c.fontSize = v.roundToDouble()),
               ),
             ),
-            Text('${prefs.fontSize.round()}',
+            Text('${_cfg.fontSize.round()}',
                 style: TextStyle(fontSize: 12, color: kMuted)),
           ],
         ),
@@ -135,34 +197,35 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
             Text('行距', style: TextStyle(fontSize: 12, color: kMuted)),
             Expanded(
               child: Slider(
-                value: prefs.lineHeight,
-                min: 1.4,
-                max: 2.2,
-                divisions: 8,
-                label: prefs.lineHeight.toStringAsFixed(1),
-                onChanged: prefs.setLineHeight,
+                value: _cfg.lineHeight.clamp(ReaderConfig.minLineHeight, ReaderConfig.maxLineHeight),
+                min: 1.2,
+                max: 3.0,
+                divisions: 18,
+                label: _cfg.lineHeight.toStringAsFixed(1),
+                onChanged: (double v) =>
+                    _update((ReaderConfig c) => c.lineHeight = (v * 10).round() / 10),
               ),
             ),
-            Text(prefs.lineHeight.toStringAsFixed(1),
+            Text(_cfg.lineHeight.toStringAsFixed(1),
                 style: TextStyle(fontSize: 12, color: kMuted)),
           ],
         ),
         DropdownButtonFormField<String>(
-          initialValue: prefs.fontFamily,
+          key: ValueKey<String>('reader_font_$currentFont'),
+          initialValue: currentFont,
           decoration: const InputDecoration(
             labelText: '字体',
             isDense: true,
             border: OutlineInputBorder(),
           ),
-          items: const <DropdownMenuItem<String>>[
-            DropdownMenuItem<String>(value: '', child: Text('系统默认')),
-            DropdownMenuItem<String>(
-                value: 'Noto Serif CJK SC', child: Text('宋体（衬线）')),
-            DropdownMenuItem<String>(
-                value: 'Noto Sans CJK SC', child: Text('黑体（无衬线）')),
+          items: <DropdownMenuItem<String>>[
+            for (final ReaderFont f in fonts)
+              DropdownMenuItem<String>(value: f.id, child: Text(f.label)),
           ],
           onChanged: (String? value) {
-            if (value != null) prefs.setFontFamily(value);
+            if (value != null) {
+              _update((ReaderConfig c) => c.fontId = value);
+            }
           },
         ),
         const SizedBox(height: 12),
@@ -190,7 +253,7 @@ class _ReaderPrefsPageState extends State<ReaderPrefsPage> {
         ),
         const SizedBox(height: 8),
         Text(
-          '字号、行距与字体同时用于阅读器和书单正文；深色主题跟随系统时会随系统设置切换。',
+          '字号、行距与字体同时用于阅读器和书单正文，并会同步进开源阅读和配置文件；深色主题跟随系统时会随系统设置切换。',
           style: TextStyle(fontSize: 11, color: muted, height: 1.5),
         ),
       ]),

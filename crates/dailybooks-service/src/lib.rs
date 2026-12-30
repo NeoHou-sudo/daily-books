@@ -292,8 +292,9 @@ impl AppService {
             let _ = self.tts.set_backend_str(backend);
         }
         if let Some(rate) = settings.get("tts_rate").and_then(Value::as_f64) {
+            // v3.14：设置里 tts_rate 是 0.5–2.0 的倍速；播放管理器按「词/分钟」计时（1.0 倍 = 180）。
             if rate.is_finite() && rate > 0.0 {
-                self.tts.set_rate(rate);
+                self.tts.set_rate(rate * 180.0);
             }
         }
         if let Some(auto_next) = settings.get("tts_auto_next").and_then(Value::as_bool) {

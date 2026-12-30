@@ -205,8 +205,8 @@ void main() {
     await tester.pumpWidget(_app(const AboutPage()));
     await tester.pumpAndSettle();
 
-    // v3.11 AC6：版本读引擎（拿不到显示 3.13.0），许可证改 GPL-3.0。
-    expect(find.textContaining('每日书单 App 3.13.0'), findsOneWidget);
+    // v3.11 AC6：版本读引擎（拿不到显示 3.14.0），许可证改 GPL-3.0。
+    expect(find.textContaining('每日书单 App 3.14.0'), findsOneWidget);
     expect(find.text('开源许可'), findsOneWidget);
     await tester.tap(find.text('开源许可'));
     await tester.pumpAndSettle();
@@ -219,6 +219,12 @@ void main() {
 
     expect(find.text('数据'), findsOneWidget);
     expect(find.text('推荐设置'), findsOneWidget);
+    // v3.14：数据页新增「配置文件」卡片，下面的卡片要往下滑才进视野。
+    await tester.dragUntilVisible(
+      find.text('口味模型'),
+      find.byType(ListView),
+      const Offset(0, -400),
+    );
     expect(find.text('口味模型'), findsOneWidget);
     await tester.dragUntilVisible(
       find.text('WebDAV 备份'),

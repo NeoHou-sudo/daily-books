@@ -895,7 +895,7 @@ fn zlib_sync_start(svc: &AppService, params: &Value) -> Result<Value, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if svc.zlib_sync.is_running() {
-        return Ok(json!({"ok": true, "syncing": true, "already": true}));
+        return Ok(json!({"ok": true, "syncing": true, "already": true, "attempt": svc.zlib_sync.current_attempt()}));
     }
     let conn = svc.conn()?;
     let settings = store::load_settings(&conn).map_err(|e| e.to_string())?;
@@ -924,8 +924,9 @@ fn zlib_sync_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     let (_email, password, configured) = load_zlib_creds(svc, &conn)?;
     let client = get_client(svc, &conn, &settings, false)?;
     if !svc.zlib_sync.try_begin() {
-        return Ok(json!({"ok": true, "syncing": true, "already": true}));
+        return Ok(json!({"ok": true, "syncing": true, "already": true, "attempt": svc.zlib_sync.current_attempt()}));
     }
+    let attempt = svc.zlib_sync.current_attempt();
     let job = crate::zlib_sync::SyncJob {
         db_path: svc.db_path().to_path_buf(),
         data_home: svc.data_home.clone(),
@@ -938,7 +939,7 @@ fn zlib_sync_start(svc: &AppService, params: &Value) -> Result<Value, String> {
     if !crate::zlib_sync::start(job) {
         return Err("启动同步线程失败，请重试".to_string());
     }
-    Ok(json!({"ok": true, "syncing": true, "already": false}))
+    Ok(json!({"ok": true, "syncing": true, "already": false, "attempt": attempt}))
 }
 
 /// `zlib.sync_status`：同步进度 / 上次成功时间 / 额度，只读内存与本地状态，不联网。
@@ -987,8 +988,14 @@ fn zlib_sync_status(svc: &AppService) -> Result<Value, String> {
         "step": live["step"],
         "percent": live["percent"],
         "counts": if syncing { live["counts"].clone() } else { stored_counts },
-        "failed": if syncing { live["failed"].clone() } else { stored_failed },
+        "failed": if syncing || !live["failed"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            live["failed"].clone()
+        } else {
+            stored_failed
+        },
         "truncated": if syncing { live["truncated"].clone() } else { json!(stored_truncated) },
+        "attempt": live["attempt"],
+        "finished_attempt": live["finished_attempt"],
         "last_at": last_at,
         "age_secs": if last_at > 0.0 { json!((now - last_at).max(0.0)) } else { Value::Null },
         "attempt_age_secs": if attempt_at > 0.0 { json!((now - attempt_at).max(0.0)) } else { Value::Null },

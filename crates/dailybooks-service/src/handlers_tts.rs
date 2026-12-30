@@ -423,9 +423,20 @@ mod tests {
         assert_eq!(bad["ok"], false);
         assert!(bad["error"].as_str().unwrap().contains("rate"));
 
-        let out_of_range = s.dispatch("tts.settings", &json!({"rate": 1.0}));
+        // v3.14：tts_rate 统一成 0.5–2.0 倍速；1.0 现在就是正常语速。
+        let normal = s.dispatch("tts.settings", &json!({"rate": 1.0}));
+        assert_eq!(normal["ok"], true);
+        assert_eq!(normal["settings"]["rate"], 1.0);
+
+        // 大于 2 按旧口径「词/分钟」÷180 折算：720 → 4.0 倍 → 夹到 2.0 倍。
+        let out_of_range = s.dispatch("tts.settings", &json!({"rate": 720.0}));
         assert_eq!(out_of_range["ok"], true);
-        assert_eq!(out_of_range["settings"]["rate"], 80.0);
+        assert_eq!(out_of_range["settings"]["rate"], 2.0);
+
+        // 旧口径「词/分钟」180 → 1.0 倍速。
+        let legacy = s.dispatch("tts.settings", &json!({"rate": 180.0}));
+        assert_eq!(legacy["ok"], true);
+        assert_eq!(legacy["settings"]["rate"], 1.0);
 
         let unknown = s.dispatch("tts.settings", &json!({"unknown_key": 1}));
         assert_eq!(unknown["ok"], true);
@@ -486,11 +497,11 @@ mod tests {
         let s = svc().unwrap();
         let saved = s.dispatch(
             "tts.settings",
-            &json!({"enabled": true, "voice": "Tingting", "rate": 200.0, "auto_next": false}),
+            &json!({"enabled": true, "voice": "Tingting", "rate": 1.25, "auto_next": false}),
         );
         assert_eq!(saved["ok"], true);
         assert_eq!(saved["settings"]["voice"], "Tingting");
-        assert_eq!(saved["settings"]["rate"], 200.0);
+        assert_eq!(saved["settings"]["rate"], 1.25);
         assert_eq!(saved["settings"]["enabled"], true);
         assert_eq!(saved["settings"]["auto_next"], false);
     }
